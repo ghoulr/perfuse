@@ -139,30 +139,11 @@ priv fn dense_meta(max_seq_len: u32, with_vision: bool) -> core.ModelMeta {
     core.ModelMeta { config: cfg, vision: test_vision(with_vision), eos_token_ids: [999u32], bos_token_id: 1u32 }
 }
 
-priv fn test_qwen4_model(
-    num_blocks: u32,
-    block_size: u32,
-    max_seq_len: u32,
-    mtp_rounds: bool,
-    with_vision: bool = false,
-    dflash2_block_drafts: u32 = 0u32,
-) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
-    let cfg = core.ModelConfig {
-        vocab_size: 1000u32,
-        hidden_size: 64u32,
-        intermediate_size: 128u32,
-        num_hidden_layers: 1u32,
-        num_attention_heads: 2u32,
-        num_key_value_heads: 2u32,
-        head_dim: 32u32,
-        max_seq_len,
-        rms_norm_eps: 1e-6f32,
-        rope_theta: 10000000.0f32,
-        tie_word_embeddings: 0u8,
-        use_fp8: 0u8,
-        _pad: 0u8,
-    }
-    let q4 = core.Qwen4Config {
+priv fn qwen4_meta(max_seq_len: u32, with_vision: bool = false) -> core.ModelMeta {
+    let meta = dense_meta(max_seq_len, with_vision)
+    meta.config.rope_theta = 10000000.0f32
+    meta.config.tie_word_embeddings = 0u8
+    meta.qwen4 = .Some(core.Qwen4Config {
         layer_is_full_mask: 1u64,
         hc_count: 4u32,
         hc_lowrank: 64u32,
@@ -188,10 +169,22 @@ priv fn test_qwen4_model(
         heads_per_ngram: 2u32,
         ple_eos_token_id: 999u32,
         output_gate_sigmoid: 1u8,
-    }
-    let vision = test_vision(with_vision)
-    let meta = core.ModelMeta { config: cfg, vision, qwen4: .Some(q4), eos_token_ids: [999u32], bos_token_id: 1u32 }
-    let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: num_blocks, block_size })?
+    })
+    meta
+}
+
+priv fn test_qwen4_model(
+    num_blocks: u32,
+    block_size: u32,
+    max_seq_len: u32,
+    mtp_rounds: bool,
+    with_vision: bool = false,
+    dflash2_block_drafts: u32 = 0u32,
+) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
+    let model = core.ModelRunner.load_model(
+        qwen4_meta(max_seq_len, with_vision),
+        core.LoadRequest { num_kv_blocks: num_blocks, block_size },
+    )?
     model.speculation = core.qwen_speculation(mtp_rounds, dflash2_block_drafts, .{ wide_suffix: true })
     move model
 }
@@ -238,6 +231,40 @@ priv fn collect_events_with_cache(move ch: std.sync.Channel<TokenEvent>) -> (Vec
     }
     std.sync.Channel.release(move ch)
     (toks, fin, cached)
+}
+
+priv fn assert_cancelled_events(move ch: std.sync.Channel<TokenEvent>) -> Vec<u32> {
+    let toks: Vec<u32> = []
+    while true {
+        match ch.try_recv() {
+            .Ok(.Token { id, .. }) => toks.push(id)
+            .Ok(.Done { .. }) | .Ok(.Failed { .. }) => assert false
+            .Err(.Closed) => break
+            .Err(.Empty) => assert false
+        }
+    }
+    std.sync.Channel.release(move ch)
+    toks
+}
+
+priv fn assert_failed_event(move ch: std.sync.Channel<TokenEvent>) -> (Vec<u32>, str) {
+    let toks: Vec<u32> = []
+    let failed_msg: Option<str> = .None
+    while true {
+        match ch.try_recv() {
+            .Ok(.Token { id, .. }) => toks.push(id)
+            .Ok(.Failed { msg }) => {
+                assert failed_msg.is_none()
+                failed_msg = .Some(msg)
+            }
+            .Ok(.Done { .. }) => assert false
+            .Err(.Closed) => break
+            .Err(.Empty) => assert false
+        }
+    }
+    std.sync.Channel.release(move ch)
+    let .Some(msg) = failed_msg else { assert false; return (toks, "") }
+    (toks, msg)
 }
 
 priv fn drain_ch_ok(
@@ -416,9 +443,10 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         assert cache_num_free(d.cache) == 3u64
 
         let (t1, f1) = collect_events(move ch1)
-        let (_t2, _f2) = collect_events(move ch2)
+        let t2 = assert_cancelled_events(move ch2)
         let (t3, f3) = collect_events(move ch3)
         assert t1.len() == 2u64 && t1[0] == 14u32 && t1[1] == 15u32 && f1 == .Some(core.FinishReason.Length)
+        assert t2.is_empty()
         assert t3.len() == 3u64 && t3[0] == 32u32 && t3[1] == 33u32 && t3[2] == 34u32 && f3 == .Some(core.FinishReason.Length)
     }
 }
@@ -529,7 +557,7 @@ test "pending media does not block a text sibling and cancellation returns its l
         assert std.sync.Shared.with_mutex(st, { s => s.active_images == 1u32 })
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
         let _ = d.step(model, cfg)
-        std.sync.Channel.release(move vl)
+        assert assert_cancelled_events(move vl).is_empty()
         assert d.idle() && cache_num_free(d.cache) == 4u64
         assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
     }
@@ -805,7 +833,7 @@ test "run_engine_actor preserves cache init failure reason in health notificatio
     defer std.sync.Shared.release_mutex(move st)
     let tr = std.sync.Shared.new_mutex(HealthTrack {})
     defer std.sync.Shared.release_mutex(move tr)
-    provide { StatePoolMockRunner(st), IgnoreTrim, HealthTrackNotifier(tr) } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, HealthTrackNotifier(tr) } {
         let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
         let cmd_ch = std.sync.Channel.new<Request>(4u64)
         std.sync.Channel.close(cmd_ch)
@@ -829,7 +857,7 @@ test "PreparedEngine configures state pool once across prepare and run while sta
         defer std.sync.Shared.release_mutex(move st)
         let tr = std.sync.Shared.new_mutex(HealthTrack {})
         defer std.sync.Shared.release_mutex(move tr)
-        provide { StatePoolMockRunner(st), IgnoreTrim, HealthTrackNotifier(tr) } {
+        provide { StatePoolMockRunner(st, .None), IgnoreTrim, HealthTrackNotifier(tr) } {
             let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
             if use_prepared {
                 let prepared = PreparedEngine.prepare(move model, cfg)?
@@ -990,13 +1018,9 @@ test "scheduler runs mixed constrained and unconstrained sequences with zero KV 
     let st = std.sync.Shared.new_mutex(MaskedMockState { slots: [[], []], busy: [false, false] })
     defer std.sync.Shared.release_mutex(move st)
     provide { MaskedMockRunner(st), NoopNotifier } {
-        let cfg_m = core.ModelConfig {
-            vocab_size: 300u32, hidden_size: 64u32, intermediate_size: 128u32,
-            num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
-            head_dim: 32u32, max_seq_len: 32u32, rms_norm_eps: 1e-6f32,
-            rope_theta: 1000000.0f32, tie_word_embeddings: 1u8, use_fp8: 0u8, _pad: 0u8,
-        }
-        let meta = core.ModelMeta { config: cfg_m, eos_token_ids: [256u32], bos_token_id: 1u32 }
+        let meta = dense_meta(32u32, false)
+        meta.config.vocab_size = 300u32
+        meta.eos_token_ids = [256u32]
         let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: 16u32, block_size: 4u32 })?
         defer core.LoadedModel.close(move model)
 
@@ -1069,13 +1093,9 @@ test "scheduler validates sampled token against grammar before emitting and fail
     let st = std.sync.Shared.new_mutex(RogueRunnerState { slots: [[], []], busy: [false, false], forced_token: 65u32 })
     defer std.sync.Shared.release_mutex(move st)
     provide { RogueMockRunner(st), NoopNotifier } {
-        let cfg_m = core.ModelConfig {
-            vocab_size: 300u32, hidden_size: 64u32, intermediate_size: 128u32,
-            num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
-            head_dim: 32u32, max_seq_len: 32u32, rms_norm_eps: 1e-6f32,
-            rope_theta: 1000000.0f32, tie_word_embeddings: 1u8, use_fp8: 0u8, _pad: 0u8,
-        }
-        let meta = core.ModelMeta { config: cfg_m, eos_token_ids: [256u32], bos_token_id: 1u32 }
+        let meta = dense_meta(32u32, false)
+        meta.config.vocab_size = 300u32
+        meta.eos_token_ids = [256u32]
         let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: 8u32, block_size: 4u32 })?
         defer core.LoadedModel.close(move model)
 
@@ -1116,7 +1136,6 @@ test "scheduler validates sampled token against grammar before emitting and fail
 // ============================================================================
 
 priv struct SpecMockState {
-    eos_pos: u32 = 999u32
     slots: Vec<Vec<u32>> = [[], []]
     busy: Vec<bool> = [false, false]
     next_slot: u32 = 0u32
@@ -1146,11 +1165,14 @@ priv struct SpecMockState {
     active_images: u32 = 0u32
 }
 
-priv fn spec_next_tok(pos: u32, tok: u32, eos_pos: u32) -> u32 {
-    if pos >= eos_pos { 999u32 } else { tok + 1u32 }
+priv fn spec_next_tok(pos: u32, tok: u32) -> u32 {
+    if pos >= 999u32 { 999u32 } else { tok + 1u32 }
 }
 
-priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): core.ModelRunner {
+priv layer SpecMockRunner(
+    st: std.sync.Shared<std.sync.Mutex<SpecMockState>>,
+    cancel_on_collect: Option<view std.sync.Shared<std.sync.Atomic<bool>>>,
+): core.ModelRunner {
     fn inspect_model(dir: str, _options: core.ModelOptions) -> core.ModelMeta {
         assert dir == "memory://counter"
         let meta = dense_meta(1u32, false)
@@ -1203,7 +1225,7 @@ priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): c
                 let i = idx.to_u64()
                 let relay = if batch.prev_sample_slots.is_empty() { -1i32 } else { batch.prev_sample_slots[i] }
                 let tok = if relay >= 0i32 { s.slots[prev.to_u64()][relay.to_u64()] } else { batch.token_ids[i] }
-                out.push(spec_next_tok(batch.positions[i], tok, s.eos_pos))
+                out.push(spec_next_tok(batch.positions[i], tok))
             }
             s.slots[slot.to_u64()] = out
             s.busy[slot.to_u64()] = true
@@ -1274,7 +1296,7 @@ priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): c
                     let cur = seq.anchor
                     for k in 0u32..width {
                         if k < cnt {
-                            cur = spec_next_tok(seq.kv_position + k, cur, s.eos_pos)
+                            cur = spec_next_tok(seq.kv_position + k, cur)
                             s.pending_spec_tokens.push(cur)
                         } else {
                             s.pending_spec_tokens.push(0u32)
@@ -1304,6 +1326,9 @@ priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): c
         mut out_counts: [u32],
         mut out_suffix_ready: [u32],
     ) fails { core.EngineError } {
+        if cancel_on_collect is .Some(flag) {
+            set_cancel_flag(flag)
+        }
         let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
             assert s.spec_pending
             if s.fail_next_spec_collect {
@@ -1345,7 +1370,7 @@ priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): c
 test "in-memory counter backend loads without files and drives custom speculative widths" {
     let st = std.sync.Shared.new_mutex(SpecMockState { suffix_ready: true, accept_pattern: [10u32, 14u32] })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = core.LoadedModel.from_dir("memory://counter", 128u32, 32u32, 4u32, .{}, "lookahead", .Int4)?
         defer core.LoadedModel.close(move model)
         assert model.meta.capabilities().default_model_id == "counter" && model.meta.arch_spec().kv_codec == .Int4
@@ -1378,7 +1403,7 @@ test "in-memory counter backend loads without files and drives custom speculativ
 test "mixed speculative verification advances grammar through accepted drafts and bonus" {
     let st = std.sync.Shared.new_mutex(SpecMockState {})
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 128u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 32u32 }
@@ -1416,7 +1441,7 @@ test "general speculation: adaptive width, 31-token wide suffix trim, budget=1/2
     defer std.sync.Shared.release_mutex(move st)
     let wc = std.sync.Shared.new_mutex(WakeCounter {})
     defer std.sync.Shared.release_mutex(move wc)
-    provide { SpecMockRunner(st), CountingNotifier(wc) } {
+    provide { SpecMockRunner(st, .None), CountingNotifier(wc) } {
         let model = test_qwen4_model(32u32, 4u32, 128u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -1485,7 +1510,7 @@ test "general speculation: adaptive width, 31-token wide suffix trim, budget=1/2
 test "general speculation: B > 1 batch verify, T > 0 stochastic, post-vision MRoPE, and 1-step prefill overlap" {
     let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32] })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 128u32, true, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 16u32 }
@@ -1539,7 +1564,7 @@ test "speculative round EOS under ev_ch Full backpressure stops at EOS and never
         force_fixed_tokens: [20u32, 21u32, 999u32, 22u32],
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(8u32, 2u32, 16u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 8u32 }
@@ -1584,89 +1609,12 @@ test "speculative round EOS under ev_ch Full backpressure stops at EOS and never
     }
 }
 
-priv layer CancelSpecMockRunner(
-    st: std.sync.Shared<std.sync.Mutex<SpecMockState>>,
-    cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-): core.ModelRunner {
-    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
-        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
-    }
-    fn supports_images(_h: u64) -> bool { true }
-    fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
-    fn encode_image(_h: u64, _image: core.Image) -> u64 fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s => s.active_images += 1u32 })
-        17u64
-    }
-    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { s => !s.defer_media })
-    }
-    fn release_image(_h: u64, _id: u64) {
-        std.sync.Shared.with_mutex(st, { mut s => if s.active_images > 0u32 { s.active_images -= 1u32 } })
-    }
-    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            let out: Vec<u32> = []
-            for idx in batch.sample_token_indices {
-                out.push(batch.token_ids[idx.to_u64()] + 1u32)
-            }
-            s.slots[0] = out
-            s.busy[0] = true
-            0u32
-        })
-    }
-    fn collect_step(_h: u64, _slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            s.busy[0] = false
-            for k in 0u64..out_tokens.len() { out_tokens[k] = s.slots[0][k] }
-        })
-    }
-    fn submit_speculative_round(_h: u64, batch: core.SpecRoundBatch, mut _proposals: [u32]) -> u32 fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            s.pending_spec_tokens.clear()
-            s.pending_spec_counts.clear()
-            s.pending_spec_suffix.clear()
-            for seq in batch.seqs {
-                let width = seq.drafts + 1u32
-                let cnt = std.num.min(3u32, width)
-                for k in 0u32..width {
-                    s.pending_spec_tokens.push(if k < cnt { seq.anchor + k + 1u32 } else { 0u32 })
-                }
-                s.pending_spec_counts.push(cnt)
-                s.pending_spec_suffix.push(0u32)
-            }
-            s.spec_pending = true
-            s.spec_rounds += 1u32
-            0u32
-        })
-    }
-    fn collect_speculative_round(
-        _h: u64,
-        _slot: u32,
-        _masks: [u32],
-        mut out_tokens: [u32],
-        mut out_counts: [u32],
-        mut out_suffix_ready: [u32],
-    ) fails { core.EngineError } {
-        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
-        std.sync.Shared.with_mutex(st, { mut s =>
-            s.spec_pending = false
-            for i in 0u64..s.pending_spec_tokens.len() { out_tokens[i] = s.pending_spec_tokens[i] }
-            for i in 0u64..s.pending_spec_counts.len() { out_counts[i] = s.pending_spec_counts[i] }
-            for i in 0u64..out_suffix_ready.len() { out_suffix_ready[i] = s.pending_spec_suffix[i] }
-        })
-    }
-    fn release_seq(_h: u64, _seq_id: u64) {}
-    fn destroy_model(_h: u64) {}
-}
-
 test "speculative cancellation during collect delivers zero extra tokens and frees all KV" {
     let cancel = std.sync.Shared.new_atomic<bool>(false)
-    let cancel_runner = cancel.share()
-    defer std.sync.Shared.release_atomic(move cancel_runner)
     defer std.sync.Shared.release_atomic(move cancel)
     let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32] })
     defer std.sync.Shared.release_mutex(move st)
-    provide { CancelSpecMockRunner(st, cancel_runner), NoopNotifier } {
+    provide { SpecMockRunner(st, .Some(cancel)), NoopNotifier } {
         let model = test_qwen4_model(8u32, 2u32, 32u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 8u32 }
@@ -1679,8 +1627,7 @@ test "speculative cancellation during collect delivers zero extra tokens and fre
         let _ = d.step(model, cfg)
         let _ = d.step(model, cfg)
         assert d.idle() && cache_num_free(d.cache) == 8u64
-        let (toks, fin) = collect_events(move ch)
-        assert toks == [11u32] && fin.is_none()
+        assert assert_cancelled_events(move ch) == [11u32]
     }
 }
 
@@ -1757,7 +1704,6 @@ priv struct StatePoolMock {
     trim_working_attempts: u32 = 0u32
     trim_working_calls: u32 = 0u32
     last_trim_keep_slots: u32 = 0u32
-    fail_trim_working: bool = false
     trim_ckpt_pool_calls: u32 = 0u32
     pooled_free_ckpt_bytes: u64 = 0u64
     pool_freed_ckpts: bool = false
@@ -1768,7 +1714,6 @@ priv struct StatePoolMock {
     state_pool_info_calls: u32 = 0u32
     destroy_calls: u32 = 0u32
     grouped_prefill_enabled: bool = false
-    grouped_prefill_fail: bool = false
     grouped_prefill_calls: u32 = 0u32
     grouped_prefill_accepted: u32 = 0u32
     grouped_prefill_last_tokens: u64 = 0u64
@@ -1798,7 +1743,10 @@ priv layer ObserveTrim(events: std.sync.Channel<u64>): TrimEvents {
     fn trimmed(freed: u64) { assert events.try_send(freed).is_ok() }
 }
 
-priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>): core.ModelRunner needs { TrimEvents } {
+priv layer StatePoolMockRunner(
+    st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>,
+    cancel_on_fail_submit: Option<view std.sync.Shared<std.sync.Atomic<bool>>>,
+): core.ModelRunner needs { TrimEvents } {
     fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
         std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.capabilities().requires_recurrent_state })
         core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
@@ -2002,14 +1950,8 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn trim_working_pool(_h: u64, keep_slots: u32) -> u64 fails { core.EngineError } {
-        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
-            s.trim_working_attempts += 1u32
-            s.fail_trim_working
-        })
-        if should_fail {
-            fail core.EngineError.Backend { msg: "simulated trim_working_pool error" }
-        }
         let result = std.sync.Shared.with_mutex(st, { mut s =>
+            s.trim_working_attempts += 1u32
             let eff_keep = std.num.max(keep_slots.to_u64(), s.min_working_pool_slots.to_u64()).to_u32()
             if !s.seq_len.is_empty() || s.pool_capacity <= eff_keep {
                 return 0u64
@@ -2093,6 +2035,10 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_submit })
         if should_fail {
+            if cancel_on_fail_submit is .Some(flag) {
+                assert !batch.sample_token_indices.is_empty()
+                set_cancel_flag(flag)
+            }
             std.sync.Shared.with_mutex(st, { mut s => s.submit_failures_injected += 1u32 })
             fail core.EngineError.Backend { msg: "simulated submit_step failure" }
         }
@@ -2185,14 +2131,8 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     ) -> Option<u32> fails { core.EngineError } {
         assert !token_ids.is_empty() && token_ids.len() == slot_mapping.len() && chunk_size > 0u32
         assert seq_reset == (start_pos == 0u32)
-        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
-            s.grouped_prefill_calls += 1u32
-            s.grouped_prefill_fail
-        })
-        if should_fail {
-            fail core.EngineError.Backend { msg: "simulated grouped prefill failure" }
-        }
         std.sync.Shared.with_mutex(st, { mut s =>
+            s.grouped_prefill_calls += 1u32
             assert !s.busy[0] && !s.busy[1]
             if !s.grouped_prefill_enabled {
                 return Option<u32>.None
@@ -2323,7 +2263,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 test "unified radix cache: A->B->A L1/L2 offload & reload, checksum fallback, and zero leaks" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 4 GPU blocks (16 tokens) + 64 host tokens (16 host pages):
         // Session A (10 tokens = 3 blocks), Session B (10 tokens = 3 blocks) forces A's GPU blocks
         // to offload to Host L2! Then Session A follow-up reloads from L2 with exact match!
@@ -2403,7 +2343,7 @@ test "unified radix cache: A->B->A L1/L2 offload & reload, checksum fallback, an
 test "multimodal prefix skip preserves MRoPE delta and reuses shared image feature cache" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(16u32, 4u32, 64u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 1u32, host_cache_tokens: 0u64, max_num_batched_tokens: 32u32 }
@@ -2460,7 +2400,7 @@ test "multimodal prefix skip preserves MRoPE delta and reuses shared image featu
 test "regression #1: multimodal request preempted after prefix skip cold-readmits without integer_overflow" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 5 GPU blocks (20 tokens), 0 host slots so eviction is immediate.
         let model = test_qwen4_model(5u32, 4u32, 32u32, false, true)?
         defer core.LoadedModel.close(move model)
@@ -2521,7 +2461,7 @@ test "regression #1: multimodal request preempted after prefix skip cold-readmit
 test "regression #2: mixed [Host parent, GPU child] prefix reload preserves exact logical block order and CoW tail" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(6u32, 4u32, 32u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -2592,7 +2532,7 @@ test "regression #2: mixed [Host parent, GPU child] prefix reload preserves exac
 test "regression #3: failed KV async offload falls back to leaf eviction without infinite loop" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, fail_all_kv_offloads: true })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 3 GPU blocks (12 tokens) + 64 host tokens, with sync_kv_transfer always returning false for offloads.
         let model = test_qwen4_model(3u32, 4u32, 32u32, false)?
         defer core.LoadedModel.close(move model)
@@ -2631,7 +2571,7 @@ test "regression #3: failed KV async offload falls back to leaf eviction without
 test "regression #4: hybrid state pool init failure and oversized host-cache-tokens fast-fail" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, fail_state_pool_config: true })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
 
@@ -2649,7 +2589,7 @@ test "regression #4: hybrid state pool init failure and oversized host-cache-tok
 test "regression #5: preemption preserves seeded RNG continuity via preempt_seq" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 4 GPU blocks (16 tokens): two concurrent sequences of 6 prompt tokens each, generating 5 tokens.
         // Growing past 8 tokens triggers preemption of the newer seeded sequence!
         let model = test_qwen4_model(4u32, 4u32, 32u32, false)?
@@ -2695,7 +2635,7 @@ test "regression #5: preemption preserves seeded RNG continuity via preempt_seq"
 test "regression #7: background low-watermark KV offload stays non-blocking across ticks" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, async_kv_polls_pending: 2u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 4 GPU blocks -> low_water = max(2, 4/4) = 2. Fill 3 blocks so free_gpu == 1 < 2 -> triggers background offload!
         let model = test_qwen4_model(4u32, 4u32, 32u32, false)?
         defer core.LoadedModel.close(move model)
@@ -2731,7 +2671,7 @@ test "regression #7: background low-watermark KV offload stays non-blocking acro
 test "regression #8: vision cache over-budget uses temporary lease and encode failure rolls back ledger" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(16u32, 4u32, 64u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -2770,7 +2710,8 @@ test "regression #8: vision cache over-budget uses temporary lease and encode fa
         enqueue(Request.new(p_small, 1u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch_fail.sink(), [small_img]), mut d.waiting, mut d.next_id)
         while !d.idle() { let _ = d.step(model, cfg) }
-        let _ = collect_events(move ch_fail)
+        let (fail_toks, fail_msg) = assert_failed_event(move ch_fail)
+        assert fail_toks.is_empty() && fail_msg.contains("simulated image encode failure")
         assert d.cache.img_cache.len() == 0u64
         assert d.cache.ledger.vision_cache_bytes_used == 0u64
     }
@@ -2779,7 +2720,7 @@ test "regression #8: vision cache over-budget uses temporary lease and encode fa
 test "regression bg-1: background offload does not livelock partial-tail CoW admission (4x16 blocks, 42 -> 62 tokens)" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, async_kv_polls_pending: 1u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 4 GPU blocks (block_size=16 -> 64 tokens capacity), Host L2 enabled.
         // Req A: 42 tokens (3 blocks, partial tail of 10 tokens -> 1 free GPU block < low_water=2).
         // Req B: same 42-token prefix extended to 62 tokens (4 blocks total).
@@ -2829,7 +2770,7 @@ test "regression bg-2: persistent KV offload failure pauses background retries a
         async_kv_polls_pending: 1u32,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // Part A: With TestDriver idle ticks, a failing background KV offload pauses after 1 failed attempt (no infinite retry).
         let model = test_qwen4_model(4u32, 4u32, 32u32, false)?
         defer core.LoadedModel.close(move model)
@@ -2890,7 +2831,7 @@ test "checkpoint growth reuses buffers under pressure and resumes at full batch 
         free_vram_bytes: threshold - 1u64, telemetry_state: 1u32,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 4u32, 256u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { max_concurrent: 16u32, host_cache_tokens: 256u64, max_num_batched_tokens: 4u32 }
@@ -2934,7 +2875,7 @@ test "checkpoint growth reuses buffers under pressure and resumes at full batch 
 test "regression bg-3: background checkpoint offload skips O(N) rescans when no victim is eligible" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -2999,7 +2940,7 @@ test "regression ckpt-hit-1: 6 repeated long prompts keep hot mid-checkpoint on 
         pending_ckpt_offload_mode: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 20-token prompt with max_num_batched_tokens=16 -> chunk 1 captures mid-checkpoint at 16.
         // Each request uses a distinct seed so it branches after the prompt and commits a distinct leaf,
         // filling all 4 GPU checkpoint slots by Request 3 while background offloads remain Pending.
@@ -3045,7 +2986,7 @@ priv fn run_pending_ckpt_admit_case(fail_ckpt_sync: bool) -> (u64, u32, u32, boo
         fail_ckpt_sync,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3124,7 +3065,7 @@ test "regression ckpt-hit-3: stale failed poll keeps replacement checkpoint and 
         pending_ckpt_offload_mode: true,
     })
     defer std.sync.Shared.release_mutex(move st_stale)
-    provide { StatePoolMockRunner(st_stale), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_stale, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3201,7 +3142,7 @@ test "regression ckpt-hit-3: stale failed poll keeps replacement checkpoint and 
         pending_ckpt_offload_mode: true,
     })
     defer std.sync.Shared.release_mutex(move st_q)
-    provide { StatePoolMockRunner(st_q), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_q, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3299,19 +3240,13 @@ test "admit_waiting seeds penalty state on dense prefix hit with media filter, h
     defer std.sync.Shared.release_mutex(move wc)
 
     // Part 1: Dense multimodal prefix hit filters media spans from seen_tokens and skips seeding on cold start.
-    provide { StatePoolMockRunner(mock), IgnoreTrim, CountingNotifier(wc) } {
-        let cfg_m = core.ModelConfig {
-            vocab_size: 1000u32, hidden_size: 64u32, intermediate_size: 128u32,
-            num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
-            head_dim: 32u32, max_seq_len: 64u32, rms_norm_eps: 1e-6f32, rope_theta: 1000000.0f32,
-            tie_word_embeddings: 1u8,
+    provide { StatePoolMockRunner(mock, .None), IgnoreTrim, CountingNotifier(wc) } {
+        let meta = dense_meta(64u32, true)
+        if meta.vision is .Some(v) {
+            let custom_v = v
+            custom_v.image_token_id = 900u32
+            meta.vision = .Some(custom_v)
         }
-        let vis = core.VisionConfig {
-            depth: 1u32, hidden_size: 64u32, intermediate_size: 128u32, num_heads: 2u32,
-            num_position_embeddings: 16u32, patch_size: 14u32, merge_size: 2u32,
-            image_token_id: 900u32, deepstack0: 0u32, deepstack1: 0u32, deepstack2: 0u32, deepstack_count: 0u32,
-        }
-        let meta = core.ModelMeta { vision: .Some(vis), config: cfg_m, eos_token_ids: [999u32], bos_token_id: 1u32 }
         let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: 16u32, block_size: 4u32 })?
         defer core.LoadedModel.close(move model)
 
@@ -3363,7 +3298,7 @@ test "admit_waiting seeds penalty state on dense prefix hit with media filter, h
     // Part 2: Hybrid checkpoint hit + post-preemption re-entry (reset_first=false, gen_tokens non-empty)
     // and cold preemption re-entry (matched == 0, reset_first=true, gen_tokens non-empty).
     std.sync.Shared.with_mutex(mock, { mut s => s.seed_calls.clear() })
-    provide { StatePoolMockRunner(mock), IgnoreTrim, CountingNotifier(wc) } {
+    provide { StatePoolMockRunner(mock, .None), IgnoreTrim, CountingNotifier(wc) } {
         let model = test_qwen4_model(16u32, 4u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3440,7 +3375,7 @@ test "batch speculative dynamic_draft aligns B in [2, 8] to uniform min safe wid
     defer std.sync.Shared.release_mutex(move st)
     let cancel = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move cancel)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 64u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3481,27 +3416,17 @@ test "batch speculative dynamic_draft aligns B in [2, 8] to uniform min safe wid
 // ============================================================================
 
 test "PrefixCachePolicy: PureKv vs RecurrentAnchor mode, hit resolution, capture planning, stepped grid, decode stride, and dynamic host anchors" {
-    let base_cfg = core.ModelConfig {
-        vocab_size: 1000u32, hidden_size: 64u32, intermediate_size: 128u32,
-        num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
-        head_dim: 32u32, max_seq_len: 65536u32, rms_norm_eps: 1e-6f32, rope_theta: 1000000.0f32,
-        tie_word_embeddings: 1u8,
+    let dense = dense_meta(65536u32, false)
+    let hybrid_meta = qwen4_meta(65536u32, false)
+    if hybrid_meta.qwen4 is .Some(q4) {
+        let custom_q4 = q4
+        custom_q4.ple_layer_idx = 2i32
+        custom_q4.ngram_size = 4u32
+        hybrid_meta.qwen4 = .Some(custom_q4)
     }
-    let dense_meta = core.ModelMeta { config: base_cfg, eos_token_ids: [999u32], bos_token_id: 1u32 }
-    let q4_cfg = core.Qwen4Config {
-        layer_is_full_mask: 1u64, hc_count: 4u32, hc_lowrank: 64u32, linear_conv_kernel_dim: 4u32,
-        linear_num_key_heads: 2u32, linear_num_value_heads: 2u32, linear_key_head_dim: 32u32,
-        linear_value_head_dim: 32u32, num_experts: 4u32, num_experts_per_tok: 2u32,
-        moe_intermediate_size: 64u32, shared_expert_intermediate_size: 64u32, rotary_dim: 16u32,
-        indexer_n_heads: 2u32, indexer_kv_heads: 1u32, indexer_head_dim: 32u32,
-        indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
-        ple_layer_idx: 2i32, ple_embed_dim: 64u32, ple_conv_kernel_size: 4u32,
-        ngram_size: 4u32, heads_per_ngram: 2u32, ple_eos_token_id: 999u32, output_gate_sigmoid: 1u8,
-    }
-    let hybrid_meta = core.ModelMeta { qwen4: .Some(q4_cfg), config: base_cfg, eos_token_ids: [999u32], bos_token_id: 1u32 }
 
     // 1. PureKv policy checks
-    let p_kv = core.PrefixCachePolicy.for_model(dense_meta, DEFAULT_HOST_CACHE_TOKENS)
+    let p_kv = core.PrefixCachePolicy.for_model(dense, DEFAULT_HOST_CACHE_TOKENS)
     assert p_kv.mode == .PureKv && !p_kv.needs_state_anchor()
     assert p_kv.tail_context_tokens == 0u64 && p_kv.max_gpu_anchors == 0u32 && p_kv.max_host_anchors == 0u32
     let d_kv = p_kv.resolve_hit(784u64, 0u64, 16u64)
@@ -3556,7 +3481,7 @@ test "PrefixCachePolicy: PureKv vs RecurrentAnchor mode, hit resolution, capture
 test "Bug 2 fix (hints): single-turn repeated requests with prefix_hints hit 768 tokens from request #2 onward" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3622,7 +3547,7 @@ test "Bug 2 fix (hints): single-turn repeated requests with prefix_hints hit 768
 test "greedy replay keeps the cold prefill tail and never swaps in an unrelated short prompt page" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 512u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_num_batched_tokens: 128u32 }
@@ -3670,7 +3595,7 @@ priv fn TestDriver.cached_for_prompt(
 test "greedy short template isolation preserves complete, sampled, fork and image hits" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 1u32, max_num_batched_tokens: 2048u32 }
@@ -3710,7 +3635,7 @@ test "pending short checkpoints isolate full templates and restore exact partial
     for n in [16u32, 42u32] {
         let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, pending_ckpt_offload_mode: true })
         defer std.sync.Shared.release_mutex(move st)
-        provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
             let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
             defer core.LoadedModel.close(move model)
             let cfg = Config { prefix_caching: true, max_concurrent: 1u32, host_cache_tokens: 4096u64 }
@@ -3732,7 +3657,7 @@ test "pending short checkpoints isolate full templates and restore exact partial
 test "Bug 2 fix (LCP fork auto-capture): repeated branching without hints captures full-block fork anchor and hits on request #3+" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3797,7 +3722,7 @@ test "Bug 2 fix (LCP fork auto-capture): repeated branching without hints captur
 test "Bug 1 fix (engine E2E): repeated branching from non-aligned partial leaf 789 never drops to cached_tokens == 0" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3843,7 +3768,7 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
     // Part A: RecurrentAnchor (Qwen4) — A finishes prefill and decodes; B arrives mid-decode and immediately hits A's prefix!
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3890,7 +3815,8 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
         // Cancel A mid-decode -> B MUST continue uninterrupted and finish cleanly with zero block/checkpoint leaks!
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_a, { a => a.store(true, std.sync.Ordering.Release) })
         while !d.idle() { let _ = d.step(model, cfg) }
-        let _ = collect_events(move ch_a)
+        let ta = assert_cancelled_events(move ch_a)
+        assert ta.len() < 12u64
         let (tb, fb, cb) = collect_events_with_cache(move ch_b)
         assert fb == .Some(core.FinishReason.Length) && tb.len() == 4u64 && cb == 128u64
         assert cache_num_free(d.cache) == 128u64
@@ -3901,7 +3827,7 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
     // Part B: PureKv (non-hybrid) — A publishes full blocks at prefill-end (no checkpoints!) and B hits while A decodes!
     let st_kv = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st_kv)
-    provide { StatePoolMockRunner(st_kv), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_kv, .None), IgnoreTrim, NoopNotifier } {
         let model = test_model(64u32, 16u32, 512u32)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -3947,7 +3873,7 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
     // Part C: Preemption while sharing published prefix blocks releases leases cleanly with zero leaks!
     let st_pre = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st_pre)
-    provide { StatePoolMockRunner(st_pre), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_pre, .None), IgnoreTrim, NoopNotifier } {
         // Tight 5 GPU blocks (20 tokens): shared 8-token prefix (2 blocks) + A (needs 4 blocks) + B (needs 3 blocks).
         // A publishes 0..8 (2 blocks); B hits 0..8 and adds 1 tail block (total 3 blocks used); then A grows
         // to block 3 and 4 -> forces preemption of B, which releases its shared PrefixLease without affecting A!
@@ -3990,7 +3916,7 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
 test "Bug 3 fix (concurrent same-prefix coalescing): B defers 1 tick behind leader A, reuses 512 tokens, and never starves on unrelated or cancelled leader" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4079,7 +4005,7 @@ test "Bug 3 fix (concurrent same-prefix coalescing): B defers 1 tick behind lead
             steps += 1u32
         }
         assert d.idle()
-        let _ = collect_events(move ch_a2)
+        assert assert_cancelled_events(move ch_a2).is_empty()
         let (_, fb2, cb2) = collect_events_with_cache(move ch_b2)
         assert fb2 == .Some(core.FinishReason.Length) && cb2 == 128u64
         assert cache_num_free(d.cache) == 256u64
@@ -4091,7 +4017,7 @@ test "Bug 3 fix (concurrent same-prefix coalescing): B defers 1 tick behind lead
 test "multi-chunk prefill grid, periodic decode anchor, and expanded Host L2 checkpoint pool (>16 checkpoints)" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 4u32, 256u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4201,7 +4127,7 @@ test "multi-chunk prefill grid, periodic decode anchor, and expanded Host L2 che
 test "Critical #1 regression: collect_step failure drops staged publish and never pollutes RadixStateCache" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4258,7 +4184,7 @@ test "Critical #1 regression: collect_step failure drops staged publish and neve
 test "Critical #2 regression: single long request offloads ancestor checkpoints to Host L2 while holding refs > 0" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 10-chunk prefill (164 tokens with chunk=16, bs=4 -> chunk anchors at 16,32,48,64,80,96,112,128,144,160 + Exact-End 164!)
         // With max_gpu_anchors == 4 and Host L2 enabled, a single active request holds refs==1 on its entire prefix path;
         // decoupling node.refs from checkpoint eviction MUST allow older ancestor checkpoints to offload to Host L2
@@ -4317,7 +4243,7 @@ test "Critical #2 regression: single long request offloads ancestor checkpoints 
 test "Critical #3 regression (engine E2E): A(789) -> B(789+24) -> C(789+24') with ZERO hints and ZERO probes keeps C at cached_tokens == 789" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4377,7 +4303,7 @@ test "Critical #3 regression (engine E2E): A(789) -> B(789+24) -> C(789+24') wit
 test "Important #6 regression: fixed-width speculative decode caps drafts near periodic decode anchor and never skips it" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 512u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4431,7 +4357,7 @@ test "Important #6 regression: fixed-width speculative decode caps drafts near p
 test "Important #7 regression: preempted replay leader and media_pending leader never defer waiting request" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, media_ready: false })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4507,7 +4433,7 @@ test "Important #7 regression: preempted replay leader and media_pending leader 
 test "C1 regression: cancelling an in-flight non-final prefill chunk waits for collect_step and never pollutes Radix on failure" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4547,8 +4473,8 @@ test "C1 regression: cancelling an in-flight non-final prefill chunk waits for c
         assert d.cache.radix.peek_matched_tokens(units256.view_of(), false, .ExactAllowed) == 0u64
         assert d.cache.radix.gpu_checkpoint_count() == 0u32
         assert d.cache.ledger.gpu_checkpoints_used == 0u32
-        std.sync.Channel.release(move ch)
         while !d.idle() { let _ = d.step(model, cfg) }
+        assert assert_cancelled_events(move ch).is_empty()
         assert cache_num_free(d.cache) == 128u64
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
@@ -4557,7 +4483,7 @@ test "C1 regression: cancelling an in-flight non-final prefill chunk waits for c
 test "C2 regression: dynamic MTP with suffix_ready near periodic anchor falls back to 1..7 and never emits 8..30" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 4096u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4606,7 +4532,7 @@ test "C2 regression: dynamic MTP with suffix_ready near periodic anchor falls ba
 test "I2 regression: duplicate Exact-End request skips redundant save_checkpoint and never evicts other GPU checkpoints" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         // Host L2 disabled (0) so all 4 GPU slots are strictly precious; repeating the 4th Exact-End must NOT evict slot 1!
@@ -4651,92 +4577,12 @@ test "I2 regression: duplicate Exact-End request skips redundant save_checkpoint
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
 
-priv layer CancelOnFailSubmitRunner(
-    st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>,
-    cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-): core.ModelRunner {
-    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
-        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
-    }
-    fn supports_state_pool(_h: u64) -> bool { true }
-    fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            s.host_kv_capacity = mock_host_pages(cfg.host_kv_tokens, s.block_size)
-            s.max_gpu_ckpts = cfg.max_gpu_checkpoints
-            s.max_host_ckpts = cfg.max_host_checkpoints
-        })
-    }
-    fn state_pool_info(_h: u64) -> core.StatePoolInfo fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { s =>
-            core.StatePoolInfo {
-                kv_page_bytes_gpu: 4096u64,
-                kv_page_bytes_host: 4096u64,
-                checkpoint_bytes: s.ckpt_bytes,
-                host_kv_capacity_pages: s.host_kv_capacity,
-                host_kv_allocated_pages: s.host_kv_gens.len().to_u32(),
-                gpu_checkpoints_used: s.gpu_ckpts.len().to_u32(),
-                host_checkpoints_used: s.host_ckpts.len().to_u32(),
-            }
-        })
-    }
-    fn save_checkpoint(_h: u64, seq_id: u64, prefix_len: u32, _tail: [u32]) -> u64 fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            assert (s.seq_len.lookup(seq_id) ?? 0u32) == prefix_len
-            let id = s.next_ckpt_id
-            s.next_ckpt_id += 1u64
-            s.gpu_ckpts.insert(id, s.seq_state.lookup(seq_id) ?? 0u64)
-            s.ckpt_saves += 1u32
-            id
-        })
-    }
-    fn free_checkpoint(_h: u64, ckpt_id: u64) {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            let _ = s.gpu_ckpts.remove(ckpt_id)
-            let _ = s.host_ckpts.remove(ckpt_id)
-        })
-    }
-    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
-        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_submit })
-        if should_fail {
-            assert !batch.sample_token_indices.is_empty()
-            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
-            std.sync.Shared.with_mutex(st, { mut s => s.submit_failures_injected += 1u32 })
-            fail core.EngineError.Backend { msg: "simulated submit_step failure" }
-        }
-        std.sync.Shared.with_mutex(st, { mut s =>
-            let slot = s.next_slot
-            s.busy[slot.to_u64()] = true
-            s.slots[slot.to_u64()] = []
-            for si in 0u64..batch.seq_ids.len() {
-                let sid = batch.seq_ids[si]
-                s.seq_len.insert(sid, batch.context_lens[si])
-                s.seq_state.insert(sid, batch.context_lens[si].to_u64())
-            }
-            s.next_slot = 1u32 - slot
-            slot
-        })
-    }
-    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            s.busy[slot.to_u64()] = false
-            for k in 0u64..out_tokens.len() { out_tokens[k] = 42u32 }
-        })
-    }
-    fn release_seq(_h: u64, seq_id: u64) {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            let _ = s.seq_state.remove(seq_id)
-            let _ = s.seq_len.remove(seq_id)
-        })
-    }
-    fn destroy_model(_h: u64) {}
-}
-
 test "C1 v3 regression: cancelling during a failed final prefill submit_step never advances num_computed or commits unexecuted KV" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
     let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move cancel_flag)
-    provide { CancelOnFailSubmitRunner(st, cancel_flag), NoopNotifier } {
+    provide { StatePoolMockRunner(st, .Some(cancel_flag)), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4770,7 +4616,7 @@ test "C1 v3 regression: cancelling during a failed final prefill submit_step nev
         assert d.cache.radix.peek_matched_tokens(units512.view_of(), true, .ExactAllowed) == 256u64
         assert d.cache.radix.peek_matched_tokens(units512.view_of(), false, .ExactAllowed) == 256u64
         assert cache_num_free(d.cache) == 128u64
-        std.sync.Channel.release(move ch)
+        assert assert_cancelled_events(move ch).is_empty()
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
@@ -4781,7 +4627,7 @@ test "I2 v3 regression: duplicate Exact-End during pending async offload syncs e
         pending_ckpt_offload_mode: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -4982,7 +4828,7 @@ test "VRAM concurrency cap queues extra waiters while keeping MTP speculation ac
         total_vram_bytes: 24576u64 * mib,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 512u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -5043,7 +4889,7 @@ test "idle GPU checkpoint pool trim reclaims VRAM and unlocks admitting a blocke
         pooled_free_ckpt_bytes: 256u64 * mib,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 512u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -5101,7 +4947,7 @@ test "run_engine_actor idle cooldown trims working pool once on timeout and skip
         defer std.sync.Shared.release_mutex(move st_a)
         let trims = std.sync.Channel.new<u64>(2)
         defer std.sync.Channel.release(move trims)
-        provide { StatePoolMockRunner(st_a), ObserveTrim(trims), NoopNotifier } {
+        provide { StatePoolMockRunner(st_a, .None), ObserveTrim(trims), NoopNotifier } {
             let model = test_qwen4_model(64u32, 16u32, 256u32, false)?
             let cmd_ch = std.sync.Channel.new<Request>(4u64)
             let cmd_tx = cmd_ch.sink()
@@ -5141,7 +4987,7 @@ test "run_engine_actor idle cooldown trims working pool once on timeout and skip
             total_vram_bytes: 24576u64 * mib,
         })
         defer std.sync.Shared.release_mutex(move st_b)
-        provide { StatePoolMockRunner(st_b), IgnoreTrim, NoopNotifier } {
+        provide { StatePoolMockRunner(st_b, .None), IgnoreTrim, NoopNotifier } {
             let model = test_qwen4_model(64u32, 16u32, 256u32, false)?
             let cmd_ch = std.sync.Channel.new<Request>(4u64)
             let cmd_tx = cmd_ch.sink()
@@ -5180,7 +5026,7 @@ test "run_engine_actor idle cooldown trims working pool once on timeout and skip
 test "tiered KV model with host_cache_tokens=0 still enables Host GDN checkpoints via host_backing_tokens" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // Tiered 1M INT4 KV (65536 blocks * 16 = 1M tokens, gpu_kv_blocks = 8192) with host_cache_tokens = 0.
         let tiered_model = test_qwen4_model(65536u32, 16u32, 1048576u32, false)?
         tiered_model.meta.config.head_dim = 256u32
@@ -5246,7 +5092,7 @@ test "vision VRAM trim covers mixed [text, image] queue and reclaims idle checkp
         pooled_free_ckpt_bytes: 128u64 * mib,
     })
     defer std.sync.Shared.release_mutex(move st_mix)
-    provide { StatePoolMockRunner(st_mix), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_mix, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 256u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -5292,7 +5138,7 @@ test "vision VRAM trim covers mixed [text, image] queue and reclaims idle checkp
         pooled_free_ckpt_bytes: 256u64 * mib,
     })
     defer std.sync.Shared.release_mutex(move st_one)
-    provide { StatePoolMockRunner(st_one), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_one, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 256u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -5339,7 +5185,7 @@ test "dense zero-freed idle trim fires once per idle period without busy-looping
         defer std.sync.Shared.release_mutex(move st)
         let trims = std.sync.Channel.new<u64>(2)
         defer std.sync.Channel.release(move trims)
-        provide { StatePoolMockRunner(st), ObserveTrim(trims), NoopNotifier } {
+        provide { StatePoolMockRunner(st, .None), ObserveTrim(trims), NoopNotifier } {
             let model = test_model(64u32, 16u32, 256u32)?
             let cmd_ch = std.sync.Channel.new<Request>(4u64)
             let cmd_tx = cmd_ch.sink()
@@ -5390,7 +5236,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
     defer std.sync.Shared.release_mutex(move st)
     let wc = std.sync.Shared.new_mutex(WakeCounter {})
     defer std.sync.Shared.release_mutex(move wc)
-    provide { SpecMockRunner(st), CountingNotifier(wc) } {
+    provide { SpecMockRunner(st, .None), CountingNotifier(wc) } {
         let model = test_qwen4_model(64u32, 4u32, 256u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
         assert model.speculation.full_width_single && model.speculative_rounds() && model.speculation.max_drafts == 7u32
@@ -5537,7 +5383,7 @@ test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe w
         suffix_ready: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(128u32, 4u32, 256u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
         assert model.speculation.full_width_single && model.speculative_rounds()
@@ -5717,7 +5563,7 @@ test "B1/#62 regression: grammar deadlock and media error under full channel que
 test "B6 regression: grammar rejection under full channel preserves Failed and never commits prefix" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, force_sample_token: .Some(65u32) })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(8u32, 4u32, 32u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 0u64, max_num_batched_tokens: 16u32 }
@@ -5815,7 +5661,7 @@ test "N1 regression: failed lookahead never duplicates EOS terminal event or pub
     // Lookahead submit failure after prior EOS must not publish prefix or save a recurrent checkpoint.
     let st_p = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, force_sample_token: .Some(999u32) })
     defer std.sync.Shared.release_mutex(move st_p)
-    provide { StatePoolMockRunner(st_p), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_p, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(8u32, 4u32, 32u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 0u64, max_num_batched_tokens: 16u32 }
@@ -6058,7 +5904,7 @@ test "N2 regression: preempted replay stops when blocks cannot cross progress bo
     // Part 3: Prefix caching + recurrent checkpoints stays side-effect-free while blocked and restores on cancel.
     let st3 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st3)
-    provide { StatePoolMockRunner(st3), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st3, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(2u32, 4u32, 16u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6173,7 +6019,7 @@ test "N3 regression: waiting queue flushes backpressure without sampling past fu
     // Part 3: Unadmissible waiters must not interrupt speculative decoding for a healthy running sequence.
     let st3 = std.sync.Shared.new_mutex(SpecMockState {})
     defer std.sync.Shared.release_mutex(move st3)
-    provide { SpecMockRunner(st3), NoopNotifier } {
+    provide { SpecMockRunner(st3, .None), NoopNotifier } {
         let model = test_qwen4_model(2u32, 16u32, 32u32, false, false, 3u32)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6222,7 +6068,7 @@ test "N3 regression: waiting queue flushes backpressure without sampling past fu
     // Part 4: Partial-prefix waiter diverging mid-block at index 17 must not break 1-step overlap or mutate hit counts.
     let st4 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st4)
-    provide { StatePoolMockRunner(st4), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st4, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(4u32, 16u32, 64u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6365,7 +6211,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
     for (len_a, len_b, want_w) in pairs {
         let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32] })
         defer std.sync.Shared.release_mutex(move st)
-        provide { SpecMockRunner(st), NoopNotifier } {
+        provide { SpecMockRunner(st, .None), NoopNotifier } {
             let model = test_qwen4_model(3u32, 16u32, 48u32, false, false, 7u32)?
             defer core.LoadedModel.close(move model)
             let cfg = Config {
@@ -6405,7 +6251,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
     // Tight-KV fixed 1..7, narrow tail, single-lane 31 vs narrow KV, and B=9 non-uniform MTP reservation.
     let st2 = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32] })
     defer std.sync.Shared.release_mutex(move st2)
-    provide { SpecMockRunner(st2), NoopNotifier } {
+    provide { SpecMockRunner(st2, .None), NoopNotifier } {
         let model_tight = test_qwen4_model(3u32, 16u32, 64u32, true)?
         defer core.LoadedModel.close(move model_tight)
         let cfg_tight = Config {
@@ -6498,7 +6344,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
     // Batch periodic decode anchor clamping with real RecurrentAnchor policy (StatePoolMockRunner).
     let st3 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st3)
-    provide { StatePoolMockRunner(st3), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st3, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(8u32, 16u32, 128u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6546,7 +6392,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
 test "K1: host checkpoint transient OOM preserves valid host subtree while corruption invalidates it" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6652,7 +6498,7 @@ test "K1: host checkpoint transient OOM preserves valid host subtree while corru
 test "M1: disabled prefix caching skips image hashing while preserving MRoPE positions" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 256u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6706,7 +6552,7 @@ test "M2: vision features release after last image ticket collects while preserv
     // Part A: Multi-chunk prefill + 1-step overlap with temporary VisionLease (prefix disabled).
     let st_a = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st_a)
-    provide { StatePoolMockRunner(st_a), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_a, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 256u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6766,7 +6612,7 @@ test "M2: vision features release after last image ticket collects while preserv
     // recomputes cleanly from preserved `s.images` with exact MRoPE.
     let st_b = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st_b)
-    provide { StatePoolMockRunner(st_b), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_b, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(6u32, 4u32, 256u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6854,7 +6700,7 @@ test "capture_seq_checkpoint distinguishes existing anchor and rechecks after as
         fail_ckpt_sync: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -6933,11 +6779,8 @@ test "capture_seq_checkpoint distinguishes existing anchor and rechecks after as
 test "maybe_expand_grouped_prefill expands solo offloaded pure-text prefill and respects hints and guards" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
-        let base_model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
-        let meta = base_model.meta.clone()
-        core.LoadedModel.close(move base_model)
-        let model = core.LoadedModel.from_handle(1u64, move meta, 2048u32, 16u32, core.Speculation {}, .Grouped)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = core.LoadedModel.from_handle(1u64, qwen4_meta(32768u32, false), 2048u32, 16u32, core.Speculation {}, .Grouped)
         defer core.LoadedModel.close(move model)
 
         let cfg = Config {
@@ -6990,134 +6833,70 @@ test "maybe_expand_grouped_prefill expands solo offloaded pure-text prefill and 
     }
 }
 
+priv fn tiered_prefill_fixture() -> (core.LoadedModel, Config) needs { core.ModelRunner } fails { core.EngineError } {
+    let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+    model.meta.config.head_dim = 256u32
+    model.meta.kv_cache_dtype = .Int4
+    model.meta.gpu_kv_blocks = 1024u32
+    assert model.is_tiered_kv() && model.effective_gpu_kv_blocks() == 1024u32
+    (move model, Config {
+        prefix_caching: true, max_concurrent: 4u32, host_cache_tokens: 0u64, max_num_batched_tokens: 8192u32,
+    })
+}
+
 test "Phase 5: scheduler grouped-prefill fast path adopts long tiered prompts and matches .None fallback identically" {
-    // Tiered INT4 Qwen4: num_kv_blocks = 2048 (32768 tokens), gpu_kv_blocks = 1024 (16384 hot tokens).
-    // Prompt = 17408 tokens (> 16384 gpu_kv_tokens and >= 2 * chunk_size=8192; 3 fallback chunks instead of 34).
+    // The prompt exceeds both the 16384-token hot tier and two prefill chunks.
     let prompt = make_prompt(42u32, 17408u32)
+    let grouped_tokens: Vec<u32> = []
+    for grouped in [true, false] {
+        let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, grouped_prefill_enabled: grouped })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+            let (model, cfg) = tiered_prefill_fixture()?
+            defer core.LoadedModel.close(move model)
+            let d = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move d, model)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(Request.new(prompt.clone(), 4u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
 
-    // 1. Run with grouped prefill enabled (fast path completes all 17408 prompt tokens in 1 step,
-    //    publishes Exact-End Radix anchor, and transitions seamlessly into decode).
-    let st_gp = std.sync.Shared.new_mutex(StatePoolMock {
-        block_size: 16u32,
-        grouped_prefill_enabled: true,
-    })
-    defer std.sync.Shared.release_mutex(move st_gp)
-    let gp_tokens: Vec<u32> = []
-    let gp_finish: Option<core.FinishReason> = .None
-    provide { StatePoolMockRunner(st_gp), IgnoreTrim, NoopNotifier } {
-        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
-        model.meta.config.head_dim = 256u32
-        model.meta.kv_cache_dtype = .Int4
-        model.meta.gpu_kv_blocks = 1024u32
-        defer core.LoadedModel.close(move model)
-        assert model.is_tiered_kv() && model.effective_gpu_kv_blocks() == 1024u32
-
-        let cfg = Config {
-            prefix_caching: true,
-            max_concurrent: 4u32,
-            host_cache_tokens: 0u64,
-            max_num_batched_tokens: 8192u32,
+            let woke = d.step(model, cfg)
+            assert d.running.len() == 1u64
+            std.sync.Shared.with_mutex(st, { s =>
+                assert s.grouped_prefill_calls == 1u32
+                assert s.grouped_prefill_accepted == (if grouped { 1u32 } else { 0u32 })
+                if grouped {
+                    assert s.grouped_prefill_last_tokens == 17408u64
+                    assert s.grouped_prefill_last_start_pos == 0u32
+                }
+            })
+            if grouped {
+                assert woke && d.pending.is_none()
+                assert d.running[0].num_computed == 17408u32 && d.running[0].generated_count == 1u32
+                let units = kv.encode_cache_units(prompt.view_of(), [], 0xFFFFFFFFu32)
+                assert d.cache.radix.has_exact_checkpoint_at_units(units.view_of())
+            } else {
+                // Fallback must return all blocks beyond the first chunk.
+                assert d.running[0].num_computed == 8192u32
+                assert d.running[0].prefix_blocks.len() + d.running[0].owned_blocks.len() == 512u64
+            }
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let (toks, fin) = collect_events(move ch)
+            assert toks.len() == 4u64 && fin == .Some(core.FinishReason.Length)
+            assert cache_num_free(d.cache) == 2048u64
+            if grouped { grouped_tokens = toks } else { assert toks == grouped_tokens }
         }
-        let d = TestDriver.new(model, cfg)?
-        defer TestDriver.close(move d, model)
-
-        let ch = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(prompt.clone(), 4u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
-
-        // Step 1 executes grouped prefill for the full 17408-token prompt and emits token 1 immediately.
-        let woke = d.step(model, cfg)
-        assert woke
-        assert d.running.len() == 1u64
-        assert d.running[0].num_computed == 17408u32
-        assert d.running[0].generated_count == 1u32
-        assert d.pending.is_none()
-        std.sync.Shared.with_mutex(st_gp, { s =>
-            assert s.grouped_prefill_calls == 1u32
-            assert s.grouped_prefill_accepted == 1u32
-            assert s.grouped_prefill_last_tokens == 17408u64
-            assert s.grouped_prefill_last_start_pos == 0u32
-        })
-        // Exact-End Radix anchor at 17408 must already be published!
-        let units = kv.encode_cache_units(prompt.view_of(), [], 0xFFFFFFFFu32)
-        assert d.cache.radix.has_exact_checkpoint_at_units(units.view_of())
-
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (toks, fin) = collect_events(move ch)
-        gp_tokens = toks
-        gp_finish = fin
-        assert cache_num_free(d.cache) == 2048u64
-    }
-    assert gp_tokens.len() == 4u64 && gp_finish == .Some(core.FinishReason.Length)
-
-    // 2. Run identical request with grouped prefill returning .None -> seamless fallback to standard chunked prefill!
-    let st_fb = std.sync.Shared.new_mutex(StatePoolMock {
-        block_size: 16u32,
-        grouped_prefill_enabled: false,
-    })
-    defer std.sync.Shared.release_mutex(move st_fb)
-    let fb_tokens: Vec<u32> = []
-    let fb_finish: Option<core.FinishReason> = .None
-    provide { StatePoolMockRunner(st_fb), IgnoreTrim, NoopNotifier } {
-        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
-        model.meta.config.head_dim = 256u32
-        model.meta.kv_cache_dtype = .Int4
-        model.meta.gpu_kv_blocks = 1024u32
-        defer core.LoadedModel.close(move model)
-
-        let cfg = Config {
-            prefix_caching: true,
-            max_concurrent: 4u32,
-            host_cache_tokens: 0u64,
-            max_num_batched_tokens: 8192u32,
-        }
-        let d = TestDriver.new(model, cfg)?
-        defer TestDriver.close(move d, model)
-
-        let ch = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(prompt.clone(), 4u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
-
-        // Step 1 attempts grouped prefill, gets .None, trims extra blocks, and falls back to 8192-tok chunk 0!
-        let _ = d.step(model, cfg)
-        assert d.running.len() == 1u64
-        assert d.running[0].num_computed == 8192u32
-        assert d.running[0].prefix_blocks.len() + d.running[0].owned_blocks.len() == 512u64 // trimmed cleanly back to 8192 / 16 = 512 blocks!
-        std.sync.Shared.with_mutex(st_fb, { s =>
-            assert s.grouped_prefill_calls == 1u32
-            assert s.grouped_prefill_accepted == 0u32
-        })
-
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (toks, fin) = collect_events(move ch)
-        fb_tokens = toks
-        fb_finish = fin
-        assert cache_num_free(d.cache) == 2048u64
-    }
-    assert fb_tokens.len() == 4u64 && fb_finish == .Some(core.FinishReason.Length)
-    for i in 0u64..4u64 {
-        assert gp_tokens[i] == fb_tokens[i]
     }
 
-    // 3. Stop at the first hint. A replay boundary near the tail still permits grouping.
+    // Stop at the first hint. A replay boundary near the tail still permits grouping.
     let st_hint = std.sync.Shared.new_mutex(StatePoolMock {
         block_size: 16u32,
         grouped_prefill_enabled: true,
     })
     defer std.sync.Shared.release_mutex(move st_hint)
-    provide { StatePoolMockRunner(st_hint), IgnoreTrim, NoopNotifier } {
-        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
-        model.meta.config.head_dim = 256u32
-        model.meta.kv_cache_dtype = .Int4
-        model.meta.gpu_kv_blocks = 1024u32
+    provide { StatePoolMockRunner(st_hint, .None), IgnoreTrim, NoopNotifier } {
+        let (model, cfg) = tiered_prefill_fixture()?
         defer core.LoadedModel.close(move model)
-
-        let cfg = Config {
-            prefix_caching: true,
-            max_concurrent: 4u32,
-            host_cache_tokens: 0u64,
-            max_num_batched_tokens: 8192u32,
-        }
         for (len, hint, end) in [(17408u32, 8192u64, 8192u32), (17408u32, 17403u64, 17392u32), (17413u32, 17408u64, 17408u32)] {
             let d = TestDriver.new(model, cfg)?
             defer TestDriver.close(move d, model)
@@ -7142,61 +6921,40 @@ test "Phase 5: scheduler grouped-prefill fast path adopts long tiered prompts an
         }
     }
 
-    // 4. Unaligned prompt under recurrent prefix caching stops grouped prefill at align_down_block,
-    //    captures the full-block Radix checkpoint, finishes the 1..bs-1 tail in one standard step,
-    //    and serves a second identical request with full prefix cache hit!
+    // An unaligned replay reuses the checkpoint before the final partial block.
     let unaligned_prompt = prompt.clone()
-    unaligned_prompt.push(999u32) // 17409 tokens (17408 + 1)
+    unaligned_prompt.push(999u32)
     let st_unaligned = std.sync.Shared.new_mutex(StatePoolMock {
         block_size: 16u32,
         grouped_prefill_enabled: true,
     })
     defer std.sync.Shared.release_mutex(move st_unaligned)
-    provide { StatePoolMockRunner(st_unaligned), IgnoreTrim, NoopNotifier } {
-        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
-        model.meta.config.head_dim = 256u32
-        model.meta.kv_cache_dtype = .Int4
-        model.meta.gpu_kv_blocks = 1024u32
+    provide { StatePoolMockRunner(st_unaligned, .None), IgnoreTrim, NoopNotifier } {
+        let (model, cfg) = tiered_prefill_fixture()?
         defer core.LoadedModel.close(move model)
-
-        let cfg = Config {
-            prefix_caching: true,
-            max_concurrent: 4u32,
-            host_cache_tokens: 0u64,
-            max_num_batched_tokens: 8192u32,
-        }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
         // A warm cost model must not suppress the deliberate aligned stop before the tail.
         d.timing.observe(0u64, 1024u64, 80000u64)
 
-        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
-
-        // Step 1: grouped prefill processes 0..17408 (aligned) without sampling and publishes anchor!
-        let _ = d.step(model, cfg)
-        assert d.running.len() == 1u64
-        assert d.running[0].num_computed == 17408u32
-        assert d.running[0].generated_count == 0u32
-        let aligned_units = kv.encode_cache_units(unaligned_prompt.view_of()[0u64..17408u64], [], 0xFFFFFFFFu32)
-        assert d.cache.radix.has_exact_checkpoint_at_units(aligned_units.view_of())
-
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (toks1, fin1) = collect_events(move ch1)
-        assert toks1.len() == 3u64 && fin1 == .Some(core.FinishReason.Length)
-
-        // Request 2 with identical unaligned prompt hits the 17408-token cached prefix immediately!
-        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
-        let _ = d.step(model, cfg)
-        assert d.running.len() == 1u64 && d.running[0].cached_tokens == 17408u64
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (toks2, fin2) = collect_events(move ch2)
-        assert toks2.len() == 3u64 && fin2 == .Some(core.FinishReason.Length)
-        for i in 0u64..3u64 {
-            assert toks1[i] == toks2[i]
+        let first: Vec<u32> = []
+        for replay in [false, true] {
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(Request.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            let _ = d.step(model, cfg)
+            assert d.running.len() == 1u64
+            if replay {
+                assert d.running[0].cached_tokens == 17408u64
+            } else {
+                assert d.running[0].num_computed == 17408u32 && d.running[0].generated_count == 0u32
+                let units = kv.encode_cache_units(prompt.view_of(), [], 0xFFFFFFFFu32)
+                assert d.cache.radix.has_exact_checkpoint_at_units(units.view_of())
+            }
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let (toks, fin) = collect_events(move ch)
+            assert toks.len() == 3u64 && fin == .Some(core.FinishReason.Length)
+            if replay { assert toks == first } else { first = toks }
         }
         std.sync.Shared.with_mutex(st_unaligned, { s =>
             assert s.grouped_prefill_calls == 1u32
@@ -7209,6 +6967,7 @@ test "Phase 5: scheduler grouped-prefill fast path adopts long tiered prompts an
 priv struct TimingProbe {
     now_ns: u64 = 0u64
     now_calls: u64 = 0u64
+    speech: bool = false
     lines: Vec<str> = []
 }
 
@@ -7216,6 +6975,8 @@ priv layer ProbeNotifier(probe: std.sync.Shared<std.sync.Mutex<TimingProbe>>): N
     fn wake() {}
 
     fn schedule_now_ns() -> u64 { std.sync.Shared.with_mutex(probe, { p => p.now_ns }) }
+
+    fn speech_active() -> bool { std.sync.Shared.with_mutex(probe, { p => p.speech }) }
 
     fn timing_now_ns() -> u64 {
         std.sync.Shared.with_mutex(probe, { mut p =>
@@ -7226,6 +6987,102 @@ priv layer ProbeNotifier(probe: std.sync.Shared<std.sync.Mutex<TimingProbe>>): N
 
     fn log_timing(line: str) {
         std.sync.Shared.with_mutex(probe, { mut p => p.lines.push(line.clone()) })
+    }
+}
+
+test "active speech bounds actual submitted prefill and disables grouped prefill fast paths" {
+    let probe = std.sync.Shared.new_mutex(TimingProbe { speech: true })
+    defer std.sync.Shared.release_mutex(move probe)
+
+    // 1. Tiered KV grouped prefill (`try_run_grouped_prefill`) must stay disabled while speech is active,
+    //    submitting only the speech-bounded chunk via `submit_step`, and resume once speech ends.
+    let st_tiered = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_tiered)
+    provide { StatePoolMockRunner(st_tiered, .None), IgnoreTrim, ProbeNotifier(probe) } {
+        let (model, cfg) = tiered_prefill_fixture()?
+        defer core.LoadedModel.close(move model)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        d.timing.observe(0u64, 1000u64, 200000u64)
+        let expected_budget = work_budget(NextWork { speech: true, prefill: 17408u64 }, d.timing, 8192u64)
+        let expected_chunk = core.align_down_block(expected_budget, 16u64)
+        assert expected_chunk > 0u64 && expected_chunk <= expected_budget && expected_budget < 8192u64
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(42u32, 17408u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed.to_u64() == expected_chunk
+        std.sync.Shared.with_mutex(st_tiered, { s =>
+            assert s.grouped_prefill_calls == 0u32
+            assert s.last_batch_positions.len() == expected_chunk
+            assert s.total_query_tokens == expected_chunk
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1) = collect_events(move ch1)
+        assert t1.len() == 1u64 && f1 == .Some(.Length)
+        assert std.sync.Shared.with_mutex(st_tiered, { s => s.grouped_prefill_calls == 0u32 })
+
+        // Once speech clears, a fresh long prompt takes the tiered grouped-prefill fast path.
+        std.sync.Shared.with_mutex(probe, { mut p => p.speech = false })
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(500u32, 17408u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert std.sync.Shared.with_mutex(st_tiered, { s =>
+            s.grouped_prefill_calls == 1u32 && s.grouped_prefill_accepted == 1u32
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t2, f2) = collect_events(move ch2)
+        assert t2.len() == 1u64 && f2 == .Some(.Length)
+    }
+
+    // 2. Offloaded macro-chunk expansion (`maybe_expand_grouped_prefill`) must also respect the
+    //    speech budget on actual `submit_step` submissions, then expand once speech clears.
+    std.sync.Shared.with_mutex(probe, { mut p => p.speech = true })
+    let st_macro = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st_macro)
+    provide { StatePoolMockRunner(st_macro, .None), IgnoreTrim, ProbeNotifier(probe) } {
+        let model = core.LoadedModel.from_handle(1u64, qwen4_meta(32768u32, false), 2048u32, 16u32, core.Speculation {}, .Grouped)
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        d.timing.observe(0u64, 1000u64, 200000u64)
+        let expected_budget = work_budget(NextWork { speech: true, prefill: 20000u64 }, d.timing, 2048u64)
+        let expected_chunk = core.align_down_block(expected_budget, 16u64)
+        assert expected_chunk > 0u64 && expected_chunk <= expected_budget && expected_budget < 2048u64
+
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 20000u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed.to_u64() == expected_chunk
+        std.sync.Shared.with_mutex(st_macro, { s =>
+            assert s.last_batch_positions.len() == expected_chunk
+            assert s.total_query_tokens == expected_chunk
+        })
+
+        // Clearing speech allows the next step to expand into a grouped macro-chunk (> 2048).
+        std.sync.Shared.with_mutex(probe, { mut p => p.speech = false })
+        let _ = d.step(model, cfg)
+        std.sync.Shared.with_mutex(st_macro, { s =>
+            assert s.last_batch_positions.len() > 2048u64
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert toks.len() == 1u64 && fin == .Some(.Length)
     }
 }
 
@@ -7339,7 +7196,7 @@ test "request timing: speculative path records first token and decode finish acc
     let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [4u32, 4u32] })
     defer std.sync.Shared.release_mutex(move st)
 
-    provide { SpecMockRunner(st), ProbeNotifier(probe) } {
+    provide { SpecMockRunner(st, .None), ProbeNotifier(probe) } {
         let model = test_qwen4_model(32u32, 4u32, 128u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 32u32 }
@@ -7410,7 +7267,7 @@ test "request timing: backpressure logs once and waiting cancel logs cancelled s
         assert fin1 == .Some(.Length)
         let _ = collect_events(move ch1)
         std.sync.Shared.release_atomic(move c2)
-        let _ = collect_events(move ch2)
+        assert assert_cancelled_events(move ch2).is_empty()
     }
 
     let lines = probe_lines(probe)
@@ -7579,7 +7436,7 @@ test "low VRAM reclaims idle vision features but never borrows bytes from an act
         total_vram_bytes: 24576u64 * 1048576u64,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 512u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { max_concurrent: 4u32 }
@@ -7641,7 +7498,7 @@ test "low VRAM admission reclaims idle images for growth shortfall above 256 MiB
         defer_image_free_vram: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(128u32, 16u32, 512u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { max_concurrent: 4u32, max_num_batched_tokens: 128u32 }
@@ -7707,7 +7564,7 @@ test "low VRAM admission offloads idle GPU checkpoint asynchronously to L2, prot
         pool_freed_ckpts: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 512u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -7807,7 +7664,7 @@ test "low VRAM admission falls back to dropping idle GPU checkpoint on L2 failur
         fail_ckpt_offload: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 512u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -7887,7 +7744,7 @@ test "low VRAM admission keeps Host checkpoint on L2 instead of reloading it int
         pool_freed_ckpts: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 512u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -7989,7 +7846,7 @@ test "low VRAM admission keeps Host checkpoint on L2 instead of reloading it int
         pool_freed_ckpts: true,
     })
     defer std.sync.Shared.release_mutex(move st_kv)
-    provide { StatePoolMockRunner(st_kv), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_kv, .None), IgnoreTrim, NoopNotifier } {
         // Tiny 4-block KV pool (64 tokens total).
         let model = test_qwen4_model(4u32, 16u32, 64u32, false, true)?
         defer core.LoadedModel.close(move model)
@@ -8089,7 +7946,7 @@ test "low VRAM admission keeps Host checkpoint on L2 instead of reloading it int
 priv fn assert_independent_spec_subbatch(mode: u32) fails { core.EngineError } {
     let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32], defer_media: true })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(96u32, 4u32, 256u32, true, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 3u32, max_num_batched_tokens: 16u32 }
@@ -8154,7 +8011,7 @@ test "sub-batch speculation: solo, pending image neighbor, and long prefill neig
 test "sub-batch speculation skips backpressured middle sequence in order without yielding" {
     let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32] })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 128u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 3u32, max_num_batched_tokens: 32u32 }
@@ -8221,7 +8078,7 @@ test "sub-batch speculation isolates grammar rejection, recoverable spec errors,
         defer_media: true,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 128u32, true, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 3u32, max_num_batched_tokens: 32u32 }
@@ -8283,7 +8140,7 @@ test "sub-batch speculation isolates grammar rejection, recoverable spec errors,
             fail_next_spec_collect: fail_on_collect,
         })
         defer std.sync.Shared.release_mutex(move st2)
-        provide { SpecMockRunner(st2), NoopNotifier } {
+        provide { SpecMockRunner(st2, .None), NoopNotifier } {
             let model = test_qwen4_model(64u32, 4u32, 128u32, true, true)?
             defer core.LoadedModel.close(move model)
             let cfg = Config { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 32u32 }
@@ -8324,7 +8181,7 @@ test "sub-batch speculation isolates grammar rejection, recoverable spec errors,
     // Part 3: Idle cancelled neighbor is dropped before speculation so its KV blocks are freed immediately.
     let st3 = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32], defer_media: true })
     defer std.sync.Shared.release_mutex(move st3)
-    provide { SpecMockRunner(st3), NoopNotifier } {
+    provide { SpecMockRunner(st3, .None), NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 128u32, true, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 32u32 }
@@ -8352,24 +8209,21 @@ test "sub-batch speculation isolates grammar rejection, recoverable spec errors,
         assert std.sync.Shared.with_mutex(st3, { s => s.active_images == 0u32 })
         while !d.idle() { let _ = d.step(model, cfg) }
         let (ta, fa) = collect_events(move ch_a)
-        let (tc, fc) = collect_events(move ch_c)
         assert fa == .Some(.Length) && ta.len() == 12u64
-        assert tc.is_empty() && fc.is_none()
+        assert assert_cancelled_events(move ch_c).is_empty()
         assert cache_num_free(d.cache) == 32u64
     }
 
     // Part 4: Mid-collect cancellation of one speculative member drops only that member without
     // losing tokens on its sibling speculative member or disturbing a non-member neighbor.
     let cancel_mid = std.sync.Shared.new_atomic<bool>(false)
-    let cancel_mid_runner = cancel_mid.share()
-    defer std.sync.Shared.release_atomic(move cancel_mid_runner)
     defer std.sync.Shared.release_atomic(move cancel_mid)
     let st4 = std.sync.Shared.new_mutex(SpecMockState {
         accept_pattern: [3u32],
         defer_media: true,
     })
     defer std.sync.Shared.release_mutex(move st4)
-    provide { CancelSpecMockRunner(st4, cancel_mid_runner), NoopNotifier } {
+    provide { SpecMockRunner(st4, .Some(cancel_mid)), NoopNotifier } {
         let model = test_qwen4_model(64u32, 4u32, 128u32, true, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 3u32, max_num_batched_tokens: 32u32 }
@@ -8397,10 +8251,9 @@ test "sub-batch speculation isolates grammar rejection, recoverable spec errors,
         std.sync.Shared.with_mutex(st4, { mut s => s.defer_media = false })
         while !d.idle() { let _ = d.step(model, cfg) }
 
-        let (td, fd) = collect_events(move ch_drop)
         let (ti, fi) = collect_events(move ch_img)
         let (tk, fk) = collect_events(move ch_keep)
-        assert td == [11u32] && fd.is_none()
+        assert assert_cancelled_events(move ch_drop) == [11u32]
         assert fi == .Some(.Length) && ti.len() == 4u64
         assert fk == .Some(.Length) && tk.len() == 10u64
         assert cache_num_free(d.cache) == 64u64 && std.sync.Shared.with_mutex(st4, { s => s.active_images == 0u32 })
@@ -8410,7 +8263,7 @@ test "sub-batch speculation isolates grammar rejection, recoverable spec errors,
 test "sub-batch speculation isolates synchronous anchor publish to committed members" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(32u32, 16u32, 256u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -8473,7 +8326,7 @@ test "sub-batch speculation isolates synchronous anchor publish to committed mem
 test "vision decoupling: KV completion credit prevents mutual exhaustion while admitting fitting short text" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, media_ready: false })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         // 5 blocks total (20 tokens). R1 needs 4 blocks (16 tokens: 4 pre-image + 8 image + 4 tail).
         // R2 also needs 4 blocks (cannot co-complete with R1 in 5 blocks). T needs 1 block (fits alongside R1!).
         let model = test_qwen4_model(5u32, 4u32, 32u32, false, true)?
@@ -8562,7 +8415,7 @@ test "shared image cancellation transfers ownership without allocating waiting K
         total_vram_bytes: 24576u64 * mib,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(32u32, 4u32, 128u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -8593,7 +8446,7 @@ test "shared image cancellation transfers ownership without allocating waiting K
         // Cancel waiter 1 while its encode is in flight: waiter 1 drops its lease and waiter 2 starts encoding.
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c1, { a => a.store(true, std.sync.Ordering.Release) })
         let _ = d.step(model, cfg)
-        std.sync.Channel.release(move ch1)
+        assert assert_cancelled_events(move ch1).is_empty()
         assert d.running.len() == 1u64 && d.running[0].media_pending
         assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 2u32 && s.active_image_ids.len() == 1u64 })
 
@@ -8622,7 +8475,7 @@ test "sub-batch speculation: tight KV zero-extra fallback and continuous short g
     // hijack a zero-extra pos=8 peer regardless of ordering in running.
     let st = std.sync.Shared.new_mutex(SpecMockState { accept_pattern: [3u32] })
     defer std.sync.Shared.release_mutex(move st)
-    provide { SpecMockRunner(st), NoopNotifier } {
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
         let model = test_qwen4_model(4u32, 16u32, 64u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -8667,7 +8520,7 @@ test "sub-batch speculation: tight KV zero-extra fallback and continuous short g
     defer std.sync.Shared.release_mutex(move st2)
     let probe = std.sync.Shared.new_mutex(TimingProbe { now_ns: 1_000_000u64 })
     defer std.sync.Shared.release_mutex(move probe)
-    provide { SpecMockRunner(st2), ProbeNotifier(probe) } {
+    provide { SpecMockRunner(st2, .None), ProbeNotifier(probe) } {
         let model = test_qwen4_model(64u32, 4u32, 128u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 32u32 }
@@ -8705,7 +8558,7 @@ test "sub-batch speculation: tight KV zero-extra fallback and continuous short g
 test "image boundary restores all patches after feature eviction and keeps the exact conversation end" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -8785,7 +8638,7 @@ priv fn make_img_prompt(prefix_base: u32, prefix_len: u32, img_tokens: u32, suff
 test "pending media coalesces only peers sharing both text and the same image" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, media_ready: false })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -8877,7 +8730,7 @@ test "ready prefill keeps its final chunk and backfills a shorter waiter" {
 test "greedy expansion respects a shared fork beyond the exhausted prefill budget" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, media_ready: false })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -8925,7 +8778,7 @@ test "greedy expansion respects a shared fork beyond the exhausted prefill budge
 test "isolated greedy prefill recovers decode slots only up to ready image data" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 512u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 2u32, max_num_batched_tokens: 128u32 }
@@ -8957,7 +8810,7 @@ test "isolated greedy prefill recovers decode slots only up to ready image data"
 test "greedy prompts reuse the correct branch across changing prefill budgets" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 1u32, host_cache_tokens: 4096u64 }
@@ -8988,7 +8841,7 @@ test "ChunkStart cross-shape reuse handles pending/Host offload, evicted short T
     // Part A: Pending checkpoint offload + Host restore + evicted short Text branch.
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, pending_ckpt_offload_mode: true })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg_128 = Config { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 8192u64, max_num_batched_tokens: 128u32 }
@@ -9105,7 +8958,7 @@ test "ChunkStart cross-shape reuse handles pending/Host offload, evicted short T
 test "queue-aware fork captures shared prefix with zero admission slots and survives Host churn until first hit" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
@@ -9231,7 +9084,7 @@ priv fn setup_shallow_and_pending_deep_tree(
 test "host restore reserves only uncovered images and in-flight vision work" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, pool_capacity: 2u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(64u32, 16u32, 512u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 4096u64 }
@@ -9297,7 +9150,7 @@ test "admission waits for profitable checkpoints and falls back to the ready bra
             fail_ckpt_sync: c.fail_sync,
         })
         defer std.sync.Shared.release_mutex(move st)
-        provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
             let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
             defer core.LoadedModel.close(move model)
             let cfg = Config { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 8192u64, max_num_batched_tokens: 256u32 }
@@ -10239,7 +10092,7 @@ test "exact image boundary handles cancellation, step failure, and tight-KV/copy
         assert d.cache.pending_staged.len() == 1u64
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c1_flag, { a => a.store(true, std.sync.Ordering.Release) })
         while !d.idle() { let _ = d.step(model, cfg, false) }
-        std.sync.Channel.release(move ch1)
+        assert assert_cancelled_events(move ch1).is_empty()
         let (_, f2, c2) = collect_events_with_cache(move ch2)
         assert f2 == .Some(.Length) && c2 == 340u64
         assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
@@ -10281,7 +10134,8 @@ test "exact image boundary handles cancellation, step failure, and tight-KV/copy
         let _ = d.step(model, cfg, false)
         std.sync.Shared.with_mutex(st_fail, { mut s => s.fail_collect = false })
         while !d.idle() { let _ = d.step(model, cfg, false) }
-        let _ = collect_events_with_cache(move ch1)
+        let (fail_toks, fail_msg) = assert_failed_event(move ch1)
+        assert fail_toks.is_empty() && fail_msg.contains("simulated collect_step failure")
         let (_, f2, c2) = collect_events_with_cache(move ch2)
         assert f2 == .Some(.Length) && c2 == 0u64
         assert cache_num_free(d.cache) == 64u64
@@ -10536,7 +10390,7 @@ test "tight KV admission respects running_reserved_blocks across refresh, prefil
     for step_cap in [1024u32, 800u32] {
         let st2 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
         defer std.sync.Shared.release_mutex(move st2)
-        provide { StatePoolMockRunner(st2), IgnoreTrim, NoopNotifier } {
+        provide { StatePoolMockRunner(st2, .None), IgnoreTrim, NoopNotifier } {
             let model = test_qwen4_model(64u32, 16u32, 1024u32, false)?
             defer core.LoadedModel.close(move model)
             let cfg = Config { prefix_caching: true, max_concurrent: 4u32, host_cache_tokens: 0u64, max_num_batched_tokens: step_cap }
@@ -10594,7 +10448,7 @@ test "same-step checkpoint staging contention grows within VRAM headroom and deg
         free_vram_bytes: threshold, telemetry_state: 1u32,
     })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 4096u32, false, true)?
         defer core.LoadedModel.close(move model)
         let d = TestDriver.new(model, cfg)?
@@ -10625,7 +10479,7 @@ test "same-step checkpoint staging contention grows within VRAM headroom and deg
         let _ = d.step(model, cfg, false)
         assert d.cache.ledger.gpu_checkpoints_used + d.cache.ledger.pooled_free_gpu_checkpoints == 4u32
         while !d.idle() { let _ = d.step(model, cfg, false) }
-        let _ = collect_events(move ch_b0)
+        assert assert_cancelled_events(move ch_b0).len() < 4u64
         std.Vec.drain_with(move chs_base, { move ch =>
             let (_, fk) = collect_events(move ch)
             assert fk == .Some(.Length)
@@ -10671,7 +10525,7 @@ test "same-step checkpoint staging contention grows within VRAM headroom and deg
         free_vram_bytes: threshold - 1u64, telemetry_state: 1u32,
     })
     defer std.sync.Shared.release_mutex(move st_low)
-    provide { StatePoolMockRunner(st_low), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st_low, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(256u32, 16u32, 4096u32, false, true)?
         defer core.LoadedModel.close(move model)
         let d = TestDriver.new(model, cfg)?
@@ -10717,7 +10571,7 @@ test "same-step checkpoint staging contention grows within VRAM headroom and deg
 test "saturated Host checkpoint pool preserves multi-turn returns across short and medium cohorts" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
         let model = test_qwen4_model(512u32, 16u32, 2048u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {

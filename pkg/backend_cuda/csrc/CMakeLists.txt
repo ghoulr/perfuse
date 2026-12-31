@@ -170,23 +170,21 @@ add_perfuse_cuda_so_test(speculative
     philox.cuh sampling.cuh qwen4_ngram.cuh speculative_proposer.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(logit_mask logit_mask.cuh philox.cuh sampling.cuh)
 add_perfuse_cuda_so_test(state_cache
-    kv_transfer.cuh state_cache.cuh sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
+    ../../../tests/cuda_safetensors.cuh kv_transfer.cuh state_cache.cuh sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(xasr perfuse_cuda_ops.h)
-add_perfuse_cuda_so_test(concurrent perfuse_cuda_ops.h)
-add_perfuse_cuda_so_test(grouped_prefill qwen4_grouped_prefill.cuh qwen4_offload.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(concurrent ../../../tests/cuda_synthetic_qwen4.cuh perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(grouped_prefill ../../../tests/cuda_synthetic_qwen4.cuh qwen4_grouped_prefill.cuh qwen4_offload.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 
 set(DFLASH2_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_dflash2.cu")
 add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp"
-    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2"
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2"
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${DFLASH2_TEST}"
         -x none ${CUDA_RUNTIME} "${PERFUSE_CUBLASLT_LIB}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2"
-    COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp"
-    DEPENDS "${DFLASH2_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2.cuh"
+    DEPENDS "${DFLASH2_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/cuda_safetensors.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/philox.cuh"
     VERBATIM
 )
-add_custom_target(test_cuda_dflash2 DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp")
-add_custom_target(check_dflash2 DEPENDS test_cuda_dflash2)
+add_custom_target(check_dflash2 DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2")

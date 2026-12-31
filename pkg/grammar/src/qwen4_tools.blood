@@ -6,69 +6,86 @@ pub struct ToolDef {
     pub parameters_json: str
 }
 
-// ---- Shared Qwen4 tool parameter type masks -------------------------------
+priv fn collect_qwen4_tool_param_masks(
+    parent_scope: Option<SchemaScope>,
+    cur: std.json.Cursor,
+    depth: u64,
+) -> (Map<str, u8>, Option<u8>) fails { std.json.Bad, Error } {
+    if depth > 16u64 || !(cur.kind()? is .Object) { return (Map.new(), .None) }
+    let scope_opt: Option<SchemaScope> = match parent_scope {
+        .Some(ps) => .Some(ps.enter(cur)?)
+        .None => .None
+    }
+    let ref_props: Map<str, u8> = Map.new()
+    let ref_add: Option<u8> = .None
+    if cur.get_field("$$ref")? is .Some(rf) && (rf.kind()? is .Str) && scope_opt is .Some(sc) {
+        let resolved: Option<ResolvedSchema> = try sc.resolve(rf.as_str()?, false)
+        if resolved is .Some(target) {
+            let (props, additional) = collect_qwen4_tool_param_masks(.Some(target.scope), target.schema, depth + 1u64)?
+            if sc.draft7 { return (move props, additional) }
+            ref_props = move props
+            ref_add = additional
+        }
+    }
+
+    let local_props: Map<str, u8> = Map.new()
+    if cur.get_field("properties")? is .Some(props_cur) {
+        let prk = props_cur.kind()?
+        if !(prk is .Null) {
+            if !(prk is .Object) {
+                fail Error.InvalidSchema { msg: "tool 'function.parameters.properties' must be an object" }
+            }
+            let pc = props_cur
+            while pc.next_field()? is .Some(pf) {
+                let pname = pf.key_str()?
+                let steps = 0u64
+                let mask = compute_schema_type_mask(scope_opt, pf.value, 0u64, TYPE_ALL, false, true, mut steps)?
+                local_props.insert(pname, mask)
+            }
+        }
+    }
+
+    let local_add: Option<u8> = .None
+    let local_applies_to_ref = cur.get_field("patternProperties")?.is_none()
+    if cur.get_field("additionalProperties")? is .Some(ac) && (ac.kind()? is .Object) {
+        let steps = 0u64
+        local_add = .Some(compute_schema_type_mask(scope_opt, ac, 0u64, TYPE_ALL, false, true, mut steps)?)
+    }
+
+    if ref_props.is_empty() && ref_add.is_none() { return (move local_props, local_add) }
+
+    // Draft 2020-12 additionalProperties only sees adjacent properties, so each
+    // side's additionalProperties also constrains properties declared only on the other side.
+    let merged: Map<str, u8> = Map.new()
+    let fallback = if local_applies_to_ref { local_add ?? TYPE_ALL } else { TYPE_ALL }
+    ref_props.for_each { k, mask =>
+        merged.insert(k.clone(), mask & (local_props.get_cloned(k) ?? fallback))
+    }
+    local_props.for_each { k, mask =>
+        if !merged.contains(k) { merged.insert(k.clone(), mask & (ref_add ?? TYPE_ALL)) }
+    }
+    let additional: Option<u8> = if ref_add is .Some(mask) { .Some(mask & (local_add ?? TYPE_ALL)) } else { local_add }
+    (move merged, additional)
+}
 
 /// Leniently infers effective `TYPE_*` bitmasks for a tool's `function.parameters`
 /// `(properties, additionalProperties)` using the shared schema type-mask rules.
 /// Keeps `tool_choice: "auto"` lenient while validating structural `properties` type.
 pub fn infer_qwen4_tool_param_masks(params_bytes: [u8]) -> (Vec<(str, u8)>, u8) fails { Error } {
     try {
-        let properties: Vec<(str, u8)> = []
-        let additional = TYPE_ALL & ~TYPE_NULL
         let params_cur = std.json.Cursor.new(params_bytes)
         if !(params_cur.kind()? is .Object) {
-            return (properties, additional)
+            return ([], TYPE_ALL & ~TYPE_NULL)
         }
-
-        let defs: Map<str, Vec<u8>> = Map.new()
-        collect_defs(params_cur, mut defs, false)?
-
-        let resolved_root: Vec<u8> = Vec.with_capacity(params_bytes.len())
-        for b in params_bytes { resolved_root.push(b) }
-        for _ in 0u64..16u64 {
-            let rc_try = std.json.Cursor.new(resolved_root.view_of())
-            if rc_try.kind()? is .Object {
-                if rc_try.get_field("$$ref")? is .Some(rf) && (rf.kind()? is .Str) {
-                    let ptr = rf.as_str()?
-                    if ptr == "#" { break }
-                    if defs.lookup(ptr) is .Some(next_b) {
-                        resolved_root = move next_b
-                        continue
-                    }
-                }
-            }
-            break
+        let (prop_masks, additional) = if (try SchemaRegistry.parse(params_bytes)) is .Ok(registry) {
+            let root_scope = compile_scope(registry)
+            collect_qwen4_tool_param_masks(.Some(root_scope), std.json.Cursor.new(registry.resources[0].schema), 0u64)?
+        } else {
+            collect_qwen4_tool_param_masks(.None, params_cur, 0u64)?
         }
-
-        let root_cur = std.json.Cursor.new(resolved_root.view_of())
-        if !(root_cur.kind()? is .Object) {
-            return (properties, additional)
-        }
-
-        if root_cur.get_field("properties")? is .Some(props_cur) {
-            let prk = props_cur.kind()?
-            if !(prk is .Null) {
-                if !(prk is .Object) {
-                    fail Error.InvalidSchema { msg: "tool 'function.parameters.properties' must be an object" }
-                }
-                let pc = props_cur
-                while true {
-                    let opt = pc.next_field()?
-                    let .Some(pf) = opt else { break }
-                    let pname = pf.key_str()?
-                    let steps = 0u64
-                    let mask = compute_schema_type_mask(params_bytes, defs, pf.value.raw()?, 0u64, TYPE_ALL, false, true, mut steps)?
-                    properties.push((pname, mask))
-                }
-            }
-        }
-
-        if root_cur.get_field("additionalProperties")? is .Some(ac) && (ac.kind()? is .Object) {
-            let steps = 0u64
-            additional = compute_schema_type_mask(params_bytes, defs, ac.raw()?, 0u64, TYPE_ALL, false, true, mut steps)?
-        }
-
-        (properties, additional)
+        let properties: Vec<(str, u8)> = Vec.with_capacity(prop_masks.len())
+        prop_masks.for_each { k, v => properties.push((k.clone(), v)) }
+        (properties, additional ?? (TYPE_ALL & ~TYPE_NULL))
     } catch {
         std.json.Bad { .. } => fail Error.InvalidSchema { msg: "malformed JSON in tool 'function.parameters'" }
         _ => ?
@@ -144,44 +161,43 @@ priv fn build_xml_param_key_rule(mut b: Builder) -> u32 {
     rule_id
 }
 
-/// Resolves leading `$ref` hops inside `compiler` while rejecting sibling constraints alongside `$ref`.
+/// Resolves leading `$ref` hops via `SchemaRegistry` while rejecting sibling constraints alongside `$ref`.
 priv fn resolve_param_ref(
-    c: SchemaCompiler,
-    raw: [u8],
+    parent_scope: SchemaScope,
+    cur: std.json.Cursor,
     depth: u64,
-) -> Vec<u8> fails { std.json.Bad, Error } {
+) -> (u64, Vec<u8>) fails { std.json.Bad, Error } {
     if depth > 16u64 {
         fail Error.InvalidSchema { msg: "cyclic '$$ref' in tool parameter schema" }
     }
-    let cur = std.json.Cursor.new(raw)
+    let scope = parent_scope.enter(cur)?
     if cur.kind()? is .Object {
+        require_standard_dialect(scope)?
         if cur.get_field("$$ref")? is .Some(rc) {
             if !(rc.kind()? is .Str) {
                 fail Error.InvalidSchema { msg: "'$$ref' in tool parameter must be a string" }
             }
             let scan = cur
-            while true {
-                let opt = scan.next_field()?
-                let .Some(f) = opt else { break }
+            while scan.next_field()? is .Some(f) {
                 let k = f.key_str()?
-                if is_unsupported_xml_keyword(k) {
+                if is_unsupported_xml_keyword(k) || k == "$$dynamicRef" {
                     fail Error.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k' in tool parameter" }
                 }
                 if k == "type" || k == "const" || k == "enum" || k == "anyOf" || k == "oneOf" || k == "allOf"
                     || k == "properties" || k == "required" || k == "additionalProperties"
                     || k == "items" || k == "minItems" || k == "maxItems"
-                    || k == "pattern" || k == "minLength" || k == "maxLength"
+                    || k == "pattern" || k == "minLength" || k == "maxLength" || k == "format"
                 {
                     fail Error.UnsupportedSchema {
                         msg: "combining '$$ref' with sibling constraint keyword '$k' is not supported",
                     }
                 }
             }
-            let target = c.resolve_ref_bytes(rc.as_str()?)?
-            return resolve_param_ref(c, target.view_of(), depth + 1u64)?
+            let target = scope.resolve(rc.as_str()?, false)?
+            return resolve_param_ref(target.scope, target.schema, depth + 1u64)?
         }
     }
-    raw.to_vec()
+    (scope.current, cur.raw()?.to_vec())
 }
 
 priv fn validate_raw_xml_string_literal(val: str, overall_nullable: bool) fails { Error } {
@@ -216,7 +232,8 @@ priv fn compile_qwen4_raw_string_cursor(
     mut b: Builder,
     xml_str_rule: u32,
     xml_non_nl_char: u32,
-    raw: [u8],
+    parent_scope: SchemaScope,
+    cur: std.json.Cursor,
     outer_types: u8,
     overall_nullable: bool,
     depth: u64,
@@ -225,7 +242,8 @@ priv fn compile_qwen4_raw_string_cursor(
         fail Error.InvalidSchema { msg: "tool parameter schema nesting depth exceeds limit" }
     }
     check_budget(b, 0u64)?
-    let cur = std.json.Cursor.new(raw)
+    let scope = parent_scope.enter(cur)?
+    require_standard_dialect(scope)?
     let kind = cur.kind()?
     if kind is .Bool {
         if !cur.as_bool()? {
@@ -262,11 +280,9 @@ priv fn compile_qwen4_raw_string_cursor(
     let has_max = false
 
     let scan = cur
-    while true {
-        let opt = scan.next_field()?
-        let .Some(f) = opt else { break }
+    while scan.next_field()? is .Some(f) {
         let k = f.key_str()?
-        if is_unsupported_xml_keyword(k) {
+        if is_unsupported_xml_keyword(k) || k == "$$dynamicRef" {
             fail Error.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k' in tool parameter" }
         }
         if k == "$$ref" { has_ref = true }
@@ -309,18 +325,19 @@ priv fn compile_qwen4_raw_string_cursor(
             fail Error.InvalidSchema { msg: "'$$ref' in tool parameter must be a string" }
         }
         let ref_str = rc.as_str()?
+        let target = scope.resolve(ref_str, false)?
+        let ref_key = "${target.scope.current}:${target.location}"
         for active in compiler.resolving_refs {
-            if active == ref_str {
+            if active == ref_key {
                 fail Error.InvalidSchema { msg: "cyclic '$$ref' in tool parameter: '$ref_str'" }
             }
         }
-        let target = compiler.resolve_ref_bytes(ref_str)?
         let saved = compiler.resolving_refs.len()
-        compiler.resolving_refs.push(ref_str)
+        compiler.resolving_refs.push(ref_key)
         defer compiler.resolving_refs.truncate(saved)
         return compile_qwen4_raw_string_cursor(
             mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-            target.view_of(), active_types, overall_nullable, depth + 1u64,
+            target.scope, target.schema, active_types, overall_nullable, depth + 1u64,
         )?
     }
 
@@ -374,9 +391,7 @@ priv fn compile_qwen4_raw_string_cursor(
         }
         let xml_lits: Vec<Vec<u8>> = []
         let arr = ec
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
+        while arr.next_elem()? is .Some(el) {
             let ek = el.kind()?
             if allow_s && (ek is .Str) {
                 let val = el.as_str()?
@@ -413,26 +428,25 @@ priv fn compile_qwen4_raw_string_cursor(
             let first = single_all_of_branch(cur.field("allOf")?)?
             return compile_qwen4_raw_string_cursor(
                 mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-                first.raw()?, active_types, overall_nullable, depth + 1u64,
+                scope, first, active_types, overall_nullable, depth + 1u64,
             )?
         }
 
         let uk = if has_one_of { "oneOf" } else { "anyOf" }
         let branches = cur.field(uk)?
-        if has_one_of { check_disjoint_branches(compiler, branches)? }
+        if has_one_of { check_disjoint_branches(scope, branches)? }
         let (rid, rs, re) = b.new_rule()
         let compiled_branches = 0u64
         while branches.next_elem()? is .Some(branch) {
-            let branch_bytes = branch.raw()?
             if active_types != TYPE_ALL {
-                let bm = infer_schema_type_mask(compiler, branch_bytes)?
+                let bm = infer_schema_type_mask(scope, branch)?
                 if (bm & active_types) == 0u8 {
                     continue
                 }
             }
             let br_rule = compile_qwen4_raw_string_cursor(
                 mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-                branch_bytes, active_types, overall_nullable, depth + 1u64,
+                scope, branch, active_types, overall_nullable, depth + 1u64,
             )?
             b.add_call(rs, br_rule, re)
             compiled_branches += 1u64
@@ -473,6 +487,10 @@ priv fn compile_qwen4_raw_string_cursor(
         body_rule = compile_xml_string_pattern(mut b, compiler.prims, xml_non_nl_char, pc.as_str()?)?
     } else if has_min || has_max {
         let (min_len, max_len_opt) = parse_string_length_bounds(cur)?
+        if max_len_opt is .Some(mx) && mx < min_len {
+            if allow_n { return build_raw_null_rule(mut b) }
+            fail Error.InvalidSchema { msg: "'maxLength' is less than 'minLength'" }
+        }
         if b.node_count() + 2u64 + (max_len_opt ?? min_len) > MAX_GRAMMAR_NODES {
             fail Error.UnsupportedSchema { msg: "tool string length exceeds grammar node limit ($MAX_GRAMMAR_NODES)" }
         }
@@ -512,26 +530,29 @@ priv fn compile_qwen4_raw_string_cursor(
     body_rule
 }
 
-/// Compiles one Qwen4 XML parameter value rule using the tool's shared root `SchemaCompiler`
+/// Compiles one Qwen4 XML parameter value rule using the tool's shared `SchemaScope`
 /// and shared effective type mask (raw-XML string mode iff non-null mask is exclusively `TYPE_STRING`).
 priv fn compile_qwen4_param_value_rule(
     mut compiler: SchemaCompiler,
     mut b: Builder,
     xml_str_rule: u32,
     xml_non_nl_char: u32,
+    scope: SchemaScope,
     param_cur: std.json.Cursor,
-    param_raw: [u8],
 ) -> u32 fails { std.json.Bad, Error } {
     let steps = 0u64
-    let mask = compute_schema_type_mask(compiler.root_raw.view_of(), compiler.defs, param_raw, 0u64, TYPE_ALL, true, true, mut steps)?
+    let mask = compute_schema_type_mask(.Some(scope_at(scope, scope.current)), param_cur, 0u64, TYPE_ALL, true, true, mut steps)?
     let non_null = mask & ~TYPE_NULL
     if non_null == TYPE_STRING {
         return compile_qwen4_raw_string_cursor(
             mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-            param_raw, TYPE_ALL, (mask & TYPE_NULL) != 0u8, 0u64,
+            scope, param_cur, TYPE_ALL, (mask & TYPE_NULL) != 0u8, 0u64,
         )?
     }
-    compile_schema_cursor(mut compiler, mut b, param_cur, 1u64, TYPE_ALL)?
+    let .Some(rule) = compile_schema_cursor(mut compiler, mut b, scope, param_cur, 1u64, TYPE_ALL)? else {
+        fail Error.InvalidSchema { msg: "unsatisfiable tool parameter schema" }
+    }
+    rule
 }
 
 priv fn emit_xml_param_block(
@@ -579,8 +600,11 @@ priv fn compile_single_qwen4_tool_rule(
                 if !(pk is .Object) {
                     fail Error.InvalidSchema { msg: "tool '${tool.name}' parameters must be a JSON object" }
                 }
-                let compiler = SchemaCompiler.from_root(prims, pbytes)?
-                let root_bytes = resolve_param_ref(compiler, pbytes, 0u64)?
+                let registry = SchemaRegistry.parse(pbytes)?
+                let root_scope = compile_scope(registry)
+                let compiler = new_schema_compiler(prims, .Embedded)
+                let (root_id, root_bytes) = resolve_param_ref(root_scope, std.json.Cursor.new(registry.resources[0].schema), 0u64)?
+                let rscope = scope_at(root_scope, root_id)
                 let rcur = std.json.Cursor.new(root_bytes.view_of())
                 if !(rcur.kind()? is .Object) {
                     fail Error.InvalidSchema { msg: "tool '${tool.name}' resolved parameters must be a JSON object" }
@@ -591,9 +615,7 @@ priv fn compile_single_qwen4_tool_rule(
                 let has_type = false
                 let has_non_obj_kw = false
                 let scan = rcur
-                while true {
-                    let opt = scan.next_field()?
-                    let .Some(f) = opt else { break }
+                while scan.next_field()? is .Some(f) {
                     let k = f.key_str()?
                     if is_unsupported_xml_keyword(k) {
                         fail Error.UnsupportedSchema {
@@ -637,9 +659,7 @@ priv fn compile_single_qwen4_tool_rule(
                         fail Error.InvalidSchema { msg: "tool '${tool.name}' required must be an array" }
                     }
                     let arr = rc
-                    while true {
-                        let opt = arr.next_elem()?
-                        let .Some(el) = opt else { break }
+                    while arr.next_elem()? is .Some(el) {
                         let rname = el.as_str()?
                         validate_qwen4_param_name(rname, tool.name)?
                         if !req_set.contains(rname) {
@@ -658,7 +678,7 @@ priv fn compile_single_qwen4_tool_rule(
                     } else if ak is .Object {
                         allow_extra = true
                         extra_val_rule = compile_qwen4_param_value_rule(
-                            mut compiler, mut b, xml_str_rule, xml_non_nl_char, ac, ac.raw()?,
+                            mut compiler, mut b, xml_str_rule, xml_non_nl_char, rscope, ac,
                         )?
                     } else {
                         fail Error.InvalidSchema {
@@ -673,14 +693,11 @@ priv fn compile_single_qwen4_tool_rule(
                         fail Error.InvalidSchema { msg: "tool '${tool.name}' properties must be an object" }
                     }
                     let pobj = props_c
-                    while true {
-                        let opt = pobj.next_field()?
-                        let .Some(f) = opt else { break }
+                    while pobj.next_field()? is .Some(f) {
                         let pname = f.key_str()?
                         validate_qwen4_param_name(pname, tool.name)?
-                        let raw_val = f.value.raw()?
                         let val_rule = compile_qwen4_param_value_rule(
-                            mut compiler, mut b, xml_str_rule, xml_non_nl_char, f.value, raw_val,
+                            mut compiler, mut b, xml_str_rule, xml_non_nl_char, rscope, f.value,
                         )?
                         let is_req = req_set.contains(pname)
                         seen_props.insert(pname.clone())

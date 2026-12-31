@@ -101,13 +101,6 @@ pub linear struct StepTicket {
     pub work: StepWork = StepWork {}
 }
 
-// Each asynchronous operation must be consumed by its matching collector.
-pub linear struct MtpTicket {
-    priv owner: u64
-    priv slot: u32
-    priv num_samples: u32
-}
-
 pub linear struct SpecRoundTicket {
     priv owner: u64
     priv slot: u32
@@ -171,13 +164,6 @@ pub struct MtpConfig {
     pub ngram_window: u32 = 32768u32
     pub vocab_blocks: Option<u32> = .None
     pub wide_suffix: bool = false
-}
-
-@derive(Copy)
-pub struct MtpResult {
-    pub count: u32
-    /// A history match for the next round at the last confirmed token.
-    pub suffix_ready: bool = false
 }
 
 /// Configuration for the unified GPU L1 + Host Pinned L2 state cache pool.
@@ -298,23 +284,6 @@ pub service ModelRunner {
     ) -> Option<u32> fails { EngineError } {
         .None
     }
-    fn submit_mtp_round(
-        _handle: u64,
-        _seq_id: u64,
-        _anchor: u32,
-        _position: u32,
-        _blocks: [i32],
-        _drafts: u32,
-    ) -> u32 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "this backend does not support native MTP rounds" }
-    }
-    fn collect_mtp_round(
-        _handle: u64,
-        _slot: u32,
-        mut _out_tokens: [u32],
-    ) -> MtpResult fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "this backend does not support native MTP rounds" }
-    }
     fn submit_speculative_round(
         _handle: u64,
         _batch: SpecRoundBatch,
@@ -331,9 +300,6 @@ pub service ModelRunner {
         mut _out_suffix_ready: [u32],
     ) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "general speculative rounds are unsupported by this backend" }
-    }
-    fn configure_hidden_export(_handle: u64, _layer_mask: u64) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "hidden export is unsupported by this backend" }
     }
     fn configure_state_pool(_handle: u64, _config: StatePoolConfig) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "unified state cache pool is unsupported by this backend" }
@@ -423,7 +389,6 @@ pub linear struct LoadedModel {
     pub meta: ModelMeta
     pub num_kv_blocks: u32
     pub block_size: u32
-    pub mtp_rounds: bool = false
     pub speculation: Speculation = Speculation {}
     pub draft_label: str = ""
     pub grouped_prefill: bool = false
@@ -581,42 +546,6 @@ pub fn LoadedModel.try_grouped_prefill(
 pub const MAX_MTP_DRAFTS: u32 = 7u32
 pub const SUFFIX_DRAFTS: u32 = 31u32
 
-pub fn LoadedModel.submit_mtp_round(
-    m: LoadedModel,
-    seq_id: u64,
-    anchor: u32,
-    position: u32,
-    blocks: [i32],
-    drafts: u32,
-) -> MtpTicket needs { ModelRunner } fails { EngineError } {
-    if !m.mtp_rounds {
-        fail EngineError.InvalidConfig { msg: "MTP rounds are not configured on this model" }
-    }
-    if drafts == 0u32 || (drafts > MAX_MTP_DRAFTS && drafts != SUFFIX_DRAFTS) {
-        fail EngineError.InvalidConfig { msg: "invalid MTP round width $drafts" }
-    }
-    if position.to_u64() + drafts.to_u64() + 1u64 > m.meta.config.max_seq_len.to_u64() {
-        fail EngineError.InvalidConfig { msg: "MTP round exceeds max_seq_len ${m.meta.config.max_seq_len}" }
-    }
-    let slot = ModelRunner.submit_mtp_round(m.handle, seq_id, anchor, position, blocks, drafts)?
-    MtpTicket { owner: m.handle, slot, num_samples: drafts + 1u32 }
-}
-
-pub fn LoadedModel.collect_mtp_round(
-    m: LoadedModel,
-    move ticket: MtpTicket,
-    mut out_tokens: [u32],
-) -> MtpResult needs { ModelRunner } fails { EngineError }
-requires ticket.owner == m.handle && out_tokens.len() == ticket.num_samples.to_u64() {
-    let MtpTicket { slot, num_samples, .. } = move ticket
-    let result = ModelRunner.collect_mtp_round(m.handle, slot, mut out_tokens)?
-    let count = result.count
-    if count == 0u32 || count > num_samples {
-        fail EngineError.Backend { msg: "invalid MTP round token count $count (expected 1..=$num_samples)" }
-    }
-    result
-}
-
 pub fn LoadedModel.submit_speculative_round(
     m: LoadedModel,
     batch: SpecRoundBatch,
@@ -666,13 +595,6 @@ requires ticket.owner == m.handle && out_tokens.len() >= ticket.num_samples
     && (out_suffix_ready.is_empty() || out_suffix_ready.len() == ticket.num_seqs) {
     let SpecRoundTicket { slot, .. } = move ticket
     ModelRunner.collect_speculative_round(m.handle, slot, masks, mut out_tokens, mut out_counts, mut out_suffix_ready)?
-}
-
-pub fn LoadedModel.configure_hidden_export(
-    m: LoadedModel,
-    layer_mask: u64,
-) needs { ModelRunner } fails { EngineError } {
-    ModelRunner.configure_hidden_export(m.handle, layer_mask)?
 }
 
 pub fn LoadedModel.preempt_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {

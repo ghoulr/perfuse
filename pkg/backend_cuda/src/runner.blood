@@ -84,23 +84,6 @@ shareable extern service CudaFfi {
     fn memory_info(handle: u64, mut info: MemoryInfo) -> i32 = "perfuse_cuda_memory_info"
     fn working_pool_info(handle: u64, mut out_info: core.WorkingPoolInfo) -> i32 = "perfuse_cuda_working_pool_budget"
     fn trim_working_pool(handle: u64, keep_slots: u32, mut out_freed_bytes: u64) -> i32 = "perfuse_cuda_trim_working_pool"
-    fn submit_step(
-        handle: u64,
-        token_ids: [u32],
-        prev_sample_slots: [i32],
-        positions: [u32],
-        slot_mapping: [i32],
-        query_starts: [u32],
-        context_lens: [u32],
-        seq_ids: [u64],
-        block_tables: [i32],
-        max_blocks_per_seq: u32,
-        sample_token_indices: [u32],
-        sample_seq_ids: [u64],
-        sampling: [core.SamplingParams],
-        vision: [core.VisionSlice],
-        mut out_slot: u32,
-    ) -> i32 = "perfuse_cuda_submit_step"
     fn submit_batch(
         handle: u64,
         token_ids: [u32],
@@ -141,22 +124,6 @@ shareable extern service CudaFfi {
         sampling: core.SamplingParams,
         mut out_sampled_token: u32,
     ) -> i32 = "perfuse_cuda_try_grouped_prefill"
-    fn submit_mtp_round(
-        handle: u64,
-        seq_id: u64,
-        anchor: u32,
-        position: u32,
-        blocks: [i32],
-        drafts: u32,
-        mut out_slot: u32,
-    ) -> i32 = "perfuse_cuda_submit_mtp_round"
-    fn collect_mtp_round(
-        handle: u64,
-        slot: u32,
-        mut out_tokens: [u32],
-        mut out_count: u32,
-        mut suffix_ready: u32,
-    ) -> i32 = "perfuse_cuda_collect_mtp_round_info"
     fn submit_speculative_round(
         handle: u64,
         seqs: [core.SpecSeq],
@@ -173,10 +140,6 @@ shareable extern service CudaFfi {
         mut out_counts: [u32],
         mut out_suffix_ready: [u32],
     ) -> i32 = "perfuse_cuda_collect_speculative_round_masked"
-    fn configure_hidden_export(
-        handle: u64,
-        layer_mask: u64,
-    ) -> i32 = "perfuse_cuda_configure_qwen4_hidden_export"
     fn state_pool_configure(
         handle: u64,
         host_kv_tokens: u64,
@@ -255,6 +218,10 @@ priv fn check_cuda(code: i32) needs { CudaFfi } fails { core.EngineError } {
     if code != 0i32 { fail core.EngineError.Backend { msg: fetch_last_error() } }
 }
 
+priv fn check_cuda_config(code: i32) needs { CudaFfi } fails { core.EngineError } {
+    if code != 0i32 { fail core.EngineError.InvalidConfig { msg: fetch_last_error() } }
+}
+
 // Polling and optional operations also return non-negative status values.
 priv fn cuda_status(code: i32) -> i32 needs { CudaFfi } fails { core.EngineError } {
     if code < 0i32 { fail core.EngineError.Backend { msg: fetch_last_error() } }
@@ -302,36 +269,26 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         let handle = 0u64
         check_cuda(CudaFfi.create(meta.config, mut handle))?
         errdefer CudaFfi.destroy(handle)
-        if quant is .Exl3 && CudaFfi.configure_exl3(handle) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        if quant is .Exl3 {
+            check_cuda_config(CudaFfi.configure_exl3(handle))?
         }
         if meta.qwen4 is .Some(q4) {
-            if CudaFfi.configure_qwen4(handle, q4, meta.model_dir) != 0i32 {
-                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-            }
+            check_cuda_config(CudaFfi.configure_qwen4(handle, q4, meta.model_dir))?
         }
-        if quant is .Fitq(_) && CudaFfi.configure_fitq(handle) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        if quant is .Fitq(_) {
+            check_cuda_config(CudaFfi.configure_fitq(handle))?
         }
         if meta.kv_cache_dtype != .Fp16 {
-            if CudaFfi.configure_kv_cache_dtype(handle, meta.kv_cache_dtype.code()) != 0i32 {
-                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-            }
+            check_cuda_config(CudaFfi.configure_kv_cache_dtype(handle, meta.kv_cache_dtype.code()))?
         }
         if meta.gpu_kv_blocks > 0u32 {
-            if CudaFfi.configure_gpu_kv_blocks(handle, meta.gpu_kv_blocks) != 0i32 {
-                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-            }
+            check_cuda_config(CudaFfi.configure_gpu_kv_blocks(handle, meta.gpu_kv_blocks))?
         }
         if !meta.eos_token_ids.is_empty() {
-            if CudaFfi.configure_eos_tokens(handle, meta.eos_token_ids.view_of()) != 0i32 {
-                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-            }
+            check_cuda_config(CudaFfi.configure_eos_tokens(handle, meta.eos_token_ids.view_of()))?
         }
         if meta.vision is .Some(config) {
-            if CudaFfi.configure_vision(handle, config) != 0i32 {
-                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-            }
+            check_cuda_config(CudaFfi.configure_vision(handle, config))?
         }
         if meta.offload_mib > 0u32 {
             if meta.vision.is_some() && CudaFfi.supports_images(handle) == 0i32 {
@@ -351,9 +308,7 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
                     plan.expert_bytes.view_of(), plan.expert_order.view_of()
                 )
             }
-            if status != 0i32 {
-                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-            }
+            check_cuda_config(status)?
         }
         handle
     }
@@ -365,32 +320,24 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
     }
 
     fn configure_qwen4_embed_offload(handle: u64) fails { core.EngineError } {
-        if CudaFfi.configure_qwen4_embed_offload(handle) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
+        check_cuda_config(CudaFfi.configure_qwen4_embed_offload(handle))?
     }
 
     fn configure_draft(handle: u64, vocab_size: u32) fails { core.EngineError } {
-        if CudaFfi.configure_draft(handle, vocab_size) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
+        check_cuda_config(CudaFfi.configure_draft(handle, vocab_size))?
     }
 
     fn configure_qwen4_mtp_rounds(handle: u64, config: core.MtpConfig) fails { core.EngineError } {
-        let size = if config.ngram_size is .Some(n) { n } else { 0xFFFFFFFFu32 }
-        let blocks = if config.vocab_blocks is .Some(n) { n } else { 0xFFFFFFFFu32 }
+        let size = config.ngram_size ?? 0xFFFFFFFFu32
+        let blocks = config.vocab_blocks ?? 0xFFFFFFFFu32
         let wide = if config.wide_suffix { 1u32 } else { 0u32 }
-        if CudaFfi.configure_qwen4_mtp_policy(handle, size, config.ngram_window, blocks, wide) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
+        check_cuda_config(CudaFfi.configure_qwen4_mtp_policy(handle, size, config.ngram_window, blocks, wide))?
     }
 
     fn configure_dflash2(handle: u64, config: core.DFlash2Config, mtp_config: core.MtpConfig) fails { core.EngineError } {
-        let size = if mtp_config.ngram_size is .Some(n) { n } else { 0xFFFFFFFFu32 }
+        let size = mtp_config.ngram_size ?? 0xFFFFFFFFu32
         let wide = if mtp_config.wide_suffix { 1u32 } else { 0u32 }
-        if CudaFfi.configure_dflash2(handle, config, size, mtp_config.ngram_window, wide) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
+        check_cuda_config(CudaFfi.configure_dflash2(handle, config, size, mtp_config.ngram_window, wide))?
     }
 
     fn load_dflash2_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
@@ -408,15 +355,11 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         rot_out: u32,
         unit: f32,
     ) fails { core.EngineError } {
-        if CudaFfi.fitq_matrix(handle, name, sign, inputs, outputs, words, rot_in, rot_out, unit) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
+        check_cuda_config(CudaFfi.fitq_matrix(handle, name, sign, inputs, outputs, words, rot_in, rot_out, unit))?
     }
 
     fn fitq_table(handle: u64, path: [u8]) fails { core.EngineError } {
-        if CudaFfi.fitq_table(handle, path) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
+        check_cuda_config(CudaFfi.fitq_table(handle, path))?
     }
 
     fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
@@ -541,30 +484,6 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         }
     }
 
-    fn submit_mtp_round(
-        handle: u64,
-        seq_id: u64,
-        anchor: u32,
-        position: u32,
-        blocks: [i32],
-        drafts: u32,
-    ) -> u32 fails { core.EngineError } {
-        let slot = 0u32
-        check_cuda(CudaFfi.submit_mtp_round(handle, seq_id, anchor, position, blocks, drafts, mut slot))?
-        slot
-    }
-
-    fn collect_mtp_round(
-        handle: u64,
-        slot: u32,
-        mut out_tokens: [u32],
-    ) -> core.MtpResult fails { core.EngineError } {
-        let count = 0u32
-        let ready = 0u32
-        check_cuda(CudaFfi.collect_mtp_round(handle, slot, mut out_tokens, mut count, mut ready))?
-        core.MtpResult { count, suffix_ready: ready != 0u32 }
-    }
-
     fn submit_speculative_round(
         handle: u64,
         batch: core.SpecRoundBatch,
@@ -595,12 +514,6 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             handle, slot, masks, mut out_tokens, mut out_counts, mut out_suffix_ready,
         )
         check_cuda(rc)?
-    }
-
-    fn configure_hidden_export(handle: u64, layer_mask: u64) fails { core.EngineError } {
-        if CudaFfi.configure_hidden_export(handle, layer_mask) != 0i32 {
-            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
-        }
     }
 
     fn preempt_seq(handle: u64, seq_id: u64) {

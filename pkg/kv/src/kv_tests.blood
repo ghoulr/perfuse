@@ -537,13 +537,14 @@ test "exact-end hit on partial leaf locks tail_writer so decode continuation att
     })
     let fx = EvictedResources {}
 
-    // Seed length-6 prefix (block 0: [1..4], partial leaf block 1: [5,6]) with ckpt=10.
+    // Seed length-6 prefix (block 0: [1..4] anchor ckpt=5, partial leaf block 1: [5,6] ckpt=10).
     let p6 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
-    let l0 = cache.match_prefix(p6.view_of(), true)
-    let .Some(b0) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let .Some(b0) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
     let orig_partial_blk = b0[1]
-    let (leaf6, _) = cache.commit_exact_end(move l0, p6.view_of(), b0.view_of(), .Some(10u64))
-    assert cache.attach_checkpoint_at_len(leaf6, 4u64, 5u64, true).is_none()
+    let (l_anc, _, ok_anc) = cache.publish_full_blocks(PrefixLease.empty(), p6.view_of()[0u64..4u64], b0.view_of()[0u64..1u64], .Some(5u64), true)
+    assert ok_anc
+    let (leaf6, _) = cache.commit_exact_end(move l_anc, p6.view_of(), b0.view_of()[1u64..2u64], .Some(10u64))
+    assert leaf6 != 0u64
 
     // Request matches EXACTLY length 6 -> must lock `owns_tail_writer == true && cow_tail == false`.
     let l_exact = cache.match_prefix(p6.view_of(), true)
@@ -583,10 +584,11 @@ test "invalidated tail_writer lease rejects commit without re-polluting index an
     let fx = EvictedResources {}
 
     let p6 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
-    let l0 = cache.match_prefix(p6.view_of(), true)
-    let .Some(b0) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
-    let (leaf6, _) = cache.commit_exact_end(move l0, p6.view_of(), b0.view_of(), .Some(10u64))
-    assert cache.attach_checkpoint_at_len(leaf6, 4u64, 5u64, true).is_none()
+    let .Some(b0) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (l_anc, _, ok_anc) = cache.publish_full_blocks(PrefixLease.empty(), p6.view_of()[0u64..4u64], b0.view_of()[0u64..1u64], .Some(5u64), true)
+    assert ok_anc
+    let (leaf6, _) = cache.commit_exact_end(move l_anc, p6.view_of(), b0.view_of()[1u64..2u64], .Some(10u64))
+    assert leaf6 != 0u64
 
     // Acquire exclusive tail_writer on leaf6, then invalidate leaf6 while request is running!
     let p10 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32])
@@ -936,7 +938,7 @@ test "Bug 1 regression: protected or reused partial leaf forces CoW and preserve
     let verify_789 = cache.match_prefix(base_units.view_of(), true, .ExactAllowed)
     assert verify_789.matched_tokens == 789u64 && verify_789.checkpoint_id == .Some(200u64)
     cache.release_lease(move verify_789)
-    assert cache.has_checkpoint_at_units(base_units.view_of()[0u64..768u64])
+    assert cache.has_exact_checkpoint_at_units(base_units.view_of()[0u64..768u64])
 }
 
 test "match_prefix exposes raw kv_lcp_tokens even when need_checkpoint misses or truncates to ancestor" {
@@ -963,8 +965,11 @@ test "match_prefix exposes raw kv_lcp_tokens even when need_checkpoint misses or
     assert m_miss.checkpoint_id.is_none()
     cache.release_lease(move m_miss)
 
-    // Attach an ancestor anchor at 4 -> now fork8 matches 4 (ckpt=40) while kv_lcp_tokens STILL reports 8!
-    assert cache.attach_checkpoint_at_len(leaf12, 4u64, 40u64, true).is_none()
+    // Publish an ancestor anchor at 4 -> now fork8 matches 4 (ckpt=40) while kv_lcp_tokens STILL reports 8!
+    let .Some(b_anc) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (l_anc, _, ok_anc) = cache.publish_full_blocks(PrefixLease.empty(), p12.view_of()[0u64..4u64], b_anc.view_of(), .Some(40u64), true)
+    assert ok_anc && leaf12 != 0u64
+    cache.release_lease(move l_anc)
     let m_anc = cache.match_prefix(fork8.view_of(), true, .StrictPrefix)
     assert m_anc.matched_tokens == 4u64 && m_anc.checkpoint_id == .Some(40u64)
     assert m_anc.kv_lcp_tokens == 8u64
@@ -1510,9 +1515,10 @@ test "extending an exclusive tail keeps the new end without copying the obsolete
     let fx = EvictedResources {}
     let prompt = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
     let .Some(blocks) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
-    let (leaf, _) = cache.commit_exact_end(PrefixLease.empty(), prompt.view_of(), blocks.view_of(), .Some(10u64))
-    assert cache.select_checkpoint_victim(.Gpu, 0u64, true).is_none()
-    assert cache.attach_checkpoint_at_len(leaf, 4u64, 5u64, true).is_none()
+    let (l_anc, _, ok_anc) = cache.publish_full_blocks(PrefixLease.empty(), prompt.view_of()[0u64..4u64], blocks.view_of()[0u64..1u64], .Some(5u64), true)
+    assert ok_anc
+    let (leaf, _) = cache.commit_exact_end(move l_anc, prompt.view_of(), blocks.view_of()[1u64..2u64], .Some(10u64))
+    assert leaf != 0u64 && cache.select_checkpoint_victim(.Gpu, 0u64, true).is_none()
     assert ledger.reserve_checkpoint() && ledger.reserve_checkpoint()
     let next = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
     let lease = cache.match_prefix(next.view_of(), true)
@@ -1961,8 +1967,10 @@ test "plan_vram_for_admission honors shortfall, protects leased/tail_writer/in-f
     // 2. Exclusive tail_writer GPU checkpoint (with ancestor anchor so partial tail is writable): must be protected.
     let p_tw = text_units([20u32, 21u32, 22u32, 23u32, 24u32])
     let .Some(b2) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move active_lease); assert false; return }
-    let (tw_leaf, _) = cache.commit_exact_end(PrefixLease.empty(), p_tw.view_of(), b2.view_of(), .Some(20u64))
-    assert cache.attach_checkpoint_at_len(tw_leaf, 4u64, 19u64, true).is_none()
+    let (l_tw_anc, _, ok_tw_anc) = cache.publish_full_blocks(PrefixLease.empty(), p_tw.view_of()[0u64..4u64], b2.view_of()[0u64..1u64], .Some(19u64), true)
+    assert ok_tw_anc
+    let (tw_leaf, _) = cache.commit_exact_end(move l_tw_anc, p_tw.view_of(), b2.view_of()[1u64..2u64], .Some(20u64))
+    assert tw_leaf != 0u64
     assert ledger.reserve_checkpoint() && ledger.reserve_checkpoint()
     let p_tw_ext = text_units([20u32, 21u32, 22u32, 23u32, 24u32, 25u32])
     let tw_lease = cache.match_prefix(p_tw_ext.view_of(), true)
@@ -2060,10 +2068,14 @@ test "an adjacent cold checkpoint loses a tie to an isolated older checkpoint" {
     for i in 0u32..100u32 { ids.push(i) }
     let units = text_units(ids.view_of())
     let .Some(blocks) = cache.alloc_gpu_blocks(25u64, mut fx) else { assert false; return }
-    let (tip, _) = cache.commit_exact_end(PrefixLease.empty(), units.view_of(), blocks.view_of(), .Some(1u64))
-    assert cache.attach_checkpoint_at_len(tip, 64u64, 2u64).is_none()
-    assert cache.attach_checkpoint_at_len(tip, 88u64, 3u64).is_none()
-    assert cache.attach_checkpoint_at_len(tip, 92u64, 4u64).is_none()
+    let (l64, _, ok64) = cache.publish_full_blocks(PrefixLease.empty(), units.view_of()[0u64..64u64], blocks.view_of()[0u64..16u64], .Some(2u64), false)
+    assert ok64
+    let (l88, _, ok88) = cache.publish_full_blocks(move l64, units.view_of()[0u64..88u64], blocks.view_of()[16u64..22u64], .Some(3u64), false)
+    assert ok88
+    let (l92, _, ok92) = cache.publish_full_blocks(move l88, units.view_of()[0u64..92u64], blocks.view_of()[22u64..23u64], .Some(4u64), false)
+    assert ok92
+    let (tip, _) = cache.commit_exact_end(move l92, units.view_of(), blocks.view_of()[23u64..25u64], .Some(1u64))
+    assert tip != 0u64
     let .Some(v) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
     assert v.ckpt_id == 4u64
     assert cache.drop_node_checkpoint(v.node_id) == .Some(4u64)

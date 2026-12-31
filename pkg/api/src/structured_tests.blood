@@ -156,9 +156,9 @@ priv fn run_forced_tool_mask_and_stream(
     let .Some((tools, seq)) = forced_tool_try_mask(tok, ctrl, vocab, req_json, xml_body)? else {
         fail Error.Internal { msg: "forced tool grammar rejected expected sequence" }
     }
-    let (_, _, calls) = collect_stream_parser(tok, ctrl, tools.view_of(), seq.view_of(), false, true)
-    assert calls.len() == 1u64
-    (calls[0].name.clone(), calls[0].arguments_json.clone())
+    let out = collect_stream_parser(tok, ctrl, tools.view_of(), seq.view_of(), false, true)
+    assert out.calls.len() == 1u64
+    (out.calls[0].name.clone(), out.calls[0].arguments_json.clone())
 }
 
 priv fn forced_tool_mask_accepts(
@@ -375,8 +375,8 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     // G3 CRLF protocol framing with internal CRLF value across both single-byte and multi-byte split tokens.
     let crlf_xml = "\r\n<function=f>\r\n<parameter=x>\r\na\r\nb\r\n</parameter>\r\n</function>\r\n"
     let crlf_ids = encode_tool_xml_bytes(ctrl, crlf_xml)
-    let (_, _, crlf_calls) = collect_stream_parser(tok, ctrl, g3_parsed.tools.view_of(), crlf_ids.view_of(), false, true)
-    assert crlf_calls.len() == 1u64 && crlf_calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
+    let crlf_out = collect_stream_parser(tok, ctrl, g3_parsed.tools.view_of(), crlf_ids.view_of(), false, true)
+    assert crlf_out.calls.len() == 1u64 && crlf_out.calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
 
     let crlf_multi: Vec<(u64, str)> = [
         (400u64, "\r\n<function=f>\r\n<parameter=x>"),
@@ -388,8 +388,8 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     let tok_mb = make_qwen4_api_test_tokenizer_with(crlf_multi.view_of())?
     let .Some(ctrl_mb) = tok_mb.qwen4_control_ids() else { assert false; return }
     let mb_ids: Vec<u32> = [ctrl_mb.tool_call_open, 400u32, 401u32, 402u32, 403u32, 404u32, ctrl_mb.tool_call_close]
-    let (_, _, mb_calls) = collect_stream_parser(tok_mb, ctrl_mb, g3_parsed.tools.view_of(), mb_ids.view_of(), false, true)
-    assert mb_calls.len() == 1u64 && mb_calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
+    let mb_out = collect_stream_parser(tok_mb, ctrl_mb, g3_parsed.tools.view_of(), mb_ids.view_of(), false, true)
+    assert mb_out.calls.len() == 1u64 && mb_out.calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
 
     // Exact arbitrary-precision integer consts (1e20, 9007199254740993.0) never stringify or lose precision.
     let (_, exp_int_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, single_x_tool_req(r#"{"const":1e20}"#), x_param_xml("1e20"))?
@@ -517,8 +517,8 @@ test "response_format json_object and json_schema decode compact JSON while pres
     think_ok.push(ctrl.think_close)
     for tid in ascii_token_ids("\n\n{\"a\":\"x y\"}") { think_ok.push(tid) }
     assert structured_matcher_accepts(tok, vocab, obj_req, true, think_ok.view_of())?
-    let (reasoning, content, calls) = collect_stream_parser(tok, ctrl, [], think_ok.view_of(), true, false)
-    assert reasoning == "plan" && content == "\n\n{\"a\":\"x y\"}" && calls.is_empty()
+    let think_out = collect_stream_parser(tok, ctrl, [], think_ok.view_of(), true, false)
+    assert think_out.reasoning == "plan" && think_out.content == "\n\n{\"a\":\"x y\"}" && think_out.calls.is_empty()
 
     let think_bad: Vec<u32> = ascii_token_ids("plan")
     think_bad.push(ctrl.think_close)

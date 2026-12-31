@@ -179,7 +179,7 @@ priv fn live_result(mut s: LiveSession, reply: LiveResult) {
 }
 
 priv fn live_try_preview(mut s: LiveSession, previews: std.sync.Channel<LiveJob>) {
-    if s.preview_pending { return }
+    if !s.config.preview || s.preview_pending { return }
     if s.audio.preview(s.preview_mode) is .Some(snapshot) {
         s.preview_pending = true
         let id = s.item_id()

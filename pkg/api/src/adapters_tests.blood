@@ -10,12 +10,15 @@ priv layer ReverseBytes: tokenizer.Encoding {
 }
 
 priv layer RoleLines: PromptFormatter needs { tokenizer.Encoding } {
-    fn messages() -> MessageTarget { .FlatOnly }
     fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat {
         let ids: Vec<u32> = []
         let hints: Vec<u64> = []
-        for msg in request.messages {
-            tokenizer.Encoding.append("${msg.role}: ${msg.content}\n", false, mut ids)
+        for msg in request.part_messages {
+            tokenizer.Encoding.append("${msg.role}: ", false, mut ids)
+            for part in msg.parts {
+                if part is .Text { text } { tokenizer.Encoding.append(text, false, mut ids) }
+            }
+            tokenizer.Encoding.append("\n", false, mut ids)
             hints.push(ids.len())
         }
         tokenizer.Encoding.append("assistant: ", false, mut ids)

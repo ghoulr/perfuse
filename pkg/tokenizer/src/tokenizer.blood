@@ -727,11 +727,6 @@ pub fn StreamDecoder.flush(mut d: StreamDecoder) -> str {
     out
 }
 
-pub struct ChatMessage {
-    pub role: str
-    pub content: str
-}
-
 /// Encoded chat prompt token IDs together with stable prefix boundary offsets
 /// (e.g., end of system/tools preamble and completed assistant turns) for prefix caching.
 pub struct EncodedChat {
@@ -761,30 +756,12 @@ pub struct Qwen3EncodeOptions {
     pub vl: bool = false
 }
 
-priv fn append_qwen3_turn(mut b: std.text.Builder, msg: ChatMessage) {
-    b.push_str("<|im_start|>")
-    b.push_str(msg.role)
-    b.push_str("\n")
-    b.push_str(msg.content)
-    b.push_str("<|im_end|>\n")
-}
-
 priv fn qwen3_generation_prompt(options: Qwen3EncodeOptions) -> str {
     if !options.vl && !options.enable_thinking {
         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     } else {
         "<|im_start|>assistant\n"
     }
-}
-
-/// Formats messages with the Qwen3 ChatML template.
-pub fn format_chat_qwen3(messages: [ChatMessage], options: Qwen3EncodeOptions) -> str {
-    let b = std.text.Builder.new()
-    for msg in messages {
-        append_qwen3_turn(mut b, msg)
-    }
-    b.push_str(qwen3_generation_prompt(options))
-    b.finish()
 }
 
 /// Appends token IDs to the caller's buffer. Data segments must not match control tokens.
@@ -805,7 +782,7 @@ pub layer Encoding.CachedBpe(tok: Tokenizer, cache: TokenCache): Encoding {
 }
 
 pub fn format_qwen3(
-    messages: [ChatMessage],
+    messages: [PartMessage],
     options: Qwen3EncodeOptions,
 ) -> EncodedChat needs { Encoding } {
     let token_ids: Vec<u32> = []
@@ -821,10 +798,23 @@ pub fn format_qwen3(
                 push_prefix_hint(mut prefix_hints, token_ids.len())
             }
         }
-        let turn = std.text.Builder.new()
-        append_qwen3_turn(mut turn, msg)
-        let turn_str = turn.finish()
-        Encoding.append(turn_str, true, mut token_ids)
+        Encoding.append("<|im_start|>", true, mut token_ids)
+        // Preserve ChatML BPE merges across adjacent text parts and leading newlines.
+        let text = std.text.Builder.new()
+        text.push_str(msg.role)
+        text.push_str("\n")
+        for part in msg.parts {
+            match part {
+                .Text { text: value } => text.push_str(value)
+                .Image => {
+                    let before = std.mem.replace(mut text, std.text.Builder.new())
+                    Encoding.append(before.finish(), false, mut token_ids)
+                    Encoding.append(core.image_placeholder(), true, mut token_ids)
+                }
+            }
+        }
+        Encoding.append(text.finish(), false, mut token_ids)
+        Encoding.append("<|im_end|>\n", true, mut token_ids)
         if is_system && in_leading_system {
             saw_leading_system = true
         } else if msg.role == "assistant" {
@@ -838,23 +828,4 @@ pub fn format_qwen3(
     Encoding.append(qwen3_generation_prompt(options), true, mut token_ids)
     trim_terminal_prefix_hints(mut prefix_hints, token_ids.len())
     EncodedChat { token_ids, prefix_hints }
-}
-
-/// Encodes a Qwen3 ChatML conversation and records stable prefix boundary offsets.
-pub fn encode_chat_qwen3_with_hints(
-    tok: Tokenizer,
-    messages: [ChatMessage],
-    options: Qwen3EncodeOptions,
-) -> EncodedChat {
-    provide { Encoding.Bpe(tok) } { format_qwen3(messages, options) }
-}
-
-/// Encodes a Qwen3 ChatML conversation using `cache` and records stable prefix boundary offsets.
-pub fn encode_chat_qwen3_cached_with_hints(
-    cache: TokenCache,
-    tok: Tokenizer,
-    messages: [ChatMessage],
-    options: Qwen3EncodeOptions,
-) -> EncodedChat {
-    provide { Encoding.CachedBpe(tok, cache) } { format_qwen3(messages, options) }
 }

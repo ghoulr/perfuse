@@ -43,7 +43,6 @@ priv struct CohereMetaOverrides {
     arch: str = COHERE_ARCH
     file_type: u32 = COHERE_FILE_TYPE_Q5_K
     quant_ver: u32 = COHERE_QUANTIZATION_VERSION
-    vocab_size: u32 = COHERE_VOCAB_SIZE
     enc_layers: u32 = COHERE_ENC_LAYERS
     qk_norm: bool = true
     enc_eps: f32 = COHERE_RMS_NORM_EPS
@@ -53,21 +52,13 @@ priv struct CohereMetaOverrides {
     preemphasis: f32 = COHERE_PREEMPHASIS
     dither: f32 = COHERE_DITHER
     include_clean_mode: bool = true
-    include_en_token: bool = true
-    include_verbatim_token: bool = true
     eos_language: bool = false
-    eos_mode: bool = false
     auto_lang_token: str = COHERE_AUTO_LANG_TOKEN
     short_prompt_template: bool = false
-    swapped_prompt_template: bool = false
     bad_prompt_piece: bool = false
-    prompt_to_eos: bool = false
     tokenizer_model: str = COHERE_TOKENIZER_MODEL
     eos_id: u32 = 3u32
-    include_token_types: bool = true
     include_eos: bool = true
-    include_vocab: bool = true
-    actual_tokens: u64 = 16384u64
 }
 
 priv fn hex_upper_digit(v: u8) -> u8 {
@@ -85,13 +76,86 @@ priv fn format_byte_token(byte_val: u64) -> str {
     (try b.to_str()).ok() ?? ""
 }
 
-priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
-    let kv_count = 44u64
-        + (if ov.include_vocab { 1u64 } else { 0u64 })
-        + (if ov.include_vocab && ov.include_token_types { 1u64 } else { 0u64 })
-        + (if ov.include_eos { 1u64 } else { 0u64 })
+priv fn make_cohere_vocab_kvs(include_en_token: bool, include_token_types: bool, actual_tokens: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(380000u64)
+    push_gguf_str(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(actual_tokens)
+    for i in 0u64..actual_tokens {
+        let tok = if i == 0u64 {
+            "<unk>"
+        } else if i == 1u64 {
+            "<|nospeech|>"
+        } else if i == 2u64 {
+            "<pad>"
+        } else if i == 3u64 {
+            "<|endoftext|>"
+        } else if i == 4u64 {
+            "<|startoftranscript|>"
+        } else if i == 5u64 {
+            "<|pnc|>"
+        } else if i == 7u64 {
+            "<|startofcontext|>"
+        } else if i == 21u64 {
+            "<|unklang|>"
+        } else if i == 22u64 {
+            "<|zh|>"
+        } else if i == 23u64 {
+            "<|verbatim|>"
+        } else if i == 24u64 && include_en_token {
+            "<|en|>"
+        } else if i == 222u64 {
+            "<|clean|>"
+        } else if i == 254u64 {
+            "CTRL_CUSTOM"
+        } else if i >= 255u64 && i <= 510u64 {
+            format_byte_token(i - 255u64)
+        } else if i == 600u64 {
+            "▁Hello"
+        } else if i == 601u64 {
+            ","
+        } else if i == 602u64 {
+            "▁world"
+        } else if i == 603u64 {
+            "!"
+        } else if i == 604u64 {
+            "▁foo▁bar"
+        } else if i == 605u64 {
+            "<0x6a>"
+        } else if i == 606u64 {
+            "<0xZZ>"
+        } else if i == 13764u64 {
+            "▁"
+        } else {
+            "t$i"
+        }
+        push_gguf_str(mut b, tok)
+    }
 
-    let b = std.bytes.Bytes.with_capacity(if ov.include_vocab { 400000u64 } else { 4096u64 })
+    if include_token_types {
+        push_gguf_str(mut b, "tokenizer.ggml.token_type")
+        b.push_u32_le(9u32)
+        b.push_u32_le(5u32)
+        b.push_u64_le(actual_tokens)
+        for i in 0u64..actual_tokens {
+            let tt = if i < 255u64 {
+                3i32
+            } else if i <= 510u64 {
+                6i32
+            } else {
+                1i32
+            }
+            b.push_u32_le(tt.to_u32())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_cohere_gguf(ov: CohereMetaOverrides, vocab_kvs: [u8], vocab_kv_count: u64) -> Vec<u8> {
+    let kv_count = 44u64 + vocab_kv_count + (if ov.include_eos { 1u64 } else { 0u64 })
+
+    let b = std.bytes.Bytes.with_capacity(4096u64 + vocab_kvs.len())
     b.push_str("GGUF")
     b.push_u32_le(3u32)
     b.push_u64_le(0u64)
@@ -100,7 +164,7 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
     push_kv_str(mut b, "general.architecture", ov.arch)
     push_kv_u32(mut b, "general.file_type", ov.file_type)
     push_kv_u32(mut b, "general.quantization_version", ov.quant_ver)
-    push_kv_u32(mut b, "cohere_transcribe_v2.vocab_size", ov.vocab_size)
+    push_kv_u32(mut b, "cohere_transcribe_v2.vocab_size", COHERE_VOCAB_SIZE)
 
     push_kv_u32(mut b, "cohere_transcribe_v2.encoder.n_layers", ov.enc_layers)
     push_kv_u32(mut b, "cohere_transcribe_v2.encoder.d_model", COHERE_ENC_DIM)
@@ -123,7 +187,7 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
     push_kv_u32(mut b, "cohere_transcribe_v2.decoder.ffn_dim", COHERE_DEC_FFN_DIM)
     push_kv_u32(mut b, "cohere_transcribe_v2.decoder.max_ctx", COHERE_DEC_MAX_CTX)
     push_kv_u32(mut b, "cohere_transcribe_v2.decoder.max_length", COHERE_DEC_MAX_LENGTH)
-    push_kv_f32(mut b, "cohere_transcribe_v2.decoder.rms_norm_eps", 2.441406243836042e-10f32)
+    push_kv_f32(mut b, "cohere_transcribe_v2.decoder.rms_norm_eps", COHERE_RMS_NORM_EPS)
     push_kv_f32(mut b, "cohere_transcribe_v2.decoder.rope_theta", COHERE_ROPE_THETA)
     push_kv_f32(mut b, "cohere_transcribe_v2.residual_stream_scale", COHERE_RESIDUAL_STREAM_SCALE)
     push_kv_u32(mut b, "cohere_transcribe_v2.decoder.start_token_id", ov.start_token)
@@ -142,9 +206,7 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
     } else {
         push_kv_str_array(mut b, "cohere_transcribe_v2.supported_languages", ["en", "zh"])
     }
-    if ov.eos_mode {
-        push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["clean", "endoftext"])
-    } else if ov.include_clean_mode {
+    if ov.include_clean_mode {
         push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["verbatim", "clean"])
     } else {
         push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["verbatim"])
@@ -155,17 +217,9 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
         push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
             "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|{language}|>",
         ])
-    } else if ov.swapped_prompt_template {
-        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
-            "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|pnc|>", "<|{language}|>",
-        ])
     } else if ov.bad_prompt_piece {
         push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
             "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|missing|>", "<|{transcript_mode}|>", "<|{language}|>",
-        ])
-    } else if ov.prompt_to_eos {
-        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
-            "▁", "<|startofcontext|>", "<|endoftext|>", "<|pnc|>", "<|{transcript_mode}|>", "<|{language}|>",
         ])
     } else {
         push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
@@ -180,87 +234,13 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
     }
     push_kv_u32(mut b, "tokenizer.ggml.padding_token_id", 2u32)
     push_kv_u32(mut b, "tokenizer.ggml.unknown_token_id", 0u32)
-
-    // tokenizer.ggml.tokens (skipped for pre-vocab metadata rejection tests)
-    if ov.include_vocab {
-        push_gguf_str(mut b, "tokenizer.ggml.tokens")
-        b.push_u32_le(9u32)
-        b.push_u32_le(8u32)
-        b.push_u64_le(ov.actual_tokens)
-        for i in 0u64..ov.actual_tokens {
-            let tok = if i == 0u64 {
-                "<unk>"
-            } else if i == 1u64 {
-                "<|nospeech|>"
-            } else if i == 2u64 {
-                "<pad>"
-            } else if i == 3u64 {
-                "<|endoftext|>"
-            } else if i == 4u64 {
-                "<|startoftranscript|>"
-            } else if i == 5u64 {
-                "<|pnc|>"
-            } else if i == 7u64 {
-                "<|startofcontext|>"
-            } else if i == 21u64 {
-                "<|unklang|>"
-            } else if i == 22u64 {
-                "<|zh|>"
-            } else if i == 23u64 && ov.include_verbatim_token {
-                "<|verbatim|>"
-            } else if i == 24u64 && ov.include_en_token {
-                "<|en|>"
-            } else if i == 222u64 {
-                "<|clean|>"
-            } else if i == 254u64 {
-                "CTRL_CUSTOM"
-            } else if i >= 255u64 && i <= 510u64 {
-                format_byte_token(i - 255u64)
-            } else if i == 600u64 {
-                "▁Hello"
-            } else if i == 601u64 {
-                ","
-            } else if i == 602u64 {
-                "▁world"
-            } else if i == 603u64 {
-                "!"
-            } else if i == 604u64 {
-                "▁foo▁bar"
-            } else if i == 605u64 {
-                "<0x6a>"
-            } else if i == 606u64 {
-                "<0xZZ>"
-            } else if i == 13764u64 {
-                "▁"
-            } else {
-                "t$i"
-            }
-            push_gguf_str(mut b, tok)
-        }
-
-        if ov.include_token_types {
-            push_gguf_str(mut b, "tokenizer.ggml.token_type")
-            b.push_u32_le(9u32)
-            b.push_u32_le(5u32)
-            b.push_u64_le(ov.actual_tokens)
-            for i in 0u64..ov.actual_tokens {
-                let tt = if i < 255u64 {
-                    3i32
-                } else if i <= 510u64 {
-                    6i32
-                } else {
-                    1i32
-                }
-                b.push_u32_le(tt.to_u32())
-            }
-        }
-    }
+    b.push_bytes(vocab_kvs)
 
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn expect_load_unavailable(ov: CohereMetaOverrides) {
-    let raw = make_cohere_gguf(ov)
+priv fn expect_load_unavailable(ov: CohereMetaOverrides, vocab_kvs: [u8], vocab_kv_count: u64, expected_msg: str) {
+    let raw = make_cohere_gguf(ov, vocab_kvs, vocab_kv_count)
     let file = match try gguf.File.from_bytes(move raw) {
         .Ok(f) => f
         .Err(_) => {
@@ -269,11 +249,15 @@ priv fn expect_load_unavailable(ov: CohereMetaOverrides) {
         }
     }
     defer gguf.File.close(move file)
-    assert (try Cohere.load(file)) is .Err(Error.Unavailable { .. })
+    match try Cohere.load(file) {
+        .Err(Error.Unavailable { msg }) => assert msg.contains(expected_msg)
+        _ => assert false
+    }
 }
 
-test "Cohere.load validates metadata constants and resolves default auto/clean prompt" {
-    let raw = make_cohere_gguf(CohereMetaOverrides {})
+test "Cohere.load validates metadata, prompt_for, and token decoding" {
+    let vocab_kvs = make_cohere_vocab_kvs(true, true, COHERE_VOCAB_SIZE.to_u64())
+    let raw = make_cohere_gguf(CohereMetaOverrides {}, vocab_kvs.view_of(), 2u64)
     let file = gguf.File.from_bytes(move raw)?
     defer gguf.File.close(move file)
 
@@ -294,41 +278,6 @@ test "Cohere.load validates metadata constants and resolves default auto/clean p
     assert default_prompt[4] == 222u32 && default_prompt[5] == 21u32
     assert (try model.prompt_for("xx", "clean")) is .Err(Error.BadRequest { .. })
     assert (try model.prompt_for("en", "invalid")) is .Err(Error.BadRequest { .. })
-}
-
-test "Cohere.load rejects invalid architecture, quantization, params, prompt, and vocab with Unavailable" {
-    // Pre-vocab metadata rejections fail before read_vocab(), so skip rebuilding the 16k vocab array.
-    expect_load_unavailable(CohereMetaOverrides { arch: "whisper", include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { file_type: 1u32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { quant_ver: 1u32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { enc_layers: 24u32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { qk_norm: false, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { enc_eps: 0.5f32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { enc_eps: std.f32.NAN, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { dec_kv_heads: 8u32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { sample_rate: 8000u32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { preemphasis: 0.5f32, include_vocab: false })
-    expect_load_unavailable(CohereMetaOverrides { dither: 0.5f32, include_vocab: false })
-    // Post-vocab and prompt-resolution rejections.
-    expect_load_unavailable(CohereMetaOverrides { start_token: 600u32 })
-    expect_load_unavailable(CohereMetaOverrides { include_clean_mode: false })
-    expect_load_unavailable(CohereMetaOverrides { include_en_token: false })
-    expect_load_unavailable(CohereMetaOverrides { eos_language: true })
-    expect_load_unavailable(CohereMetaOverrides { auto_lang_token: "<|clean|>" })
-    expect_load_unavailable(CohereMetaOverrides { short_prompt_template: true })
-    expect_load_unavailable(CohereMetaOverrides { bad_prompt_piece: true })
-    expect_load_unavailable(CohereMetaOverrides { tokenizer_model: "llama" })
-    expect_load_unavailable(CohereMetaOverrides { eos_id: 600u32 })
-    expect_load_unavailable(CohereMetaOverrides { include_token_types: false })
-    expect_load_unavailable(CohereMetaOverrides { include_eos: false })
-    expect_load_unavailable(CohereMetaOverrides { actual_tokens: 16383u64 })
-}
-
-test "Cohere.decode handles SentencePiece spaces, control tokens, byte fallback, invalid UTF-8, EOS, and bounds" {
-    let raw = make_cohere_gguf(CohereMetaOverrides {})
-    let file = gguf.File.from_bytes(move raw)?
-    defer gguf.File.close(move file)
-    let model = Cohere.load(file)?
 
     // Standard SentencePiece words + punctuation + internal ▁ + leading/trailing spaces trimmed.
     assert model.decode([600u32, 601u32, 602u32, 603u32])? == "Hello, world!"
@@ -359,6 +308,43 @@ test "Cohere.decode handles SentencePiece spaces, control tokens, byte fallback,
 
     // Out-of-bounds token before EOS fails with BadRequest.
     assert (try model.decode([600u32, 16384u32])) is .Err(Error.BadRequest { .. })
+}
+
+test "Cohere.load rejects invalid architecture, quantization, params, prompt, and vocab with Unavailable" {
+    // Share a complete valid 16k vocab across cases so every rejection must come from the tested check.
+    let vocab_kvs = make_cohere_vocab_kvs(true, true, COHERE_VOCAB_SIZE.to_u64())
+    let v = vocab_kvs.view_of()
+
+    expect_load_unavailable(CohereMetaOverrides { arch: "whisper" }, v, 2u64, "unsupported GGUF architecture")
+    expect_load_unavailable(CohereMetaOverrides { file_type: 1u32 }, v, 2u64, "general.file_type")
+    expect_load_unavailable(CohereMetaOverrides { quant_ver: 1u32 }, v, 2u64, "general.quantization_version")
+    expect_load_unavailable(CohereMetaOverrides { enc_layers: 24u32 }, v, 2u64, "cohere_transcribe_v2.encoder.n_layers")
+    expect_load_unavailable(CohereMetaOverrides { qk_norm: false }, v, 2u64, "cohere_transcribe_v2.encoder.qk_norm")
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: 0.5f32 }, v, 2u64, "cohere_transcribe_v2.encoder.rms_norm_eps")
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: std.f32.NAN }, v, 2u64, "cohere_transcribe_v2.encoder.rms_norm_eps")
+    expect_load_unavailable(CohereMetaOverrides { dec_kv_heads: 8u32 }, v, 2u64, "cohere_transcribe_v2.decoder.n_kv_heads")
+    expect_load_unavailable(CohereMetaOverrides { sample_rate: 8000u32 }, v, 2u64, "cohere_transcribe_v2.audio.sample_rate")
+    expect_load_unavailable(CohereMetaOverrides { preemphasis: 0.5f32 }, v, 2u64, "cohere_transcribe_v2.audio.preemphasis")
+    expect_load_unavailable(CohereMetaOverrides { dither: 0.5f32 }, v, 2u64, "cohere_transcribe_v2.audio.dither")
+
+    // Post-vocab and prompt-resolution rejections.
+    expect_load_unavailable(CohereMetaOverrides { start_token: 600u32 }, v, 2u64, "decoder.start_token_id")
+    expect_load_unavailable(CohereMetaOverrides { include_clean_mode: false }, v, 2u64, "transcript_modes")
+    expect_load_unavailable(CohereMetaOverrides { eos_language: true }, v, 2u64, "resolved to EOS token")
+    expect_load_unavailable(CohereMetaOverrides { auto_lang_token: "<|clean|>" }, v, 2u64, "auto_language_token")
+    expect_load_unavailable(CohereMetaOverrides { short_prompt_template: true }, v, 2u64, "prompt_template length")
+    expect_load_unavailable(CohereMetaOverrides { bad_prompt_piece: true }, v, 2u64, "prompt_template[3]")
+    expect_load_unavailable(CohereMetaOverrides { tokenizer_model: "llama" }, v, 2u64, "tokenizer.ggml.model")
+    expect_load_unavailable(CohereMetaOverrides { eos_id: 600u32 }, v, 2u64, "Cohere EOS token id")
+    expect_load_unavailable(CohereMetaOverrides { include_eos: false }, v, 2u64, "tokenizer.ggml.eos_token_id")
+
+    // Vocab-specific rejections.
+    let no_en = make_cohere_vocab_kvs(false, true, COHERE_VOCAB_SIZE.to_u64())
+    expect_load_unavailable(CohereMetaOverrides {}, no_en.view_of(), 2u64, "<|en|>")
+    let no_types = make_cohere_vocab_kvs(true, false, COHERE_VOCAB_SIZE.to_u64())
+    expect_load_unavailable(CohereMetaOverrides {}, no_types.view_of(), 1u64, "token_type length")
+    let short_vocab = make_cohere_vocab_kvs(true, true, 16383u64)
+    expect_load_unavailable(CohereMetaOverrides {}, short_vocab.view_of(), 2u64, "vocabulary size mismatch")
 }
 
 priv fn push_wav_chunk(mut b: std.bytes.Bytes, tag: [u8; 4], payload: [u8], pad_odd: bool) {
@@ -401,6 +387,13 @@ priv fn wrap_riff_wave(chunks_bytes: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+priv fn make_wav(fmt: [u8], pcm: [u8]) -> Vec<u8> {
+    let ch = std.bytes.Bytes.with_capacity(fmt.len() + pcm.len() + 24u64)
+    push_wav_chunk(mut ch, b"fmt ", fmt, true)
+    push_wav_chunk(mut ch, b"data", pcm, true)
+    wrap_riff_wave(ch.view_of())
+}
+
 priv fn make_pcm_bytes(n_samples: u64) -> Vec<u8> {
     let out = std.Vec.zeroed_u8(n_samples * 2u64)
     if n_samples > 0u64 {
@@ -433,25 +426,19 @@ test "wav_pcm16 accepts single-segment and multi-segment files while validate_se
 
     // 2. Exact single-segment maximum (560000 samples) with 18-byte PCM fmt (cbSize = 0).
     let fmt18 = make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .Some(0u16))
-    let pcm_max = make_pcm_bytes(560000u64)
-    let chunks_max = std.bytes.Bytes.with_capacity(1120040u64)
-    push_wav_chunk(mut chunks_max, b"fmt ", fmt18.view_of(), true)
-    push_wav_chunk(mut chunks_max, b"data", pcm_max.view_of(), true)
-    let wav_max = wrap_riff_wave(chunks_max.view_of())
+    let pcm_plus1 = make_pcm_bytes(560001u64)
+    let wav_max = make_wav(fmt18.view_of(), pcm_plus1.view_of()[..1120000u64])
     let view_max = wav_pcm16(wav_max.view_of())?
     assert view_max.len() == 1120000u64
-    assert view_max[0] == 0x34u8 && view_max[1119999] == 0x56u8
+    assert view_max[0] == 0x34u8 && view_max[1] == 0x12u8
     validate_segment_pcm16(view_max)?
 
     // 3. Long WAV file (35s + 1 sample) passes file validation, while single-segment validation
     //    still enforces the CUDA 160..560000 boundary.
-    let pcm_plus1 = make_pcm_bytes(560001u64)
-    let ch_plus1 = std.bytes.Bytes.with_capacity(1120048u64)
-    push_wav_chunk(mut ch_plus1, b"fmt ", fmt.view_of(), true)
-    push_wav_chunk(mut ch_plus1, b"data", pcm_plus1.view_of(), true)
-    let wav_plus1 = wrap_riff_wave(ch_plus1.view_of())
+    let wav_plus1 = make_wav(fmt.view_of(), pcm_plus1.view_of())
     let view_plus1 = wav_pcm16(wav_plus1.view_of())?
     assert view_plus1.len() == 1120002u64
+    assert view_plus1[1120000] == 0x78u8 && view_plus1[1120001] == 0x56u8
     assert (try validate_segment_pcm16(view_plus1)) is .Err(Error.BadRequest { .. })
 }
 
@@ -521,10 +508,7 @@ test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, a
         make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .Some(2u16)),
     ]
     for bf in bad_fmts {
-        let ch = std.bytes.Bytes.new()
-        push_wav_chunk(mut ch, b"fmt ", bf.view_of(), true)
-        push_wav_chunk(mut ch, b"data", good_pcm.view_of(), true)
-        assert (try wav_pcm16(wrap_riff_wave(ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+        assert (try wav_pcm16(make_wav(bf.view_of(), good_pcm.view_of()).view_of())) is .Err(Error.BadRequest { .. })
     }
 
     // Odd-sized trailing chunk missing required RIFF pad byte
@@ -535,10 +519,7 @@ test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, a
     assert (try wav_pcm16(wrap_riff_wave(unpadded_tail.view_of()).view_of())) is .Err(Error.BadRequest { .. })
 
     // Concatenated WAV / trailing bytes after RIFF container
-    let single_ch = std.bytes.Bytes.new()
-    push_wav_chunk(mut single_ch, b"fmt ", good_fmt.view_of(), true)
-    push_wav_chunk(mut single_ch, b"data", good_pcm.view_of(), true)
-    let single_wav = wrap_riff_wave(single_ch.view_of())
+    let single_wav = make_wav(good_fmt.view_of(), good_pcm.view_of())
     let concat = std.bytes.Bytes.with_capacity(single_wav.len() * 2u64)
     concat.push_bytes(single_wav.view_of())
     concat.push_bytes(single_wav.view_of())
@@ -546,17 +527,11 @@ test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, a
 
     // Odd data byte length (321 bytes)
     let odd_pcm = std.Vec.zeroed_u8(321u64)
-    let odd_ch = std.bytes.Bytes.new()
-    push_wav_chunk(mut odd_ch, b"fmt ", good_fmt.view_of(), true)
-    push_wav_chunk(mut odd_ch, b"data", odd_pcm.view_of(), true)
-    assert (try wav_pcm16(wrap_riff_wave(odd_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+    assert (try wav_pcm16(make_wav(good_fmt.view_of(), odd_pcm.view_of()).view_of())) is .Err(Error.BadRequest { .. })
 
     // Sample count below minimum 160 is rejected by both file and segment validators.
     let short_pcm = make_pcm_bytes(159u64)
-    let short_ch = std.bytes.Bytes.new()
-    push_wav_chunk(mut short_ch, b"fmt ", good_fmt.view_of(), true)
-    push_wav_chunk(mut short_ch, b"data", short_pcm.view_of(), true)
-    assert (try wav_pcm16(wrap_riff_wave(short_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+    assert (try wav_pcm16(make_wav(good_fmt.view_of(), short_pcm.view_of()).view_of())) is .Err(Error.BadRequest { .. })
     assert (try validate_segment_pcm16(short_pcm.view_of())) is .Err(Error.BadRequest { .. })
     assert (try validate_segment_pcm16(odd_pcm.view_of())) is .Err(Error.BadRequest { .. })
 }

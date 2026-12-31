@@ -323,10 +323,3 @@ pub fn StepBatch.attach_vision_refs(mut batch: StepBatch, refs: [VisionRef], bas
     }
     for pos in cursor..end { batch.positions[base + (pos - start).to_u64()] = pos - delta }
 }
-
-pub fn StepBatch.attach_images(mut batch: StepBatch, leases: [VisionLease], start: u32, end: u32) {
-    if leases.is_empty() { return }
-    let refs: Vec<VisionRef> = Vec.with_capacity(leases.len())
-    for l in leases { refs.push(l.to_ref()) }
-    batch.attach_vision_refs(refs.view_of(), 0u32, start, end)
-}

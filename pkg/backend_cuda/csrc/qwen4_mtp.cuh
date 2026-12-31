@@ -474,6 +474,25 @@ struct Engine {
         ++buf_gen;
     }
 
+    void append_planes(KvLayout& layout, const qwen4::Engine& q4) const {
+        const auto page = q4.kv_layer_bytes(1, layout.block_size);
+        if (q4.tiered_kv_active()) {
+            layout.add_tiered(tiered_kv, page);
+        } else {
+            layout.add(k_cache, page);
+            layout.add(v_cache, page);
+        }
+        if (q4.qsa_active) {
+            qsa_pooled_k.append_planes(layout.planes, layout.block_size / q4.cfg.indexer_compress_ratio);
+        }
+    }
+
+    template <typename Visit>
+    void checkpoint_segments(int flat_dim, Visit visit) {
+        visit(carry_hidden, static_cast<size_t>(flat_dim) * sizeof(fp16));
+        if (qsa_hist_len) visit(qsa_raw_k_hist, static_cast<size_t>(qsa_hist_len) * qsa_idx_dk * sizeof(fp16));
+    }
+
     size_t carry_slot_bytes(int flat_dim) const {
         size_t bytes = static_cast<size_t>(flat_dim) * sizeof(fp16);
         if (qsa_hist_len > 0) {

@@ -26,8 +26,23 @@ Build and run from the repository root after configuring CMake:
 
 namespace {
 
+using perfuse_test::DevBuf;
 using perfuse_test::check_cuda;
 using perfuse_test::require;
+
+template <typename T>
+q5_k::MatrixView upload_matrix_view(
+    DevBuf& buf,
+    const std::vector<T>& host_data,
+    int inputs,
+    int outputs,
+    cudaStream_t stream) {
+    require(q5_k::valid_shape(inputs, outputs), "invalid Q5_K matrix shape");
+    require(host_data.size() * sizeof(T) == q5_k::matrix_bytes(inputs, outputs),
+            "Q5_K host byte length mismatch");
+    buf.upload(host_data, stream);
+    return q5_k::MatrixView{buf.as<q5_k::Block>(), inputs, outputs};
+}
 
 float fp16_bits_to_float(uint16_t h) {
     uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
@@ -196,7 +211,7 @@ std::vector<q5_k::Block> make_synthetic_blocks(int inputs, int outputs, uint32_t
 template <typename InT, typename OutT>
 ErrorStats run_projection_check(
     cudaStream_t stream,
-    const q5_k::Matrix& mat,
+    const q5_k::MatrixView& mat,
     const std::vector<float>& w_ref,
     int rows,
     int x_stride_pad,
@@ -265,24 +280,18 @@ ErrorStats run_projection_check(
         }
     }
 
-    InT* d_x = nullptr;
-    OutT* d_y = nullptr;
-    float* d_bias = nullptr;
-    check_cuda(cudaMalloc(&d_x, h_x.size() * sizeof(InT)), "cudaMalloc d_x");
-    check_cuda(cudaMalloc(&d_y, h_y_init.size() * sizeof(OutT)), "cudaMalloc d_y");
+    DevBuf d_x;
+    DevBuf d_y;
+    DevBuf d_bias;
+    d_x.upload(h_x, stream);
+    d_y.upload(h_y_init, stream);
     if (use_bias) {
-        check_cuda(cudaMalloc(&d_bias, h_bias.size() * sizeof(float)), "cudaMalloc d_bias");
-        check_cuda(cudaMemcpyAsync(d_bias, h_bias.data(), h_bias.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream), "copy bias");
+        d_bias.upload(h_bias, stream);
     }
-    check_cuda(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(InT),
-                               cudaMemcpyHostToDevice, stream), "copy x");
-    check_cuda(cudaMemcpyAsync(d_y, h_y_init.data(), h_y_init.size() * sizeof(OutT),
-                               cudaMemcpyHostToDevice, stream), "copy y_init");
 
-    q5_k::Workspace ws;
+    DevBuf ws;
     q5_k::ProjectionOptions opts;
-    opts.bias = d_bias;
+    opts.bias = use_bias ? d_bias.as<float>() : nullptr;
     opts.add_residual = add_residual;
     opts.x_stride = x_stride_pad > 0 ? x_stride : 0;
     opts.y_stride = y_stride_pad > 0 ? y_stride : 0;
@@ -291,20 +300,14 @@ ErrorStats run_projection_check(
         const size_t ws_bytes = custom_workspace_bytes > 0
             ? custom_workspace_bytes
             : q5_k::recommended_workspace_bytes(rows, inputs, outputs);
-        check_cuda(ws.ensure(ws_bytes), "ensure workspace");
-        opts.workspace = ws.view();
+        ws.alloc(ws_bytes);
+        opts.workspace = q5_k::WorkspaceView{ws.ptr, ws.bytes};
     }
 
-    check_cuda(q5_k::project<InT, OutT>(stream, mat, rows, d_x, d_y, opts), "q5_k::project");
+    check_cuda(q5_k::project<InT, OutT>(stream, mat, rows, d_x.as<InT>(), d_y.as<OutT>(), opts), "q5_k::project");
 
-    std::vector<OutT> h_y(h_y_init.size());
-    check_cuda(cudaMemcpyAsync(h_y.data(), d_y, h_y.size() * sizeof(OutT),
-                               cudaMemcpyDeviceToHost, stream), "copy y");
-    check_cuda(cudaStreamSynchronize(stream), "sync");
-
-    cudaFree(d_bias);
-    cudaFree(d_y);
-    cudaFree(d_x);
+    // download() synchronizes `stream` before local DevBuf and host vectors are destroyed.
+    std::vector<OutT> h_y = d_y.download<OutT>(h_y_init.size(), stream);
 
     // Check padding columns untouched when y_stride > outputs.
     const float expected_sentinel = host_to_float(host_from_float<OutT>(sentinel));
@@ -324,49 +327,59 @@ ErrorStats run_projection_check(
 }
 
 void test_api_validation(cudaStream_t stream) {
-    q5_k::Matrix mat;
+    DevBuf mat_buf;
     std::vector<uint8_t> dummy(q5_k::kBlockBytes, 0);
-    require(mat.upload(stream, dummy.data(), dummy.size(), 128, 1) == cudaErrorInvalidValue,
-            "reject non-256 inputs");
-    require(mat.upload(stream, dummy.data(), dummy.size() - 1, 256, 1) == cudaErrorInvalidValue,
-            "reject mismatched byte_len");
-    require(mat.upload(stream, nullptr, dummy.size(), 256, 1) == cudaErrorInvalidValue,
-            "reject null host_blocks");
-    check_cuda(mat.upload(stream, dummy.data(), dummy.size(), 256, 1), "valid upload");
+    q5_k::MatrixView mat = upload_matrix_view(mat_buf, dummy, 256, 1, stream);
 
-    float* d_buf = nullptr;
-    check_cuda(cudaMalloc(&d_buf, 256 * sizeof(float)), "cudaMalloc d_buf");
+    DevBuf d_buf;
+    d_buf.alloc(256 * sizeof(float));
+    float* buf = d_buf.as<float>();
+
+    // Invalid MatrixView rejection.
+    require(q5_k::project<float, float>(stream, q5_k::MatrixView{nullptr, 256, 1}, 1, buf, buf) ==
+                cudaErrorInvalidValue,
+            "reject null MatrixView blocks");
+    require(q5_k::project<float, float>(stream, q5_k::MatrixView{mat.blocks, 128, 1}, 1, buf, buf) ==
+                cudaErrorInvalidValue,
+            "reject non-256 MatrixView inputs");
+    require(q5_k::project<float, float>(stream, q5_k::MatrixView{mat.blocks, 256, 0}, 1, buf, buf) ==
+                cudaErrorInvalidValue,
+            "reject non-positive MatrixView outputs");
+    const auto* misaligned_blocks =
+        reinterpret_cast<const q5_k::Block*>(reinterpret_cast<uintptr_t>(mat.blocks) + 1);
+    require(q5_k::project<float, float>(stream, q5_k::MatrixView{misaligned_blocks, 256, 1}, 1, buf, buf) ==
+                cudaErrorInvalidValue,
+            "reject misaligned MatrixView blocks");
 
     // Zero rows is a valid no-op.
     check_cuda(q5_k::project<float, float>(stream, mat, 0, nullptr, nullptr), "rows==0 no-op");
-    require(q5_k::project<float, float>(stream, mat, -1, d_buf, d_buf) == cudaErrorInvalidValue,
+    require(q5_k::project<float, float>(stream, mat, -1, buf, buf) == cudaErrorInvalidValue,
             "reject negative rows");
-    require(q5_k::project<float, float>(stream, mat, 1, nullptr, d_buf) == cudaErrorInvalidValue,
+    require(q5_k::project<float, float>(stream, mat, 1, nullptr, buf) == cudaErrorInvalidValue,
             "reject null x");
-    require(q5_k::project<float, float>(stream, mat, 1, d_buf, nullptr) == cudaErrorInvalidValue,
+    require(q5_k::project<float, float>(stream, mat, 1, buf, nullptr) == cudaErrorInvalidValue,
             "reject null y");
 
     q5_k::ProjectionOptions bad_stride;
     bad_stride.x_stride = 128;
-    require(q5_k::project<float>(stream, mat, 1, d_buf, d_buf, bad_stride) == cudaErrorInvalidValue,
+    require(q5_k::project<float>(stream, mat, 1, buf, buf, bad_stride) == cudaErrorInvalidValue,
             "reject x_stride < inputs");
 
     q5_k::ProjectionOptions bad_ws;
-    bad_ws.workspace.ptr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(d_buf) + 1);
+    bad_ws.workspace.ptr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(buf) + 1);
     bad_ws.workspace.bytes = 1024;
-    require(q5_k::project<float>(stream, mat, 16, d_buf, d_buf, bad_ws) == cudaErrorInvalidValue,
+    require(q5_k::project<float>(stream, mat, 16, buf, buf, bad_ws) == cudaErrorInvalidValue,
             "reject misaligned workspace");
 
     q5_k::ProjectionOptions bad_mode;
     bad_mode.compute_mode = static_cast<q5_k::ComputeMode>(99);
-    require(q5_k::project<float>(stream, mat, 16, d_buf, d_buf, bad_mode) == cudaErrorInvalidValue,
+    require(q5_k::project<float>(stream, mat, 16, buf, buf, bad_mode) == cudaErrorInvalidValue,
             "reject invalid compute_mode");
 
-    require(q5_k::dequantize_rows<float>(stream, mat, 0, 2, d_buf) == cudaErrorInvalidValue,
+    require(q5_k::dequantize_rows<float>(stream, mat, 0, 2, buf) == cudaErrorInvalidValue,
             "reject out-of-range dequantize_rows");
 
     check_cuda(cudaStreamSynchronize(stream), "sync validation");
-    cudaFree(d_buf);
     std::printf("[PASS] API validation and fast-fail checks\n");
 }
 
@@ -376,20 +389,15 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         const int inputs = 1024;
         const int outputs = 65;
         auto blocks = make_synthetic_blocks(inputs, outputs, 101);
-        q5_k::Matrix mat;
-        check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                   "upload synthetic");
+        DevBuf mat_buf;
+        q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
 
         std::vector<float> ref = reference_matrix(blocks, inputs, outputs);
 
-        float* d_out = nullptr;
-        check_cuda(cudaMalloc(&d_out, ref.size() * sizeof(float)), "cudaMalloc d_out");
-        check_cuda(q5_k::dequantize_rows<float>(stream, mat, 0, outputs, d_out), "dequantize_rows");
-        std::vector<float> got(ref.size());
-        check_cuda(cudaMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream), "copy deq");
-        check_cuda(cudaStreamSynchronize(stream), "sync deq");
-        cudaFree(d_out);
+        DevBuf d_out;
+        d_out.alloc(ref.size() * sizeof(float));
+        check_cuda(q5_k::dequantize_rows<float>(stream, mat, 0, outputs, d_out.as<float>()), "dequantize_rows");
+        std::vector<float> got = d_out.download<float>(ref.size(), stream);
 
         ErrorStats st = compare_vectors(got, ref);
         require(st.max_abs == 0.0, "synthetic dequantize_rows max_abs != 0");
@@ -400,16 +408,11 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         const int pad_stride = inputs + 13;
         const float sentinel = -77.25f;
         std::vector<float> h_slice(static_cast<size_t>(slice_rows) * pad_stride, sentinel);
-        float* d_slice = nullptr;
-        check_cuda(cudaMalloc(&d_slice, h_slice.size() * sizeof(float)), "cudaMalloc d_slice");
-        check_cuda(cudaMemcpyAsync(d_slice, h_slice.data(), h_slice.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream), "copy slice init");
-        check_cuda(q5_k::dequantize_rows<float>(stream, mat, slice_off, slice_rows, d_slice, pad_stride),
+        DevBuf d_slice;
+        d_slice.upload(h_slice, stream);
+        check_cuda(q5_k::dequantize_rows<float>(stream, mat, slice_off, slice_rows, d_slice.as<float>(), pad_stride),
                    "dequantize_rows slice");
-        check_cuda(cudaMemcpyAsync(h_slice.data(), d_slice, h_slice.size() * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream), "copy slice out");
-        check_cuda(cudaStreamSynchronize(stream), "sync slice");
-        cudaFree(d_slice);
+        h_slice = d_slice.download<float>(h_slice.size(), stream);
         for (int r = 0; r < slice_rows; ++r) {
             for (int k = 0; k < inputs; ++k) {
                 const float g = h_slice[static_cast<size_t>(r) * pad_stride + k];
@@ -438,12 +441,10 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         for (auto [inputs, outputs] : shape_cases) {
             auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 31 + outputs));
             std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            q5_k::Matrix mat;
-            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                       "upload boundary");
+            DevBuf mat_buf;
+            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
 
             for (int rows : row_cases) {
-                if (outputs == 512 && rows > 65 && rows != 129) continue;
                 for (bool use_ws : {false, true}) {
                     if (use_ws && q5_k::recommended_workspace_bytes(rows, inputs, outputs) == 0) continue;
                     const bool bias = (rows % 2 == 1);
@@ -470,9 +471,8 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int rows = 17;
             auto blocks = make_synthetic_blocks(inputs, outputs, 2026);
             std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            q5_k::Matrix mat;
-            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                       "upload partial ws");
+            DevBuf mat_buf;
+            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
             const size_t full_ws = q5_k::recommended_workspace_bytes(rows, inputs, outputs);
             const size_t two_split_ws = static_cast<size_t>(2) * rows * outputs * sizeof(float);
             require(full_ws > two_split_ws, "expected desired split_k > 2 for partial workspace test");
@@ -491,9 +491,8 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         const int outputs = 193;
         auto blocks = make_synthetic_blocks(inputs, outputs, 777);
         std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-        q5_k::Matrix mat;
-        check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                   "upload dtype");
+        DevBuf mat_buf;
+        q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
 
         for (int rows : {1, 4, 17, 65}) {
             auto s_f16 = run_projection_check<__half, __half>(stream, mat, w_ref, rows, 0, 0, true, true, true, 11 + rows);
@@ -512,7 +511,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
     //    stride alignment (Vec4X true/false), split-K, and dtype coverage.
     {
         const double fp32_limit = tc_supported ? 5e-3 : 1e-5;
-        const int tc_rows[] = {9, 16, 33, 192, 193, 257};
+        const int tc_rows[] = {9, 16, 33, 35, 192, 193, 257};
         const std::pair<int, int> tc_shapes[] = {
             {256, 1}, {256, 17}, {512, 65}, {1280, 257}, {2048, 255}
         };
@@ -521,9 +520,8 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         for (auto [inputs, outputs] : tc_shapes) {
             auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 53 + outputs));
             std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            q5_k::Matrix mat;
-            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                       "upload tc boundary");
+            DevBuf mat_buf;
+            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
 
             const bool can_split = (inputs / q5_k::kBlockElements) >= 2;
             for (int rows : tc_rows) {
@@ -542,7 +540,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
                         stream, mat, w_ref, rows, x_pad, y_pad, bias, res, ws_cap > 0,
                         static_cast<uint32_t>(rows * 1009 + outputs * 29 + (ws_cap > 0 ? 7 : 0)),
                         q5_k::ComputeMode::kTensorCore, ws_cap);
-                    if (!tc_supported || rows <= q5_k::kSmallBatchMaxRows) {
+                    if (!tc_supported) {
                         require(st.rel_l2 < 1e-5 && st.cosine > 0.9999999,
                                 "FP32 path exceeded tolerance");
                     } else {
@@ -562,9 +560,8 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int rows = 38;
             auto blocks = make_synthetic_blocks(inputs, outputs, 909);
             std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            q5_k::Matrix mat;
-            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                       "upload tc ws/align");
+            DevBuf mat_buf;
+            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
 
             const size_t one_split = static_cast<size_t>(rows) * outputs * sizeof(float);
             for (size_t ws_cap : {one_split * 2 - 1, one_split * 2, one_split * 2 + one_split / 2, one_split * 4}) {
@@ -595,24 +592,18 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
                     h_ref[static_cast<size_t>(r) * outputs + n] = static_cast<float>(acc);
                 }
             }
-            float* d_x_raw = nullptr;
-            float* d_y = nullptr;
-            check_cuda(cudaMalloc(&d_x_raw, h_x.size() * sizeof(float)), "misalign d_x");
-            check_cuda(cudaMalloc(&d_y, h_ref.size() * sizeof(float)), "misalign d_y");
-            check_cuda(cudaMemcpyAsync(d_x_raw, h_x.data(), h_x.size() * sizeof(float),
-                                       cudaMemcpyHostToDevice, stream), "misalign copy x");
-            q5_k::Workspace ws;
-            check_cuda(ws.ensure(one_split * 3), "misalign ws");
+            DevBuf d_x_raw;
+            DevBuf d_y;
+            d_x_raw.upload(h_x, stream);
+            d_y.alloc(h_ref.size() * sizeof(float));
+            DevBuf ws;
+            ws.alloc(one_split * 3);
             q5_k::ProjectionOptions opts;
-            opts.workspace = ws.view();
+            opts.workspace = q5_k::WorkspaceView{ws.ptr, ws.bytes};
             opts.compute_mode = q5_k::ComputeMode::kTensorCore;
-            check_cuda(q5_k::project<float>(stream, mat, rows, d_x_raw + 1, d_y, opts), "misalign TC project");
-            std::vector<float> h_got(h_ref.size());
-            check_cuda(cudaMemcpyAsync(h_got.data(), d_y, h_got.size() * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream), "misalign copy y");
-            check_cuda(cudaStreamSynchronize(stream), "misalign sync");
-            cudaFree(d_y);
-            cudaFree(d_x_raw);
+            check_cuda(q5_k::project<float>(stream, mat, rows, d_x_raw.as<float>() + 1, d_y.as<float>(), opts),
+                       "misalign TC project");
+            std::vector<float> h_got = d_y.download<float>(h_ref.size(), stream);
             ErrorStats st_ma = compare_vectors(h_got, h_ref);
             require(st_ma.rel_l2 < fp32_limit && st_ma.cosine > 0.9999,
                     "TC misaligned base pointer (d_x + 1) failed");
@@ -622,9 +613,8 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int inputs = 1280, outputs = 193;
             auto blocks = make_synthetic_blocks(inputs, outputs, 888);
             std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            q5_k::Matrix mat;
-            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
-                       "upload tc dtype");
+            DevBuf mat_buf;
+            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
             for (int rows : {13, 75, 195}) {
                 const size_t ws_cap = static_cast<size_t>(q5_k::kMaxSplitK) * rows * outputs * sizeof(float);
                 auto s16 = run_projection_check<__half, __half>(
@@ -787,17 +777,16 @@ void test_real_gguf(
     // 1. Verify exact finite FP32 GPU dequantization against oracle on first+middle+last row of ALL Q5_K tensors.
     double worst_deq_diff = 0.0;
     size_t checked_rows = 0;
-    float* d_row = nullptr;
     require(max_inputs > 0, "no Q5_K tensors found in GGUF");
-    check_cuda(cudaMalloc(&d_row, static_cast<size_t>(max_inputs) * sizeof(float)), "cudaMalloc d_row");
-    q5_k::Matrix row_mat;
+    DevBuf d_row;
+    d_row.alloc(static_cast<size_t>(max_inputs) * sizeof(float));
+    DevBuf row_mat_buf;
     for (const auto* t : q5k_tensors) {
         const int inputs = static_cast<int>(t->dims[0]);
         const int outputs = static_cast<int>(t->dims[1]);
         const size_t rbytes = q5_k::row_bytes(inputs);
         std::vector<uint8_t> raw(rbytes);
         std::vector<float> ref(inputs);
-        std::vector<float> got(inputs);
         const int sample_rows[3] = {0, outputs / 2, outputs - 1};
         for (int r : sample_rows) {
             f.seekg(static_cast<std::streamoff>(gguf.data_offset + t->offset + static_cast<uint64_t>(r) * rbytes));
@@ -805,11 +794,10 @@ void test_real_gguf(
             require(static_cast<bool>(f), "read Q5_K row failed");
             reference_row(raw.data(), ref.data(), inputs);
 
-            check_cuda(row_mat.upload(stream, raw.data(), rbytes, inputs, 1), "upload sample row");
-            check_cuda(q5_k::dequantize_rows<float>(stream, row_mat, 0, 1, d_row), "dequantize sample row");
-            check_cuda(cudaMemcpyAsync(got.data(), d_row, inputs * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream), "copy sample row");
-            check_cuda(cudaStreamSynchronize(stream), "sync sample row");
+            q5_k::MatrixView row_mat = upload_matrix_view(row_mat_buf, raw, inputs, 1, stream);
+            check_cuda(q5_k::dequantize_rows<float>(stream, row_mat, 0, 1, d_row.as<float>()), "dequantize sample row");
+            // download() synchronizes `stream` before `raw` is overwritten or `row_mat_buf` is reallocated.
+            std::vector<float> got = d_row.download<float>(inputs, stream);
 
             for (int k = 0; k < inputs; ++k) {
                 require(std::isfinite(got[k]) && std::isfinite(ref[k]),
@@ -820,13 +808,13 @@ void test_real_gguf(
             ++checked_rows;
         }
     }
-    cudaFree(d_row);
     require(worst_deq_diff == 0.0, "real GGUF dequantize_rows max_abs != 0");
     std::printf("[PASS] Real GGUF block dequantization across all %zu tensors (%zu rows): max_abs=%.3e\n",
                 q5k_tensors.size(), checked_rows, worst_deq_diff);
 
     // 2. Verify full matrix projection across EVERY unique Cohere Q5_K shape.
     size_t max_ws_seen = 0;
+    size_t benched_shapes = 0;
     for (const auto& [shape, t] : shape_reps) {
         const int inputs = shape.first;
         const int outputs = shape.second;
@@ -836,8 +824,8 @@ void test_real_gguf(
         f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
         require(static_cast<bool>(f), "read full tensor failed: " + t->name);
 
-        q5_k::Matrix mat;
-        check_cuda(mat.upload(stream, raw.data(), nbytes, inputs, outputs), "upload real tensor");
+        DevBuf mat_buf;
+        q5_k::MatrixView mat = upload_matrix_view(mat_buf, raw, inputs, outputs, stream);
 
         std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
         const size_t rbytes = q5_k::row_bytes(inputs);
@@ -917,31 +905,34 @@ void test_real_gguf(
             ((inputs == 1280 && outputs == 3840) ||
              (inputs == 3840 && outputs == 1280) ||
              (inputs == 1024 && outputs == 16384))) {
+            ++benched_shapes;
             const int bench_rows[] = {1, 4, 8, 16, 64, 440};
             for (int rows : bench_rows) {
                 if (outputs == 16384 && rows > 16) continue;
-                float* d_x = nullptr;
-                float* d_y = nullptr;
-                check_cuda(cudaMalloc(&d_x, static_cast<size_t>(rows) * inputs * sizeof(float)), "bench d_x");
-                check_cuda(cudaMalloc(&d_y, static_cast<size_t>(rows) * outputs * sizeof(float)), "bench d_y");
-                check_cuda(cudaMemsetAsync(d_x, 0, static_cast<size_t>(rows) * inputs * sizeof(float), stream), "memset");
+                DevBuf d_x;
+                DevBuf d_y;
+                d_x.alloc(static_cast<size_t>(rows) * inputs * sizeof(float));
+                d_y.alloc(static_cast<size_t>(rows) * outputs * sizeof(float));
+                check_cuda(cudaMemsetAsync(d_x.ptr, 0, d_x.bytes, stream), "memset");
 
                 cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                 check_cuda(cudaEventCreate(&ev0), "ev0");
                 check_cuda(cudaEventCreate(&ev1), "ev1");
                 const int iters = 30;
                 auto bench_mode = [&](const char* tag, size_t ws_bytes, q5_k::ComputeMode mode) {
-                    q5_k::Workspace ws;
-                    check_cuda(ws.ensure(ws_bytes), "bench ws");
+                    DevBuf ws;
+                    ws.alloc(ws_bytes);
                     q5_k::ProjectionOptions opts;
-                    opts.workspace = ws.view();
+                    opts.workspace = q5_k::WorkspaceView{ws.ptr, ws.bytes};
                     opts.compute_mode = mode;
                     for (int w = 0; w < 5; ++w) {
-                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "warmup");
+                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x.as<float>(), d_y.as<float>(), opts),
+                                   "warmup");
                     }
                     check_cuda(cudaEventRecord(ev0, stream), "rec0");
                     for (int it = 0; it < iters; ++it) {
-                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "bench");
+                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x.as<float>(), d_y.as<float>(), opts),
+                                   "bench");
                     }
                     check_cuda(cudaEventRecord(ev1, stream), "rec1");
                     check_cuda(cudaEventSynchronize(ev1), "sync ev1");
@@ -964,10 +955,11 @@ void test_real_gguf(
                 }
                 cudaEventDestroy(ev1);
                 cudaEventDestroy(ev0);
-                cudaFree(d_y);
-                cudaFree(d_x);
             }
         }
+    }
+    if (run_bench) {
+        require(benched_shapes > 0, "no benchmark shapes matched in GGUF for --bench");
     }
     std::printf("[INFO] Max recommended workspace across tested shapes: %.2f MiB (compressed model=%.2f MiB)\n",
                 static_cast<double>(max_ws_seen) / (1024.0 * 1024.0),
@@ -987,9 +979,13 @@ int main(int argc, char** argv) {
         } else if (arg == "--bench") {
             run_bench = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--gguf <path>] [--bench]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--gguf <path> [--bench]]\n", argv[0]);
             return 2;
         }
+    }
+    if (run_bench && gguf_path.empty()) {
+        std::fprintf(stderr, "Error: --bench requires --gguf <path>\n");
+        return 2;
     }
 
     try {

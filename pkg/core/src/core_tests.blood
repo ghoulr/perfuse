@@ -142,12 +142,13 @@ test "image budget follows Qwen smart resize and rejects malformed framing" {
 }
 
 test "partial image chunks preserve grid offsets, MRoPE and batched decode positions" {
-    let leases = Vec.new_linear<VisionLease>()
-    leases.push_linear(VisionLease { owner: 1u64, id: 88u64, start: 2u32, rows: 2u32, cols: 3u32 })
-    leases.push_linear(VisionLease { owner: 1u64, id: 89u64, start: 10u32, rows: 2u32, cols: 2u32 })
+    let refs: Vec<VisionRef> = [
+        VisionRef { id: 88u64, start: 2u32, rows: 2u32, cols: 3u32 },
+        VisionRef { id: 89u64, start: 10u32, rows: 2u32, cols: 2u32 },
+    ]
     let batch = StepBatch.new()
     batch.positions = [77u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32]
-    batch.attach_images(leases.view_of(), 6u32, 12u32)
+    batch.attach_vision_refs(refs.view_of(), 0u32, 6u32, 12u32)
     assert batch.vision.len() == 2u64 && batch.vision[0].batch_offset == 1u32
     assert batch.vision[0].image_offset == 4u32 && batch.vision[0].count == 2u32
     assert batch.vision[1].id == 89u64 && batch.vision[1].batch_offset == 5u32
@@ -155,9 +156,8 @@ test "partial image chunks preserve grid offsets, MRoPE and batched decode posit
     assert batch.positions[3] == 5u32 && batch.positions[6] == 7u32
     batch.clear()
     batch.positions.push(15u32)
-    batch.attach_images(leases.view_of(), 15u32, 16u32)
+    batch.attach_vision_refs(refs.view_of(), 0u32, 15u32, 16u32)
     assert batch.vision.is_empty() && batch.positions[0] == 10u32
-    std.Vec.drain_with(move leases, { move l => let VisionLease { .. } = move l })
 }
 
 test "EAGLE3 requires the target rotary table and validates 64-bit vocabulary offsets" {
@@ -218,7 +218,7 @@ test "load_config_json parses Qwen4 MoE hybrid metadata and disables prefix reus
             "quantization_config": { "quant_method": "exl3", "codebook": "mul1" }
         }"#)?
         let meta = load_config_json(cfg_path, 2048u32)?
-        assert !meta.can_reuse_prefix()
+        assert meta.capabilities().requires_recurrent_state
         assert meta.vision.is_none()
         assert meta.config.vocab_size == 248320u32
         assert meta.config.head_dim == 256u32
@@ -234,7 +234,6 @@ test "load_config_json parses Qwen4 MoE hybrid metadata and disables prefix reus
 
 priv struct MtpCoreState {
     events: Vec<str> = []
-    return_count: u32 = 2u32
 }
 
 priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): QwenLoader {
@@ -256,7 +255,7 @@ priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>
     fn destroy_model(_h: u64) {}
 }
 
-priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): ModelRunner needs { QwenLoader, std.sys.Fs } {
+priv layer MtpCoreRunner: ModelRunner needs { QwenLoader, std.sys.Fs } {
     fn inspect_model(dir: str, options: ModelOptions) -> ModelMeta fails { EngineError } {
         inspect_model_meta(dir, options)?
     }
@@ -265,11 +264,6 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
     }
     fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
     fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
-    fn submit_mtp_round(_h: u64, _seq_id: u64, _anchor: u32, _pos: u32, _blocks: [i32], _drafts: u32) -> u32 fails { EngineError } { 0u32 }
-    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> MtpResult fails { EngineError } {
-        for i in 0u64..out_tokens.len() { out_tokens[i] = 100u32 + i.to_u32() }
-        MtpResult { count: std.sync.Shared.with_mutex(st, { s => s.return_count }) }
-    }
     fn submit_speculative_round(_h: u64, batch: SpecRoundBatch, mut _proposals: [u32]) -> u32 fails { EngineError } {
         assert !batch.seqs.is_empty()
         0u32
@@ -286,15 +280,14 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
         for s in 0u64..out_counts.len() { out_counts[s] = 2u32 }
         for s in 0u64..out_suffix_ready.len() { out_suffix_ready[s] = 1u32 }
     }
-    fn configure_hidden_export(_h: u64, _mask: u64) fails { EngineError } {}
     fn release_seq(_h: u64, _seq_id: u64) {}
     fn destroy_model(_h: u64) {}
 }
 
-test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4, and validates bounds" {
+test "from_dir configures Qwen4 MTP before weight load and validates speculative bounds" {
     let st = std.sync.Shared.new_mutex(MtpCoreState {})
     defer std.sync.Shared.release_mutex(move st)
-    provide { std.sys.Host, MtpCoreRunnerWeights(st), MtpCoreRunner(st) } {
+    provide { std.sys.Host, MtpCoreRunnerWeights(st), MtpCoreRunner } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -339,7 +332,7 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         let mtp = MtpConfig { ngram_size: .Some(16u32), ngram_window: 8192u32, vocab_blocks: .Some(0u32) }
         let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, ModelOptions {}, "mtp", .Fp16, .Fixed(0u32), mtp)?
         defer LoadedModel.close(move model)
-        assert model.mtp_rounds
+        assert model.speculative_rounds() && !model.speculation.full_width_single
         assert std.sync.Shared.with_mutex(st, { s =>
             s.events.len() == 4u64 &&
             s.events[0] == "init" &&
@@ -348,43 +341,7 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
             s.events[3] == "finalize"
         })
 
-        // Bounds checks on drafts and max_seq_len.
-        let blks: Vec<i32> = [0i32, 1i32, 2i32, 3i32]
-        let bad0 = try model.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 0u32)
-        if move bad0 is .Ok(t) {
-            let tmp: Vec<u32> = [0u32]
-            let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 1u64))
-            assert false
-        }
-        let bad8 = try model.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 8u32)
-        if move bad8 is .Ok(t) {
-            let tmp: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-            let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 9u64))
-            assert false
-        }
-        // position(14) + drafts(2) + 1 = 17 > max_seq_len(16)
-        let bad_len = try model.submit_mtp_round(1u64, 10u32, 14u32, blks.view_of(), 2u32)
-        if move bad_len is .Ok(t) {
-            let tmp: Vec<u32> = [0u32, 0u32, 0u32]
-            let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 3u64))
-            assert false
-        }
-
-        // Collect rejects invalid counts (0 or > drafts + 1) and accepts valid counts.
-        let out3: Vec<u32> = [0u32, 0u32, 0u32]
-        let t_ok = model.submit_mtp_round(1u64, 10u32, 4u32, blks.view_of(), 2u32)?
-        assert model.collect_mtp_round(move t_ok, mut out3.items.slice_mut(0u64, 3u64))?.count == 2u32
-
-        std.sync.Shared.with_mutex(st, { mut s => s.return_count = 0u32 })
-        let t_zero = model.submit_mtp_round(1u64, 10u32, 4u32, blks.view_of(), 2u32)?
-        assert (try model.collect_mtp_round(move t_zero, mut out3.items.slice_mut(0u64, 3u64))).is_err()
-
-        std.sync.Shared.with_mutex(st, { mut s => s.return_count = 4u32 })
-        let t_over = model.submit_mtp_round(1u64, 10u32, 4u32, blks.view_of(), 2u32)?
-        assert (try model.collect_mtp_round(move t_over, mut out3.items.slice_mut(0u64, 3u64))).is_err()
-
-        // General speculative batch API validates empty batch and ticket metadata.
-        model.configure_hidden_export(1u64)?
+        // General speculative batch API validates empty batch, bounds, and ticket metadata.
         let empty_sb = SpecRoundBatch.new()
         let proposals: Vec<u32> = []
         let bad_empty = try model.submit_speculative_round(empty_sb, mut proposals.items.slice_mut(0u64, 0u64))
@@ -784,12 +741,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
     let qwen3 = ModelMeta { config: base_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32 }
     let c3 = qwen3.capabilities()
     assert c3.default_model_id == "qwen3" && c3.chat_protocol == .Some(.Qwen3ChatML)
-    assert !c3.requires_recurrent_state && qwen3.can_reuse_prefix()
-
-    let fp8_cfg = base_cfg
-    fp8_cfg.use_fp8 = 1u8
-    let qwen3_fp8 = ModelMeta { config: fp8_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32 }
-    assert !qwen3_fp8.capabilities().requires_recurrent_state && !qwen3_fp8.can_reuse_prefix()
+    assert !c3.requires_recurrent_state
 
     let vis = VisionConfig {
         depth: 27u32, hidden_size: 1152u32, intermediate_size: 4304u32,
@@ -800,7 +752,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
         vision: .Some(vis), config: base_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32,
     }
     let c3vl = qwen3_vl.capabilities()
-    assert c3vl.default_model_id == "qwen3-vl" && c3vl.chat_protocol == .Some(.Qwen3ChatML) && qwen3_vl.can_reuse_prefix()
+    assert c3vl.default_model_id == "qwen3-vl" && c3vl.chat_protocol == .Some(.Qwen3ChatML)
 
     let q4_d256_cfg = base_cfg
     q4_d256_cfg.head_dim = 256u32
@@ -812,7 +764,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
     let c4_non_exl3 = q4_dense_quant.capabilities()
     assert c4_non_exl3.default_model_id == "qwen4-35b-a3b" && c4_non_exl3.chat_protocol == .Some(.Qwen4XmlTools)
     assert !c4_non_exl3.supports_int8_prefill && !c4_non_exl3.supports_weight_offload
-    assert c4_non_exl3.requires_recurrent_state && !q4_dense_quant.can_reuse_prefix()
+    assert c4_non_exl3.requires_recurrent_state
 
     // Qwen4 with head_dim != 256 cannot use INT4 / tiered KV.
     let q4_d128 = ModelMeta {
@@ -835,7 +787,6 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     let s_dense = dense.resolve_arch_spec()?
     assert s_dense == dense.arch_spec()
     assert s_dense.kv_codec == .Fp16
-    assert s_dense.selector_kind == .Dense && s_dense.select_granularity == 0u32 && s_dense.index_bytes_per_token == 0u64
     assert s_dense.state_mode == .PureKv && s_dense.tail_context_tokens == 0u64
     assert !s_dense.supports_int4_kv && !s_dense.supports_tiered_kv
     assert !s_dense.supports_int8_prefill && !s_dense.supports_weight_offload
@@ -861,9 +812,6 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     let s_q4 = q4_int4.resolve_arch_spec()?
     assert s_q4 == q4_int4.arch_spec()
     assert s_q4.kv_codec == .Int4
-    assert s_q4.selector_kind == .QsaSparse && s_q4.select_granularity == 4u32
-    // 10 full layers * 1 kv head * (128 + 2) bytes / 4 compress_ratio = 325 B/tok
-    assert s_q4.index_bytes_per_token == 325u64
     assert s_q4.state_mode == .RecurrentAnchor && s_q4.tail_context_tokens == 2u64
     assert s_q4.supports_int4_kv && s_q4.supports_tiered_kv
     assert s_q4.supports_int8_prefill && s_q4.supports_weight_offload
@@ -1488,130 +1436,91 @@ priv const REAL_DFLASH2_CONFIG_JSON: str = r#"{
 }"#
 
 test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema and fast-fails invalid configs" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg_path = dir.join("config.json")?
-        std.sys.write_text(cfg_path, REAL_DFLASH2_CONFIG_JSON)?
+    assert parse_is_dflash2(REAL_DFLASH2_CONFIG_JSON, "config.json")?
 
-        assert is_dflash2_draft_dir(dir.path())?
+    let target = test_qwen4_target_meta(40u32)
+    let df = parse_dflash2_config(REAL_DFLASH2_CONFIG_JSON, "config.json", target)?
+    assert df.hidden_size == 2048u32
+    assert df.intermediate_size == 6144u32
+    assert df.num_hidden_layers == 5u32
+    assert df.vocab_size == 248320u32
+    assert df.num_attention_heads == 16u32
+    assert df.num_key_value_heads == 2u32
+    assert df.head_dim == 128u32
+    assert df.sliding_window == 2048u32
+    assert df.block_size == 8u32
+    assert df.mask_token_id == 248077u32
+    assert df.conv_kernel_size == 2u32
+    assert df.conv_group_size == 16u32
+    assert df.selector_rank == 256u32
+    assert df.selector_top_k == 16u32
+    assert df.num_target_layers == 5u32
+    assert df.use_block_verification == 1u8
+    assert df.rope_theta == 10000000.0f32
+    assert df.rms_norm_eps == 1e-6f32
+    assert df.output_multiplier == 1.0f32
+    assert df.final_logit_softcapping == 0.0f32
+    assert df.target_layer_ids == [19u32, 23u32, 27u32, 31u32, 35u32, 0u32, 0u32, 0u32]
 
-        let target = test_qwen4_target_meta(40u32)
-        let df = load_dflash2_config_json(cfg_path, target)?
-        assert df.hidden_size == 2048u32
-        assert df.intermediate_size == 6144u32
-        assert df.num_hidden_layers == 5u32
-        assert df.vocab_size == 248320u32
-        assert df.num_attention_heads == 16u32
-        assert df.num_key_value_heads == 2u32
-        assert df.head_dim == 128u32
-        assert df.sliding_window == 2048u32
-        assert df.block_size == 8u32
-        assert df.mask_token_id == 248077u32
-        assert df.conv_kernel_size == 2u32
-        assert df.conv_group_size == 16u32
-        assert df.selector_rank == 256u32
-        assert df.selector_top_k == 16u32
-        assert df.num_target_layers == 5u32
-        assert df.use_block_verification == 1u8
-        assert df.rope_theta == 10000000.0f32
-        assert df.rms_norm_eps == 1e-6f32
-        assert df.output_multiplier == 1.0f32
-        assert df.final_logit_softcapping == 0.0f32
-        assert df.target_layer_ids == [19u32, 23u32, 27u32, 31u32, 35u32, 0u32, 0u32, 0u32]
+    let non_q4 = ModelMeta {
+        config: target.config,
+        eos_token_ids: [248044u32],
+        bos_token_id: 248044u32,
+    }
+    assert (try parse_dflash2_config(REAL_DFLASH2_CONFIG_JSON, "config.json", non_q4)).is_err()
 
-        let non_q4 = ModelMeta {
-            config: target.config,
-            eos_token_ids: [248044u32],
-            bos_token_id: 248044u32,
-        }
-        assert (try load_dflash2_config_json(cfg_path, non_q4)).is_err()
+    // Mismatched hidden_size and vocab_size rejected.
+    let bad_hidden = test_qwen4_target_meta(40u32)
+    bad_hidden.config.hidden_size = 1024u32
+    assert (try parse_dflash2_config(REAL_DFLASH2_CONFIG_JSON, "config.json", bad_hidden)).is_err()
+    let bad_vocab = test_qwen4_target_meta(40u32)
+    bad_vocab.config.vocab_size = 151936u32
+    assert (try parse_dflash2_config(REAL_DFLASH2_CONFIG_JSON, "config.json", bad_vocab)).is_err()
 
-        // Mismatched hidden_size and vocab_size rejected.
-        let bad_hidden = test_qwen4_target_meta(40u32)
-        bad_hidden.config.hidden_size = 1024u32
-        assert (try load_dflash2_config_json(cfg_path, bad_hidden)).is_err()
-        let bad_vocab = test_qwen4_target_meta(40u32)
-        bad_vocab.config.vocab_size = 151936u32
-        assert (try load_dflash2_config_json(cfg_path, bad_vocab)).is_err()
+    // Out-of-range target_layer_ids (35 >= 35) rejected.
+    let short_target = test_qwen4_target_meta(35u32)
+    assert (try parse_dflash2_config(REAL_DFLASH2_CONFIG_JSON, "config.json", short_target)).is_err()
 
-        // Out-of-range target_layer_ids (35 >= 35) rejected.
-        let short_target = test_qwen4_target_meta(35u32)
-        assert (try load_dflash2_config_json(cfg_path, short_target)).is_err()
+    // Duplicate, empty, and > 8 target_layer_ids, out-of-range mask_token_id, invalid conv/block/attention fields rejected.
+    for bad in [
+        REAL_DFLASH2_CONFIG_JSON.replace("23,", "19,"),
+        REAL_DFLASH2_CONFIG_JSON.replace("19,\n      23,\n      27,\n      31,\n      35", ""),
+        REAL_DFLASH2_CONFIG_JSON.replace("19,\n      23,\n      27,\n      31,\n      35", "1, 2, 3, 4, 5, 6, 7, 8, 9"),
+        REAL_DFLASH2_CONFIG_JSON.replace("248077", "248320"),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 17"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 0"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 1"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 16"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""sliding_window": 2048"#, r#""sliding_window": 4"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""selector_top_k": 16"#, r#""selector_top_k": 33"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""head_dim": 128"#, r#""head_dim": 64"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""is_causal": true"#, r#""is_causal": false"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_kernel_size": 2"#, r#""conv_kernel_size": 4"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""num_attention_heads": 16"#, r#""num_attention_heads": 16777216"#),
+        REAL_DFLASH2_CONFIG_JSON.replace(r#""intermediate_size": 6144"#, r#""intermediate_size": 1073741824"#),
+        r#"{
+            "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
+            "vocab_size": 248320, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 128, "sliding_window": 2048, "architectures": ["DFlash2DraftModel"]
+        }"#,
+    ] {
+        assert (try parse_dflash2_config(bad, "bad.json", target)) is .Err(.InvalidConfig { .. })
+    }
 
-        // Duplicate target_layer_ids rejected.
-        let bad_path = dir.join("bad.json")?
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("23,", "19,"))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // Empty target_layer_ids rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("19,\n      23,\n      27,\n      31,\n      35", ""))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // > 8 target_layer_ids rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("19,\n      23,\n      27,\n      31,\n      35", "1, 2, 3, 4, 5, 6, 7, 8, 9"))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // mask_token_id >= vocab_size rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("248077", "248320"))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // Invalid conv_group_size (non-divisor & zero) rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 17"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 0"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // Invalid block_size (< 2, > MAX_MTP_DRAFTS + 1 = 8), sliding_window < block_size, selector_top_k > 32, and unsupported flags rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 1"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 16"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""sliding_window": 2048"#, r#""sliding_window": 4"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""selector_top_k": 16"#, r#""selector_top_k": 33"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""head_dim": 128"#, r#""head_dim": 64"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""is_causal": true"#, r#""is_causal": false"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_kernel_size": 2"#, r#""conv_kernel_size": 4"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""num_attention_heads": 16"#, r#""num_attention_heads": 16777216"#))?
-        assert (try load_dflash2_config_json(bad_path, target)) is .Err(.InvalidConfig { .. })
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""intermediate_size": 6144"#, r#""intermediate_size": 1073741824"#))?
-        assert (try load_dflash2_config_json(bad_path, target)) is .Err(.InvalidConfig { .. })
-
-        // Missing rope_parameters falls back to top-level rope_theta.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
+    // Missing rope_parameters falls back to top-level rope_theta.
+    let no_rp = REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
     "rope_theta": 10000000,
     "partial_rotary_factor": 1.0,
     "rope_type": "default",
     "use_fope": false
   },
-"#, ""))?
-        let df_no_rp = load_dflash2_config_json(bad_path, target)?
-        assert df_no_rp.rope_theta == 10000000.0f32
+"#, "")
+    let df_no_rp = parse_dflash2_config(no_rp, "bad.json", target)?
+    assert df_no_rp.rope_theta == 10000000.0f32
 
-        // Missing dflash_config rejected.
-        std.sys.write_text(bad_path, r#"{
-            "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
-            "vocab_size": 248320, "num_attention_heads": 16, "num_key_value_heads": 2,
-            "head_dim": 128, "sliding_window": 2048, "architectures": ["DFlash2DraftModel"]
-        }"#)?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // EAGLE3 / non-DFlash2 directory returns false from is_dflash2_draft_dir.
-        let eagle_dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move eagle_dir)
-        std.sys.write_text(eagle_dir.join("config.json")?, r#"{
-            "model_type": "llama", "target_model_type": "qwen3_vl",
-            "architectures": ["LlamaForCausalLM"]
-        }"#)?
-        assert !is_dflash2_draft_dir(eagle_dir.path())?
-        std.sys.write_text(eagle_dir.join("config.json")?, r#"{"model_type": "llama"}"#)?
-        assert !is_dflash2_draft_dir(eagle_dir.path())?
-    }
+    // EAGLE3 / non-DFlash2 configs return false from parse_is_dflash2.
+    assert !parse_is_dflash2(r#"{"model_type": "llama", "target_model_type": "qwen3_vl", "architectures": ["LlamaForCausalLM"]}"#, "config.json")?
+    assert !parse_is_dflash2(r#"{"model_type": "llama"}"#, "config.json")?
 }
 
 priv struct DFlash2CoreState {
@@ -1709,7 +1618,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
             .Fp16, .Fixed(0u32), MtpConfig { wide_suffix: true },
         )?
         defer LoadedModel.close(move m_df)
-        assert m_df.speculation.full_width_single && !m_df.mtp_rounds && m_df.speculative_rounds()
+        assert m_df.speculation.full_width_single && m_df.speculative_rounds()
         assert m_df.speculation.max_drafts == 7u32
         std.sync.Shared.with_mutex(st, { s =>
             assert s.events.len() == 7u64
@@ -1730,15 +1639,6 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
             assert !s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
         })
 
-        // Legacy submit_mtp_round stays strictly gated on mtp_rounds (must reject DFlash2).
-        let blks: Vec<i32> = [0i32, 1i32]
-        let bad_mtp = try m_df.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 2u32)
-        if move bad_mtp is .Ok(t) {
-            let tmp: Vec<u32> = [0u32, 0u32, 0u32]
-            let _ = try m_df.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 3u64))
-            assert false
-        }
-
         // 2. Non-MTP target load (draft_model == "") ALSO skips mtp.* weights while keeping PLE + visual weights.
         std.sync.Shared.with_mutex(st, { mut s =>
             s.events.clear()
@@ -1747,7 +1647,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_plain = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32)?
         defer LoadedModel.close(move m_plain)
-        assert !m_plain.mtp_rounds && !m_plain.speculative_rounds()
+        assert !m_plain.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights.contains("model.layers.0.weight")
             assert s.target_weights.contains("model.layers.1.ple_embed.weight")
@@ -1762,7 +1662,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_mtp = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp")?
         defer LoadedModel.close(move m_mtp)
-        assert m_mtp.mtp_rounds && m_mtp.speculative_rounds()
+        assert !m_mtp.speculation.full_width_single && m_mtp.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
         })
@@ -1803,7 +1703,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, eagle_dir.path())?
         defer LoadedModel.close(move m_eagle)
-        assert !m_eagle.mtp_rounds && !m_eagle.speculative_rounds()
+        assert !m_eagle.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
             assert s.events.contains("configure_eagle3")
             assert !s.events.contains("configure_dflash2")
@@ -2116,7 +2016,7 @@ test "auto offload derives input embedding size from model dims and budgets agai
     let need_long = estimate_qwen4_gpu_footprint_bytes(
         m_35b, 16000u64 * MIB_BYTES, 262144u32, 16u32, 4096u32, false, false, false,
     )
-    assert need_long - need_short == 262144u64 * 16u64 * m_35b.arch_spec().index_bytes_per_token
+    assert need_long - need_short == 262144u64 * (16u64 / 4u64) * 10u64 * (128u64 + 2u64)
     // Enabling MTP adds both the MTP KV layer and its dedicated QSA index when QSA is active.
     let need_long_mtp = estimate_qwen4_gpu_footprint_bytes(
         m_35b, 16000u64 * MIB_BYTES, 262144u32, 16u32, 4096u32, true, true, false,

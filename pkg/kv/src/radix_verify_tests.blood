@@ -1,0 +1,370 @@
+namespace kv
+
+priv fn record_lease(opt: Option<PrefixLease>, mut refs: Map<u64, u32>, mut tw: Map<u64, u32>) -> Option<str> {
+    let .Some(l) = opt else { return .None }
+    if (l.owns_tail_writer && l.cow_tail) || l.page_gpu_blocks.len() != l.nodes.len() ||
+        l.host_kv_nodes.len() != l.host_kv_page_indices.len() ||
+        l.gpu_blocks.len() + l.host_kv_nodes.len() != l.page_gpu_blocks.len() {
+        return .Some("malformed live PrefixLease")
+    }
+    for nid in l.nodes { refs.insert(nid, (refs.lookup(nid) ?? 0u32) + 1u32) }
+    if l.owns_tail_writer {
+        if l.leaf_node == 0u64 { return .Some("owns_tail_writer without leaf_node") }
+        tw.insert(l.leaf_node, (tw.lookup(l.leaf_node) ?? 0u32) + 1u32)
+    }
+    .None
+}
+
+
+// Structural invariants over real `RadixStateCache` and live `PrefixLease`s.
+priv fn check_radix_invariants(c: RadixStateCache, exp_refs: Map<u64, u32>, exp_tw: Map<u64, u32>) -> Option<str> {
+    if c.free_gpu_blocks.len() > c.config.total_gpu_blocks.to_u64() ||
+        c.free_host_slots.len() > c.config.total_host_slots.to_u64() ||
+        c.gpu_prot_leaves.len() > c.protected_gpu_cap || c.host_prot_leaves.len() > c.protected_host_cap {
+        return .Some("pool or SLRU cap exceeded")
+    }
+    let seen_gpu: Set<u32> = Set.new()
+    let seen_host: Set<u32> = Set.new()
+    for b in c.free_gpu_blocks { if b >= c.config.total_gpu_blocks || !seen_gpu.insert(b) { return .Some("bad free gpu") } }
+    for hs in c.free_host_slots { if hs >= c.config.total_host_slots || !seen_host.insert(hs) { return .Some("bad free host") } }
+
+    let pkeys = c.pending_kv_offloads.keys_view()
+    let pvals = c.pending_kv_offloads.values_view()
+    for i in 0u64..pkeys.len() {
+        let op = pvals[i]
+        let .Some(n) = c.nodes.get_view(pkeys[i]) else { return .Some("dangling pending offload") }
+        if op.node_id != pkeys[i] || op.host_slot >= c.config.total_host_slots || !seen_host.insert(op.host_slot) ||
+            !n.offload_pending || n.kv_residency != .Gpu || n.gpu_block != .Some(op.gpu_block) {
+            return .Some("bad pending offload")
+        }
+    }
+    let rh_keys = c.retired_host_slots.keys_view()
+    let rh_vals = c.retired_host_slots.values_view()
+    for i in 0u64..rh_keys.len() {
+        if !c.nodes.contains(rh_keys[i]) { return .Some("dangling retired_host_slots") }
+        for pair in rh_vals[i] { if pair.0 >= c.config.total_host_slots || !seen_host.insert(pair.0) { return .Some("bad retired host") } }
+    }
+    let root_set: Set<u64> = Set.new()
+    for rc in c.root_children {
+        let .Some(rn) = c.nodes.get_view(rc) else { return .Some("dangling root_children") }
+        if !root_set.insert(rc) || rn.parent != 0u64 { return .Some("bad root_children") }
+    }
+
+    let gpu_ckpts = 0u32
+    let host_ckpts = 0u32
+    let gpu_leaves = 0u64
+    let host_leaves = 0u64
+    let ckpt_nodes = 0u64
+    let nkeys = c.nodes.keys_view()
+    let nvals = c.nodes.values_view()
+    for i in 0u64..nkeys.len() {
+        let nid = nkeys[i]
+        let n = nvals[i]
+        match n.kv_residency {
+            .Gpu => {
+                let .Some(b) = n.gpu_block else { return .Some("Gpu node missing block") }
+                if n.host_slot.is_some() || b >= c.config.total_gpu_blocks || !seen_gpu.insert(b) { return .Some("bad node gpu") }
+            }
+            .Host => {
+                let .Some(hs) = n.host_slot else { return .Some("Host node missing slot") }
+                if n.gpu_block.is_some() || hs >= c.config.total_host_slots || !seen_host.insert(hs) { return .Some("bad node host") }
+            }
+        }
+        let tw = exp_tw.lookup(nid) ?? 0u32
+        if n.offload_pending != c.pending_kv_offloads.contains(nid) || n.refs != (exp_refs.lookup(nid) ?? 0u32) ||
+            tw > 1u32 || n.tail_writer != (tw == 1u32) ||
+            (n.invalidated && n.refs == 0u32 && n.children.is_empty() && !n.offload_pending) {
+            return .Some("node lease/offload/invalidation mismatch")
+        }
+        if n.parent == 0u64 {
+            if !root_set.contains(nid) { return .Some("root absent from root_children") }
+        } else {
+            let .Some(p) = c.nodes.get_view(n.parent) else { return .Some("dangling parent") }
+            if !p.children.contains(nid) || n.token_end <= p.token_end || p.refs < n.refs { return .Some("bad parent linkage") }
+        }
+        let ch_set: Set<u64> = Set.new()
+        let gpu_ch = 0u32
+        for ch_id in n.children {
+            let .Some(ch) = c.nodes.get_view(ch_id) else { return .Some("dangling child") }
+            if !ch_set.insert(ch_id) || ch.parent != nid { return .Some("bad child linkage") }
+            if ch.kv_residency == .Gpu { gpu_ch += 1u32 }
+        }
+        if n.gpu_children != gpu_ch { return .Some("gpu_children mismatch") }
+
+        let gp = c.gpu_prob_leaves.contains(nid)
+        let gr = c.gpu_prot_leaves.contains(nid)
+        let hp = c.host_prob_leaves.contains(nid)
+        let hr = c.host_prot_leaves.contains(nid)
+        let idle = !n.invalidated && n.refs == 0u32 && !n.offload_pending && !n.tail_writer
+        let want_g = idle && n.kv_residency == .Gpu && n.gpu_children == 0u32
+        let want_h = idle && n.kv_residency == .Host && n.children.is_empty()
+        if (gp && gr) || (hp && hr) || ((gp || gr) != want_g) || ((hp || hr) != want_h) { return .Some("SLRU mismatch") }
+        if want_g { gpu_leaves += 1u64 }
+        if want_h { host_leaves += 1u64 }
+
+        if n.checkpoint is .Some(ck) {
+            ckpt_nodes += 1u64
+            if !c.checkpoint_nodes.contains(nid) { return .Some("checkpoint_nodes missing") }
+            match ck.residency { .Gpu => { gpu_ckpts += 1u32 }, .Host => { host_ckpts += 1u32 } }
+        } else if c.checkpoint_nodes.contains(nid) { return .Some("stale checkpoint_nodes") }
+    }
+    if seen_gpu.len() != c.config.total_gpu_blocks.to_u64() || seen_host.len() != c.config.total_host_slots.to_u64() {
+        return .Some("block or host slot leaked")
+    }
+    if gpu_leaves != c.gpu_prob_leaves.len() + c.gpu_prot_leaves.len() ||
+        host_leaves != c.host_prob_leaves.len() + c.host_prot_leaves.len() {
+        return .Some("dangling SLRU entry")
+    }
+    let ikeys = c.index.keys_view()
+    let ivals = c.index.values_view()
+    for i in 0u64..ikeys.len() {
+        let .Some(n) = c.nodes.get_view(ivals[i]) else { return .Some("dangling index") }
+        if n.invalidated || n.key != ikeys[i] { return .Some("stale index") }
+    }
+    let rc_keys = c.retired_checkpoints.keys_view()
+    let rc_vals = c.retired_checkpoints.values_view()
+    for i in 0u64..rc_keys.len() {
+        if !c.nodes.contains(rc_keys[i]) { return .Some("dangling retired_checkpoints") }
+        for ck in rc_vals[i] { match ck.residency { .Gpu => { gpu_ckpts += 1u32 }, .Host => { host_ckpts += 1u32 } } }
+    }
+    if c.checkpoint_nodes.len() != ckpt_nodes || c.gpu_checkpoint_count != gpu_ckpts || c.host_checkpoint_count != host_ckpts {
+        return .Some("checkpoint count mismatch")
+    }
+    let exact = c.available_gpu_blocks()
+    let total = c.config.total_gpu_blocks.to_u64()
+    for need in [0u64, 1u64, total / 2u64, total] {
+        let fast = c.available_gpu_blocks_at_least(need)
+        if (exact >= need && fast < need) || (exact < need && fast != exact) { return .Some("available_gpu_blocks mismatch") }
+    }
+    .None
+}
+
+priv fn check_idle_invariants(c: RadixStateCache) -> Option<str> { check_radix_invariants(c, Map.new(), Map.new()) }
+
+// Deep-chain iterative reclamation regression (4096-node chains + 512-node mixed GPU/Host).
+priv fn build_deep_chain(depth: u64, extra_gpu: u32, host_slots: u32) -> (RadixStateCache, Vec<CacheUnit>, u64, u64) {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: depth.to_u32() + extra_gpu, total_host_slots: host_slots, block_size: 2u32, anchor_interval_tokens: 0u64,
+    })
+    let tokens: Vec<u32> = Vec.with_capacity(depth * 2u64)
+    for i in 0u64..(depth * 2u64) { tokens.push((i + 1u64).to_u32()) }
+    let units = text_units(tokens.view_of())
+    let fx = EvictedResources {}
+    let .Some(blks) = cache.alloc_gpu_blocks(depth, mut fx) else { return (cache, units, 0u64, 0u64) }
+    let (leaf, _) = cache.commit_exact_end(PrefixLease.empty(), units.view_of(), blks.view_of(), .Some(1u64))
+    (cache, units, if cache.root_children.is_empty() { 0u64 } else { cache.root_children[0] }, leaf)
+}
+
+test "deep chain reclamation via invalidate, deferred offload completion, and lease release is iterative" {
+    let depth = 4096u64
+    let (c1, _, r1, _) = build_deep_chain(depth, 0u32, 4u32)
+    let fx1 = EvictedResources {}
+    c1.invalidate_host_subtree(r1, mut fx1)
+    assert fx1.freed_gpu_blocks.len() == depth && fx1.dropped_checkpoints == [1u64]
+    assert c1.node_count() == 0u64 && c1.drain_deferred_evictions().freed_gpu_blocks.is_empty() && check_idle_invariants(c1).is_none()
+
+    for ok in [true, false] {
+        let (c2, _, r2, leaf2) = build_deep_chain(depth, 0u32, 4u32)
+        let fx2 = EvictedResources {}
+        assert c2.plan_gpu_offloads(1u64, mut fx2).len() == 1u64
+        c2.invalidate_host_subtree(r2, mut fx2)
+        assert c2.node_count() == depth && c2.complete_kv_offload(leaf2, ok, 99u64).is_some()
+        let def2 = c2.drain_deferred_evictions()
+        assert def2.freed_gpu_blocks.len() == depth && def2.dropped_checkpoints == [1u64] && c2.node_count() == 0u64
+        assert check_idle_invariants(c2).is_none()
+    }
+
+    let (c3, u3, r3, _) = build_deep_chain(depth, 0u32, 4u32)
+    let lease3 = c3.match_prefix(u3.view_of(), true, .ExactAllowed)
+    let fx3 = EvictedResources {}
+    c3.invalidate_host_subtree(r3, mut fx3)
+    c3.release_lease(move lease3)
+    assert c3.drain_deferred_evictions().freed_gpu_blocks.len() == depth && c3.node_count() == 0u64 && check_idle_invariants(c3).is_none()
+
+    let (c4, _, r4, _) = build_deep_chain(512u64, 2u32, 256u32)
+    let fx4 = EvictedResources {}
+    for step in 0u64..256u64 {
+        let ops = c4.plan_gpu_offloads(1u64, mut fx4)
+        assert ops.len() == 1u64 && c4.complete_kv_offload(ops[0].node_id, true, 1000u64 + step).is_some()
+    }
+    let inv4 = EvictedResources {}
+    c4.invalidate_host_subtree(r4, mut inv4)
+    assert inv4.freed_gpu_blocks.len() == 256u64 && inv4.freed_host_slots.len() == 256u64 && c4.node_count() == 0u64
+    assert check_idle_invariants(c4).is_none()
+}
+
+// Single bounded exhaustive verify.spec driving real RadixStateCache methods directly.
+@derive(Copy, Eq, Hash)
+priv enum KvOp {
+    LeaseTip, LeaseParent, DetachCow0, CommitExtend0, Release0, Release1,
+    PlanOffload, CompleteOffloadOk, CompleteOffloadFail, PromoteHost, InvalidateRoot, DropGpuLeaf, RebuildTip
+}
+
+priv struct KvHarness { cache: RadixStateCache, l0: Option<PrefixLease>, l1: Option<PrefixLease>, pending: Vec<u64>, next_id: u64 }
+
+priv fn set_lease(mut c: RadixStateCache, mut slot: Option<PrefixLease>, move next: Option<PrefixLease>) {
+    if move std.mem.replace(mut slot, move next) is .Some(l) { c.release_lease(move l) }
+}
+
+priv fn KvHarness.close(move h: KvHarness) -> RadixStateCache {
+    let KvHarness { cache, l0, l1, .. } = move h
+    if move l0 is .Some(a) { cache.release_lease(move a) }
+    if move l1 is .Some(b) { cache.release_lease(move b) }
+    let _ = cache.drain_deferred_evictions()
+    cache
+}
+
+priv fn check_harness(h: KvHarness) -> Option<str> {
+    let refs: Map<u64, u32> = Map.new()
+    let tw: Map<u64, u32> = Map.new()
+    if record_lease(h.l0, mut refs, mut tw) is .Some(err) { return .Some(err) }
+    if record_lease(h.l1, mut refs, mut tw) is .Some(err) { return .Some(err) }
+    check_radix_invariants(h.cache, refs, tw)
+}
+
+priv fn replay_ops(requires_checkpoint: bool, ops: [KvOp]) -> KvHarness {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 3u32, requires_checkpoint, total_host_slots: 2u32, block_size: 2u32, anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+    let tip = text_units([1u32, 2u32, 3u32])
+    if cache.alloc_gpu_blocks(2u64, mut fx) is .Some(b) {
+        let (l, _, ok) = cache.publish_full_blocks(PrefixLease.empty(), tip.view_of()[0u64..2u64], b.view_of()[0u64..1u64], .Some(1u64), true)
+        if ok { let _ = cache.commit_exact_end(move l, tip.view_of(), b.view_of()[1u64..2u64], .Some(2u64)) }
+        else { cache.release_lease(move l) }
+    }
+    let h = KvHarness { cache, l0: .None, l1: .None, pending: [], next_id: 10u64 }
+    for op in ops {
+        let applied = h.apply(op)
+        assert applied
+    }
+    move h
+}
+
+priv fn KvHarness.apply(mut h: KvHarness, op: KvOp) -> bool {
+    let units = text_units([1u32, 2u32, 3u32, 4u32])
+    let tip = units.view_of()[0u64..3u64]
+    let req_ck = h.cache.config.requires_checkpoint
+    let fx = EvictedResources {}
+    match op {
+        .LeaseTip | .LeaseParent => {
+            let is_tip = op == .LeaseTip
+            if (is_tip && h.l0.is_some()) || (!is_tip && h.l1.is_some()) { return false }
+            let l = h.cache.match_prefix(if is_tip { tip } else { tip[0u64..2u64] }, req_ck, .ExactAllowed)
+            if l.matched_tokens == 0u64 { h.cache.release_lease(move l); return false }
+            if is_tip { set_lease(mut h.cache, mut h.l0, .Some(move l)) } else { set_lease(mut h.cache, mut h.l1, .Some(move l)) }
+            true
+        }
+        .DetachCow0 => {
+            let .Some(l) = move std.mem.replace(mut h.l0, .None) else { return false }
+            let ok = l.cow_tail && !l.owns_tail_writer && (l.matched_tokens % 2u64) != 0u64
+            if ok { h.cache.detach_cow_tail(mut l) }
+            set_lease(mut h.cache, mut h.l0, .Some(move l))
+            ok
+        }
+        .CommitExtend0 => {
+            let .Some(l) = move std.mem.replace(mut h.l0, .None) else { return false }
+            let need = if l.matched_tokens >= 4u64 { 0u64 }
+                else if (l.matched_tokens % 2u64) != 0u64 { if l.owns_tail_writer { 0u64 } else { 1u64 } }
+                else { (4u64 - l.matched_tokens) / 2u64 }
+            h.next_id += 1u64
+            let .Some(b) = h.cache.alloc_gpu_blocks(need, mut fx) else { set_lease(mut h.cache, mut h.l0, .Some(move l)); return false }
+            let _ = h.cache.commit_exact_end(move l, units.view_of(), b.view_of(), .Some(h.next_id))
+            true
+        }
+        .Release0 | .Release1 => {
+            if op == .Release0 { if h.l0.is_none() { return false }; set_lease(mut h.cache, mut h.l0, .None) }
+            else { if h.l1.is_none() { return false }; set_lease(mut h.cache, mut h.l1, .None) }
+            let _ = h.cache.drain_deferred_evictions()
+            true
+        }
+        .PlanOffload => {
+            let ops = h.cache.plan_gpu_offloads(1u64, mut fx)
+            if ops.is_empty() { return false }
+            h.pending.push(ops[0].node_id)
+            true
+        }
+        .CompleteOffloadOk | .CompleteOffloadFail => {
+            let nid = try { h.pending.remove(0u64)? } catch { NotFound => return false }
+            h.next_id += 1u64
+            let _ = h.cache.complete_kv_offload(nid, op == .CompleteOffloadOk, h.next_id)
+            let _ = h.cache.drain_deferred_evictions()
+            true
+        }
+        .PromoteHost => {
+            let keys = h.cache.nodes.keys_view()
+            let vals = h.cache.nodes.values_view()
+            let target = for i in 0u64..keys.len() { if vals[i].kv_residency == .Host && !vals[i].invalidated { break keys[i] } } else { 0u64 }
+            if target == 0u64 { return false }
+            let .Some(blk) = h.cache.alloc_gpu_block(mut fx) else { return false }
+            if !h.cache.promote_kv_to_gpu(target, blk, mut fx) { h.cache.return_free_gpu_block(blk); return false }
+            true
+        }
+        .InvalidateRoot => {
+            let root = for rc in h.cache.root_children { if h.cache.nodes.get_view(rc) is .Some(rn) && !rn.invalidated { break rc } } else { 0u64 }
+            if root == 0u64 { return false }
+            h.cache.invalidate_host_subtree(root, mut fx)
+            true
+        }
+        .DropGpuLeaf => {
+            let .Some(blk) = h.cache.drop_evictable_gpu_leaf(mut fx) else { return false }
+            h.cache.return_free_gpu_block(blk)
+            true
+        }
+        .RebuildTip => {
+            let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed)
+            if l.matched_tokens == tip.len() { h.cache.release_lease(move l); return false }
+            let .Some(b) = h.cache.alloc_gpu_blocks((tip.len() - l.matched_tokens + 1u64) / 2u64, mut fx) else {
+                h.cache.release_lease(move l); return false
+            }
+            h.next_id += 1u64
+            let _ = h.cache.commit_exact_end(move l, tip, b.view_of(), .Some(h.next_id))
+            true
+        }
+    }
+}
+
+
+@derive(Copy)
+priv struct RadixLifecycleModel { max_depth: u64, requires_checkpoint: bool }
+
+impl verify.Model<Vec<KvOp>, KvOp> for RadixLifecycleModel {
+    fn init(_m: Self, mut out: Vec<Vec<KvOp>>) { out.push([]) }
+
+    fn actions(m: Self, s: Vec<KvOp>, mut out: Vec<KvOp>) {
+        if s.len() >= m.max_depth { return }
+        for op in [
+            KvOp.LeaseTip, KvOp.LeaseParent, KvOp.DetachCow0, KvOp.CommitExtend0,
+            KvOp.Release0, KvOp.Release1, KvOp.PlanOffload, KvOp.CompleteOffloadOk,
+            KvOp.CompleteOffloadFail, KvOp.PromoteHost, KvOp.InvalidateRoot, KvOp.DropGpuLeaf, KvOp.RebuildTip,
+        ] { out.push(op) }
+    }
+
+    fn step(m: Self, s: Vec<KvOp>, op: KvOp) -> Option<Vec<KvOp>> {
+        let h = replay_ops(m.requires_checkpoint, s.view_of())
+        let moved = h.apply(op)
+        let _ = h.close()
+        if !moved { return .None }
+        let next = s.clone()
+        next.push(op)
+        .Some(next)
+    }
+
+    fn check(m: Self, s: Vec<KvOp>, mut broken: Vec<verify.FailureId>) {
+        let h = replay_ops(m.requires_checkpoint, s.view_of())
+        if check_harness(h) is .Some(msg) { broken.push(verify.FailureId.invariant("radix_lifecycle", .Custom(msg))) }
+        if check_idle_invariants(h.close()) is .Some(msg) {
+            broken.push(verify.FailureId.invariant("radix_final_release", .Custom(msg)))
+        }
+    }
+}
+
+test "bounded exhaustive verification of RadixStateCache reclamation, invalidation, offload, and lease lifecycles" {
+    for req_ck in [false, true] {
+        let model = verify.spec<RadixLifecycleModel, Vec<KvOp>, KvOp>(
+            RadixLifecycleModel { max_depth: 4u64, requires_checkpoint: req_ck },
+        )
+        let space = model.explore(.{ name: if req_ck { "radix lifecycle recurrent" } else { "radix lifecycle kv" } })
+        assert space.is_exhausted() && space.states_len() >= 200u64
+    }
+}

@@ -268,7 +268,6 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
     int ngram_size = 24;
     int ngram_window = 32768;
-    DeviceBuf d_history; // [total_kv_slots] uint32
 #endif
 
     // Per-sequence committed KV length & wide-suffix hint (indexed by qwen4 seq_slot).
@@ -498,13 +497,7 @@ struct RoundsEngine {
         progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
 
 #if CUDART_VERSION >= 12080
-        // DFlash2 only queries d_history for wide-suffix mode; skip allocation & KV transfer plane
-        // when wide_suffix is globally disabled at finalize.
-        if (wide_suffix) {
-            const size_t hist_bytes = static_cast<size_t>(st.total_kv_slots) * sizeof(uint32_t);
-            d_history.ensure(hist_bytes);
-            check_cuda(cudaMemsetAsync(d_history.ptr, 0, hist_bytes, st.stream), "zero dflash2 ngram history");
-        }
+        if (wide_suffix) st.enable_token_history();
 #endif
 
         const char* disable_env = std::getenv("PERFUSE_DISABLE_DFLASH2_GRAPH");
@@ -521,7 +514,7 @@ struct RoundsEngine {
         captured_aux_ptr = q4.dflash_aux_hidden.ptr;
         captured_ple_conv_ptr = q4.ple_normed_conv.ptr;
 #if CUDART_VERSION >= 12080
-        captured_history_ptr = d_history.ptr;
+        captured_history_ptr = st.token_history.ptr;
 #else
         captured_history_ptr = nullptr;
 #endif
@@ -607,10 +600,10 @@ struct RoundsEngine {
             if (slot < 0) throw std::runtime_error("missing Qwen4 sequence for DFlash2 priming");
 
 #if CUDART_VERSION >= 12080
-            if (wide_suffix && d_history.ptr) {
+            if (wide_suffix && st.token_history.ptr) {
                 qwen4_ngram::record_step_history_kernel<<<(q_len + 255) / 256, 256, 0, st.stream>>>(
                     target.tokens + qs, target.slots + qs, static_cast<int>(q_len),
-                    d_history.as<uint32_t>(), prev_tokens_dev,
+                    st.token_history.template as<uint32_t>(), prev_tokens_dev,
                     skip_mask_dev ? (skip_mask_dev + qs) : nullptr);
                 check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel(dflash2)");
             }
@@ -761,7 +754,7 @@ struct RoundsEngine {
 
         const void* cur_hist_ptr =
 #if CUDART_VERSION >= 12080
-            d_history.ptr;
+            st.token_history.ptr;
 #else
             nullptr;
 #endif
@@ -893,7 +886,7 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
                 qwen4_ngram::propose_kernel<<<1, 32, 0, st.stream>>>(
                     cudaGraphConditionalHandle{},
-                    d_history.as<uint32_t>(),
+                    st.token_history.template as<uint32_t>(),
                     dv.tables,
                     dv.slots,
                     dv.tokens,
@@ -1065,9 +1058,9 @@ struct RoundsEngine {
             }
 
 #if CUDART_VERSION >= 12080
-            if (wide_suffix && d_history.ptr) {
+            if (wide_suffix && st.token_history.ptr) {
                 dflash2_commit_history_kernel<<<static_cast<uint32_t>(B), 256, 0, st.stream>>>(
-                    d_history.as<uint32_t>(),
+                    st.token_history.template as<uint32_t>(),
                     dv.slots,
                     dv.tokens,
                     dv.starts,

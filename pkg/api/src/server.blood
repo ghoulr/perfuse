@@ -1098,7 +1098,7 @@ priv fn prepare_chat_request(
     tok: tokenizer.Vocabulary,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) -> PreparedGeneration needs { std.sys.Fs, PromptFormatter, OutputCodec } fails { Error } {
-    let chat_req = parse_chat_request_for(body, cfg.defaults, PromptFormatter.messages())?
+    let chat_req = parse_chat_request(body, cfg.defaults)?
     if chat_req.model != cfg.model_id {
         fail Error.NotFound {
             msg: "model '${chat_req.model}' not found; loaded model is '${cfg.model_id}'",

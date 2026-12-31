@@ -229,18 +229,17 @@ __global__ void advance(Tree* trees, uint32_t* relay) {
 #endif
 
 struct Decoder {
-    DeviceBuf tree, metadata, history, caches, paths;
+    DeviceBuf tree, metadata, caches, paths;
     int active = 0;
     struct Owner {
         uint64_t id;
         uint32_t context, position;
     } owners[max_batch];
 
-    void init(size_t slots, int pages, const std::vector<DeviceBuf>& k, const std::vector<DeviceBuf>& v) {
+    void init(int pages, const std::vector<DeviceBuf>& k, const std::vector<DeviceBuf>& v) {
         tree.ensure(max_batch*sizeof(Tree));
         paths.ensure(max_rows*sizeof(attention::TreePath));
         metadata.ensure(StepMetadata::bytes(sample_rows, sample_rows, max_batch, pages+chain_pages));
-        history.ensure(slots*sizeof(uint32_t));
         std::vector<void*> buffers;
         for (const auto& buf : k) buffers.push_back(buf.ptr);
         for (const auto& buf : v) buffers.push_back(buf.ptr);

@@ -2,7 +2,6 @@ namespace api
 
 pub struct ChatRequest {
     pub model: str
-    pub messages: Vec<tokenizer.ChatMessage>
     pub part_messages: Vec<tokenizer.PartMessage>
     pub image_urls: Vec<str>
     pub tools: Vec<ToolSchema>
@@ -135,9 +134,7 @@ priv fn scan_request_fields(body: [u8], invalid_msg: str) -> RequestFields fails
         fail Error.BadRequest { msg: invalid_msg.clone() }
     }
     let fields = RequestFields {}
-    while true {
-        let opt = cur.next_field()?
-        let .Some(f) = opt else { break }
+    while cur.next_field()? is .Some(f) {
         let key = f.key_str()?
         let vlen = f.value.raw()?.len()
         let end = cur.offset()
@@ -197,9 +194,7 @@ priv fn parse_stop_value(stop_cur: Option<std.json.Cursor>) -> Vec<str> fails { 
             }
         } else if kind is .Array {
             let arr = sc
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(item) = opt else { break }
+            while arr.next_elem()? is .Some(item) {
                 let s = item.as_str()?
                 if !s.is_empty() {
                     if stops.len() == 4 {
@@ -299,16 +294,12 @@ priv fn parse_include_usage_field(stream_options: Option<std.json.Cursor>) -> bo
     false
 }
 
-priv fn parse_chat_request_for(
-    body: [u8],
-    defaults: GenerationDefaults,
-    target: MessageTarget,
-) -> ChatRequest fails { Error } {
+pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> ChatRequest fails { Error } {
     try {
         let fields = scan_request_fields(body, "invalid JSON in chat completion request")?
         let model = parse_model_field(body, fields.model)?
         let msgs_cur = require_span_cursor(body, fields.messages, "messages")?
-        let parsed_msgs = parse_chat_messages_for(msgs_cur, target)?
+        let parsed_msgs = parse_chat_messages(msgs_cur)?
         let structured = parse_structured_options_fields(
             span_cursor(body, fields.functions),
             span_cursor(body, fields.function_call),
@@ -331,7 +322,6 @@ priv fn parse_chat_request_for(
         )?
         ChatRequest {
             model,
-            messages: parsed_msgs.messages,
             part_messages: parsed_msgs.part_messages,
             image_urls: parsed_msgs.image_urls,
             tools,
@@ -352,10 +342,6 @@ priv fn parse_chat_request_for(
         std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in chat completion request" }
         _ => ?
     }
-}
-
-pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> ChatRequest fails { Error } {
-    parse_chat_request_for(body, defaults, .Both)?
 }
 
 pub fn parse_completion_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> CompletionRequest fails { Error } {
@@ -464,30 +450,6 @@ priv fn write_usage_object(
     w.end_object()
 }
 
-pub fn encode_chat_response_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    content: str,
-    finish_reason: core.FinishReason,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    cached_tokens: u64 = 0u64,
-) -> str {
-    encode_chat_response_full_json(
-        req_id,
-        created,
-        model_id,
-        content,
-        "",
-        [],
-        finish_reason_str(finish_reason),
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens,
-    )
-}
-
 priv fn write_chat_chunk_open(
     mut w: std.json.Writer,
     req_id: str,
@@ -549,31 +511,6 @@ priv fn write_chat_tool_delta_fields(
     w.end_array()
 }
 
-pub fn encode_chat_chunk_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    include_role: bool,
-    delta_content: Option<str>,
-    finish_reason: Option<core.FinishReason>,
-) -> str {
-    let cap = match delta_content {
-        .Some(text) => 256u64 + text.len()
-        .None => 256u64
-    }
-    let w = std.json.Writer.with_capacity(cap)
-    write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
-    if delta_content is .Some(text) {
-        w.field_str("content", text)
-    }
-    let fr = match finish_reason {
-        .Some(r) => Option<str>.Some(finish_reason_str(r))
-        .None => Option<str>.None
-    }
-    write_chat_chunk_close(mut w, fr, false)
-    w.finish()
-}
-
 pub fn encode_completion_response_json(
     req_id: str,
     created: u64,
@@ -624,18 +561,6 @@ priv fn write_completion_chunk_json(
         w.field_null("usage")
     }
     w.end_object()
-}
-
-pub fn encode_completion_chunk_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    delta_text: str,
-    finish_reason: Option<core.FinishReason>,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64 + delta_text.len())
-    write_completion_chunk_json(mut w, req_id, created, model_id, delta_text, finish_reason, false)
-    w.finish()
 }
 
 priv fn write_usage_chunk_json(

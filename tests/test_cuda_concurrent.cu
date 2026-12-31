@@ -20,8 +20,7 @@ Build & run:
   flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_concurrent
 */
 
-#include "perfuse_cuda_ops.h"
-#include "cuda_test_common.cuh"
+#include "cuda_synthetic_qwen4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -97,278 +96,6 @@ void run_alloc_fault_sweep(
     require(reached_clean_success, label + " fault injection sweep must reach clean success");
 }
 
-struct SyntheticSpec {
-    uint32_t vocab_size = 256;
-    uint32_t hidden_size = 256;
-    uint32_t num_layers = 4;
-    uint64_t full_mask = (1ULL << 3);
-    uint32_t num_heads = 8;
-    uint32_t num_kv_heads = 1;
-    uint32_t head_dim = 256;
-    uint32_t max_seq_len = 2560;
-    uint32_t hc_count = 4;
-    uint32_t hc_lowrank = 64;
-    uint32_t linear_nk = 2;
-    uint32_t linear_nv = 2;
-    uint32_t num_experts = 4;
-    uint32_t topk = 2;
-    uint32_t moe_inter = 128;
-    uint32_t shared_inter = 128;
-    uint32_t rotary_dim = 64;
-    uint32_t indexer_budget = 2048;
-    uint32_t indexer_cr = 4;
-    int32_t ple_layer_idx = 1;
-    uint32_t ple_embed_dim = 64;
-    uint32_t num_kv_blocks = 256;
-    uint32_t block_size = 16;
-    bool with_indexer = true;
-    bool with_mtp = false;
-    bool int8_prefill = false;
-    int64_t dense_exl3_words = 32; // 32=2bit, 48=3bit, 64=4bit, 80=5bit
-    int64_t expert_exl3_words = 32;
-    int64_t last_expert_words = 0; // if >0, zero scales on expert E-1 and use this words count to force generic MoE
-    bool zero_last_expert = false;
-    uint32_t seed = 424242u;
-};
-
-struct SyntheticQwen4 {
-    uint64_t handle = 0;
-    std::string tmp_dir;
-    PerfuseCudaModelConfig mcfg{};
-    PerfuseCudaQwen4Config qcfg{};
-    uint32_t num_kv_blocks = 0;
-    uint32_t block_size = 16;
-    uint32_t graph_max_blocks = 0;
-
-    ~SyntheticQwen4() {
-        if (handle) perfuse_cuda_destroy(handle);
-        if (!tmp_dir.empty()) {
-            std::string f = tmp_dir + "/ngram_embedding.safetensors";
-            unlink(f.c_str());
-            rmdir(tmp_dir.c_str());
-        }
-    }
-
-    void build(const SyntheticSpec& sp) {
-        num_kv_blocks = sp.num_kv_blocks;
-        block_size = sp.block_size;
-        graph_max_blocks = (sp.max_seq_len + sp.block_size - 1) / sp.block_size;
-
-        if (sp.ple_layer_idx >= 0) {
-            char tmpl[] = "/tmp/perfuse-conc-test-XXXXXX";
-            char* d = mkdtemp(tmpl);
-            require(d != nullptr, "mkdtemp failed");
-            tmp_dir = d;
-        }
-
-        mcfg = {};
-        mcfg.vocab_size = sp.vocab_size;
-        mcfg.hidden_size = sp.hidden_size;
-        mcfg.intermediate_size = sp.hidden_size;
-        mcfg.num_hidden_layers = sp.num_layers;
-        mcfg.num_attention_heads = sp.num_heads;
-        mcfg.num_key_value_heads = sp.num_kv_heads;
-        mcfg.head_dim = sp.head_dim;
-        mcfg.max_seq_len = sp.max_seq_len;
-        mcfg.rms_norm_eps = 1e-6f;
-        mcfg.rope_theta = 100000.0f;
-        mcfg.int8_prefill = sp.int8_prefill ? 1u : 0u;
-
-        qcfg = {};
-        qcfg.layer_is_full_mask = sp.full_mask;
-        qcfg.hc_count = sp.hc_count;
-        qcfg.hc_lowrank = sp.hc_lowrank;
-        qcfg.linear_conv_kernel_dim = 4;
-        qcfg.linear_num_key_heads = sp.linear_nk;
-        qcfg.linear_num_value_heads = sp.linear_nv;
-        qcfg.linear_key_head_dim = 128;
-        qcfg.linear_value_head_dim = 128;
-        qcfg.num_experts = sp.num_experts;
-        qcfg.num_experts_per_tok = sp.topk;
-        qcfg.moe_intermediate_size = sp.moe_inter;
-        qcfg.shared_expert_intermediate_size = sp.shared_inter;
-        qcfg.rotary_dim = sp.rotary_dim;
-        qcfg.indexer_n_heads = 4;
-        qcfg.indexer_kv_heads = 1;
-        qcfg.indexer_head_dim = 128;
-        qcfg.indexer_budget = sp.indexer_budget;
-        qcfg.indexer_compress_ratio = sp.indexer_cr;
-        qcfg.ple_layer_idx = sp.ple_layer_idx;
-        qcfg.ple_embed_dim = sp.ple_embed_dim;
-        qcfg.ple_conv_kernel_size = 4;
-        qcfg.ngram_size = 3;
-        qcfg.heads_per_ngram = 2;
-        qcfg.ple_eos_token_id = 0;
-        qcfg.output_gate_sigmoid = 1;
-        const uint8_t half_r = static_cast<uint8_t>(sp.rotary_dim / 2);
-        qcfg.mrope_h = static_cast<uint8_t>(half_r / 3);
-        qcfg.mrope_w = static_cast<uint8_t>(half_r / 3);
-        qcfg.mrope_t = static_cast<uint8_t>(half_r - qcfg.mrope_h - qcfg.mrope_w);
-
-        if (sp.ple_layer_idx >= 0) {
-            write_synthetic_ngram_file(tmp_dir, qcfg.ngram_size, qcfg.heads_per_ngram, qcfg.ple_embed_dim);
-        }
-
-        require_api(perfuse_cuda_create(&mcfg, &handle), "perfuse_cuda_create");
-        require_api(perfuse_cuda_configure_exl3(handle), "perfuse_cuda_configure_exl3");
-        require_api(perfuse_cuda_configure_qwen4(
-            handle, &qcfg,
-            tmp_dir.empty() ? nullptr : reinterpret_cast<const uint8_t*>(tmp_dir.data()),
-            tmp_dir.size()), "perfuse_cuda_configure_qwen4");
-        if (sp.with_mtp) {
-            require_api(perfuse_cuda_configure_qwen4_mtp_rounds(handle), "perfuse_cuda_configure_qwen4_mtp_rounds");
-        }
-
-        std::mt19937 rng(sp.seed);
-        std::normal_distribution<float> norm(0.0f, 0.12f);
-
-        auto load_f16 = [&](const std::string& name, std::initializer_list<int64_t> shape,
-                            float scale = 1.0f, float bias = 0.0f) {
-            int64_t n = 1;
-            std::vector<int64_t> sh(shape);
-            for (int64_t d : sh) n *= d;
-            std::vector<uint16_t> data(static_cast<size_t>(n));
-            for (int64_t i = 0; i < n; ++i) {
-                data[i] = perfuse_test::half_to_bits(__float2half(bias + scale * norm(rng)));
-            }
-            require_api(perfuse_cuda_load_weight(
-                handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
-                1u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
-                "load_f16 " + name);
-        };
-
-        auto load_exl3 = [&](const std::string& name, int64_t in_dim, int64_t out_dim, int64_t words) {
-            load_synthetic_exl3_weight(handle, rng, name, in_dim, out_dim, words);
-        };
-
-        const int64_t H = mcfg.hidden_size;
-        const int64_t HC = qcfg.hc_count;
-        const int64_t HC_H = HC * H;
-        const int64_t RANK = qcfg.hc_lowrank;
-        const int64_t NH = mcfg.num_attention_heads;
-        const int64_t NKV = mcfg.num_key_value_heads;
-        const int64_t D = mcfg.head_dim;
-        const int64_t V = mcfg.vocab_size;
-        const int64_t NK = qcfg.linear_num_key_heads;
-        const int64_t NV = qcfg.linear_num_value_heads;
-        const int64_t DK = qcfg.linear_key_head_dim;
-        const int64_t DV = qcfg.linear_value_head_dim;
-        const int64_t fdim_qkv = 2 * NK * DK + NV * DV;
-        const int64_t v_dim = NV * DV;
-        const int64_t E = qcfg.num_experts;
-        const int64_t MOE_I = qcfg.moe_intermediate_size;
-        const int64_t SH_I = qcfg.shared_expert_intermediate_size;
-
-        auto load_hc = [&](const std::string& pfx, bool with_inject) {
-            load_f16(pfx + ".hc_norm.weight", {HC_H}, 0.1f, 0.0f);
-            load_f16(pfx + ".input_mix_weight_down.weight", {RANK, HC_H}, 0.2f);
-            load_f16(pfx + ".input_mix_weight_up.weight", {HC_H, RANK}, 0.2f);
-            if (with_inject) load_f16(pfx + ".block_inject_weight.weight", {HC, HC_H}, 0.2f);
-        };
-
-        auto load_moe = [&](const std::string& p) {
-            load_f16(p + "mlp.gate.weight", {E, H}, 0.5f);
-            load_f16(p + "mlp.shared_expert_gate.weight", {1, H}, 0.2f);
-            load_exl3(p + "mlp.shared_expert.gate_proj", H, SH_I, sp.dense_exl3_words);
-            load_exl3(p + "mlp.shared_expert.up_proj", H, SH_I, sp.dense_exl3_words);
-            load_exl3(p + "mlp.shared_expert.down_proj", SH_I, H, sp.dense_exl3_words);
-            for (int64_t e = 0; e < E; ++e) {
-                std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
-                if (e == E - 1 && sp.zero_last_expert) {
-                    const int64_t w = sp.last_expert_words > 0 ? sp.last_expert_words : sp.expert_exl3_words;
-                    auto load_zero_exl3 = [&](const std::string& name, int64_t in_dim, int64_t out_dim) {
-                        std::vector<int64_t> tshape = {in_dim / 16, out_dim / 16, w};
-                        std::vector<uint16_t> trellis(static_cast<size_t>((in_dim / 16) * (out_dim / 16) * w), 0u);
-                        std::vector<uint16_t> suh(static_cast<size_t>(in_dim), 0u);
-                        std::vector<uint16_t> svh(static_cast<size_t>(out_dim), 0u);
-                        std::string tname = name + ".trellis", uname = name + ".suh", vname = name + ".svh", mname = name + ".mul1";
-                        uint32_t marker = 0x83dcd12du;
-                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(tname.data()), tname.size(),
-                            6u, tshape.data(), tshape.size(), reinterpret_cast<const uint8_t*>(trellis.data()), trellis.size() * 2), "load zero trellis");
-                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(uname.data()), uname.size(),
-                            1u, &in_dim, 1, reinterpret_cast<const uint8_t*>(suh.data()), suh.size() * 2), "load zero suh");
-                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(vname.data()), vname.size(),
-                            1u, &out_dim, 1, reinterpret_cast<const uint8_t*>(svh.data()), svh.size() * 2), "load zero svh");
-                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(mname.data()), mname.size(),
-                            8u, nullptr, 0, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)), "load zero mul1");
-                    };
-                    load_zero_exl3(ep + "gate_proj", H, MOE_I);
-                    load_zero_exl3(ep + "up_proj", H, MOE_I);
-                    load_zero_exl3(ep + "down_proj", MOE_I, H);
-                } else {
-                    load_exl3(ep + "gate_proj", H, MOE_I, sp.expert_exl3_words);
-                    load_exl3(ep + "up_proj", H, MOE_I, sp.expert_exl3_words);
-                    load_exl3(ep + "down_proj", MOE_I, H, sp.expert_exl3_words);
-                }
-            }
-        };
-
-        load_f16("model.embed_tokens.weight", {V, H}, 1.5f);
-        load_exl3("lm_head", H, V, sp.dense_exl3_words);
-        load_hc("model.hyper_connection_mixer", false);
-
-        if (sp.ple_layer_idx >= 0) {
-            std::string pp = "model.layers." + std::to_string(sp.ple_layer_idx) + ".ple";
-            load_f16(pp + ".key_proj.weight", {HC_H, static_cast<int64_t>(qcfg.ple_embed_dim)}, 0.2f);
-            load_f16(pp + ".value_proj.weight", {H, static_cast<int64_t>(qcfg.ple_embed_dim)}, 0.2f);
-            load_f16(pp + ".norm_key.weight", {HC_H}, 0.1f);
-            load_f16(pp + ".norm_query.weight", {HC_H}, 0.1f);
-            load_f16(pp + ".norm_conv.weight", {HC_H}, 0.1f);
-            load_f16(pp + ".conv1d.weight", {HC_H, 1, static_cast<int64_t>(qcfg.ple_conv_kernel_size)}, 0.2f);
-        }
-
-        auto load_full_attn_layer = [&](const std::string& p) {
-            load_hc(p + "attn_hyper_connection", true);
-            load_hc(p + "mlp_hyper_connection", true);
-            load_f16(p + "self_attn.q_norm.weight", {D}, 0.1f);
-            load_f16(p + "self_attn.k_norm.weight", {D}, 0.1f);
-            load_exl3(p + "self_attn.q_proj", H, NH * 2 * D, sp.dense_exl3_words);
-            load_exl3(p + "self_attn.k_proj", H, NKV * D, sp.dense_exl3_words);
-            load_exl3(p + "self_attn.v_proj", H, NKV * D, sp.dense_exl3_words);
-            load_exl3(p + "self_attn.o_proj", NH * D, H, sp.dense_exl3_words);
-            if (sp.with_indexer) {
-                std::string ip = p + "self_attn.indexer.";
-                const int64_t idx_dk = qcfg.indexer_head_dim;
-                const int64_t idx_out = static_cast<int64_t>(qcfg.indexer_n_heads + qcfg.indexer_kv_heads) * idx_dk;
-                load_exl3(ip + "index_qk_proj", H, idx_out, sp.dense_exl3_words);
-                load_f16(ip + "q_layernorm.weight", {idx_dk}, 0.1f);
-                load_f16(ip + "k_layernorm.weight", {idx_dk}, 0.1f);
-            }
-            load_moe(p);
-        };
-
-        for (uint32_t l = 0; l < mcfg.num_hidden_layers; ++l) {
-            std::string p = "model.layers." + std::to_string(l) + ".";
-            if ((qcfg.layer_is_full_mask >> l) & 1ULL) {
-                load_full_attn_layer(p);
-            } else {
-                load_hc(p + "attn_hyper_connection", true);
-                load_hc(p + "mlp_hyper_connection", true);
-                load_exl3(p + "linear_attn.in_proj_qkv", H, fdim_qkv, sp.dense_exl3_words);
-                load_exl3(p + "linear_attn.in_proj_z", H, v_dim, sp.dense_exl3_words);
-                load_exl3(p + "linear_attn.out_proj", v_dim, H, sp.dense_exl3_words);
-                load_f16(p + "linear_attn.in_proj_b.weight", {NV, H}, 0.2f);
-                load_f16(p + "linear_attn.in_proj_a.weight", {NV, H}, 0.2f);
-                load_f16(p + "linear_attn.conv1d.weight", {fdim_qkv, 1, static_cast<int64_t>(qcfg.linear_conv_kernel_dim)}, 0.2f);
-                load_f16(p + "linear_attn.A_log", {NV}, 0.1f, -1.0f);
-                load_f16(p + "linear_attn.dt_bias", {NV}, 0.1f);
-                load_f16(p + "linear_attn.norm.weight", {DV}, 0.1f, 1.0f);
-                load_moe(p);
-            }
-        }
-
-        if (sp.with_mtp) {
-            load_f16("mtp.pre_fc_norm_hidden.weight", {HC_H}, 0.1f);
-            load_f16("mtp.pre_fc_norm_embedding.weight", {H}, 0.1f);
-            load_exl3("mtp.fc_hidden", H, H, sp.dense_exl3_words);
-            load_exl3("mtp.fc_embedding", H, H, sp.dense_exl3_words);
-            load_full_attn_layer("mtp.layers.0.");
-            load_hc("mtp.hyper_connection_mixer", false);
-        }
-
-        require_api(perfuse_cuda_finalize(handle, num_kv_blocks, block_size), "perfuse_cuda_finalize");
-    }
-};
 
 struct SeqState {
     uint64_t id = 0;
@@ -453,7 +180,7 @@ StepResult run_batch_step(
         context_lens[s] = st.ctx_len;
         seq_ids[s] = st.id;
         sample_indices[s] = query_starts[s + 1] - 1;
-        uint32_t needed = (st.ctx_len + model.block_size - 1) / model.block_size;
+        uint32_t needed = (st.ctx_len + model.spec.block_size - 1) / model.spec.block_size;
         if (needed > max_blk) max_blk = needed;
     }
 
@@ -509,7 +236,7 @@ StepResult run_batch_step(
     if (export_layer_idx >= 0) {
         const size_t hc_h = static_cast<size_t>(model.qcfg.hc_count) * model.mcfg.hidden_size;
         out.exported_hidden.resize(tokens.size() * hc_h, 0);
-        require_api(perfuse_cuda_qwen4_copy_exported_hidden(
+        require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(
             model.handle, static_cast<uint32_t>(export_layer_idx),
             out.exported_hidden.data(), out.exported_hidden.size(), &out.exported_rows),
             "copy_exported_hidden");
@@ -546,20 +273,8 @@ double cosine_similarity_fp16(const uint16_t* a, const uint16_t* b, size_t n, fl
 
 void test_decode_graphs_bit_exact() {
     SyntheticSpec sp;
-    sp.num_layers = 4;
-    sp.full_mask = (1ULL << 3);
-    sp.hidden_size = 256;
-    sp.hc_lowrank = 64;
-    sp.num_heads = 8;
-    sp.num_kv_heads = 1;
-    sp.head_dim = 256;
     sp.max_seq_len = 512;
     sp.indexer_budget = 64; // qsa_sparse_threshold = 67
-    sp.indexer_cr = 4;
-    sp.ple_layer_idx = 1;
-    sp.ple_embed_dim = 64;
-    sp.num_kv_blocks = 256; // 4096 KV slots total (~2 MiB KV cache)
-    sp.block_size = 16;
 
     // Two identical models: `graph_m` uses CUDA Graphs, `eager_m` uses eager launch.
     SyntheticQwen4 graph_m, eager_m;
@@ -567,9 +282,9 @@ void test_decode_graphs_bit_exact() {
     eager_m.build(sp);
 
     const int export_layer = 3;
-    require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, 1ULL << export_layer),
+    require_api(perfuse_cuda_qwen4_test_configure_hidden_export(graph_m.handle, 1ULL << export_layer),
                 "configure hidden export (graph)");
-    require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, 1ULL << export_layer),
+    require_api(perfuse_cuda_qwen4_test_configure_hidden_export(eager_m.handle, 1ULL << export_layer),
                 "configure hidden export (eager)");
 
     BlockAllocator alloc_g{0, sp.num_kv_blocks, sp.block_size};
@@ -755,8 +470,8 @@ void test_decode_graphs_bit_exact() {
         for (int pass = 0; pass < 2; ++pass) {
             const uint64_t mask = (pass == 0) ? 0ULL : (1ULL << export_layer);
             const int exp_layer = (pass == 0) ? -1 : export_layer;
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, mask), "toggle export (graph)");
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, mask), "toggle export (eager)");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(graph_m.handle, mask), "toggle export (graph)");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(eager_m.handle, mask), "toggle export (eager)");
 
             std::vector<int> seq_order = {2, 8, 16, 2, 2, 2};
             for (size_t step_i = 0; step_i < seq_order.size(); ++step_i) {
@@ -815,7 +530,7 @@ void test_decode_graphs_bit_exact() {
                 context_lens[i] = svec[i]->ctx_len;
                 seq_ids[i] = svec[i]->id;
                 sample_idx[i] = static_cast<uint32_t>(i);
-                uint32_t need = (svec[i]->ctx_len + m.block_size - 1) / m.block_size;
+                uint32_t need = (svec[i]->ctx_len + m.spec.block_size - 1) / m.spec.block_size;
                 if (need > max_blk) max_blk = need;
             }
             query_starts[B] = static_cast<uint32_t>(B);
@@ -863,15 +578,10 @@ void test_decode_graphs_bit_exact() {
 // Compare graph replay to eager execution, and the same greedy row across MoE tile boundaries.
 void test_decode_graphs_h2048_geometry() {
     SyntheticSpec sp;
-    sp.vocab_size = 256;
     sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn
     sp.full_mask = (1ULL << 1);
     sp.hidden_size = 2048;
-    sp.hc_count = 4;
     sp.hc_lowrank = 256;
-    sp.num_heads = 8;
-    sp.num_kv_heads = 1;
-    sp.head_dim = 256;
     sp.max_seq_len = 512;
     sp.linear_nk = 4;
     sp.linear_nv = 8;
@@ -879,21 +589,19 @@ void test_decode_graphs_h2048_geometry() {
     sp.topk = 8;
     sp.moe_inter = 512;
     sp.shared_inter = 512;
-    sp.rotary_dim = 64;
     sp.indexer_budget = 512;
-    sp.indexer_cr = 4;
-    sp.ple_layer_idx = 1;
     sp.ple_embed_dim = 128;
     sp.num_kv_blocks = 128;
-    sp.block_size = 16;
     sp.with_indexer = false;
     sp.dense_exl3_words = 64;  // 4-bit mul1
     sp.expert_exl3_words = 48; // 3-bit mul1 for both small and wide experts
 
+    // Share one E=256 model across eager-first and graph passes (sequences are released between passes).
+    SyntheticQwen4 m;
+    m.build(sp);
+    require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export layer 1 (h2048)");
+
     auto run_all = [&](bool force_eager) {
-        SyntheticQwen4 m;
-        m.build(sp);
-        require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export layer 1 (h2048)");
         BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
 
         std::vector<SeqState> seqs(16);
@@ -919,11 +627,12 @@ void test_decode_graphs_h2048_geometry() {
                 results.push_back(run_batch_step(m, alloc, v, toks, samp, force_eager, 1));
             }
         }
+        for (int i = 0; i < 16; ++i) perfuse_cuda_release_seq(m.handle, seqs[i].id);
         return results;
     };
 
-    auto rg = run_all(false);
     auto re = run_all(true);
+    auto rg = run_all(false);
     for (size_t i = 0; i < rg.size(); ++i) {
         require(rg[i].exported_rows == re[i].exported_rows, "h2048 exported_rows mismatch");
         require(rg[i].tokens == re[i].tokens, "h2048 token mismatch at case " + std::to_string(i));
@@ -948,27 +657,25 @@ void test_mixed_prefill_qsa_mma_and_int8() {
         SyntheticSpec sp;
         sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn (D=256, NH=8, NKV=1 -> TC prefill + QSA MMA)
         sp.full_mask = (1ULL << 1);
-        sp.hidden_size = 256;
-        sp.hc_lowrank = 64;
-        sp.num_heads = 8;
-        sp.num_kv_heads = 1;
-        sp.head_dim = 256;
         sp.max_seq_len = 512;
         sp.indexer_budget = 64; // qsa_sparse_threshold = 67
-        sp.indexer_cr = 4;
         sp.ple_layer_idx = 0;
-        sp.ple_embed_dim = 64;
         sp.num_kv_blocks = 128;
-        sp.block_size = 16;
-        sp.int8_prefill = false;
+
+        // Share one model across all 5 scenarios (each scenario resets blocks and releases its 3 sequences).
+        SyntheticQwen4 m;
+        m.build(sp);
+        require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export layer 1");
 
         auto run_mixed_scenario = [&](bool order_decode_first, bool perturb_neighbors, bool chunked_scalar_ref) {
-            SyntheticQwen4 m;
-            m.build(sp);
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export layer 1");
             BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
 
             SeqState s_pref{1, 0, {}}, s_dec_sparse{2, 0, {}}, s_dec_dense{3, 0, {}};
+            auto release_all = [&]() {
+                perfuse_cuda_release_seq(m.handle, s_pref.id);
+                perfuse_cuda_release_seq(m.handle, s_dec_sparse.id);
+                perfuse_cuda_release_seq(m.handle, s_dec_dense.id);
+            };
 
             // Prime BOTH s_pref and s_dec_sparse past qsa_sparse_threshold (67) so boundary MMA tiles
             // genuinely execute multiple sparse sequences sharing tile smem (and s_dec_dense stays dense <= 67).
@@ -982,7 +689,7 @@ void test_mixed_prefill_qsa_mma_and_int8() {
             prime_seq(s_dec_sparse, 80, perturb_neighbors ? 173u : 29u);
             prime_seq(s_dec_dense, 32, perturb_neighbors ? 211u : 53u);
 
-            // Long prefill chunk of 283 tokens (ctx 2064 -> 2347, T=285 -> chunk 0 ct=256, chunk 1 t0=256 ct=29 >= 16!)
+            // Long prefill chunk of 283 tokens (ctx 80 -> 363, T=285 -> chunk 0 ct=256, chunk 1 t0=256 ct=29 >= 16!)
             // Covers: multi-sparse tile smem reuse, non-zero t_offset=256, and partial tail MMA tile (13 rows).
             constexpr int PREF_LEN = 283;
             std::vector<uint32_t> pref_chunk(PREF_LEN);
@@ -999,11 +706,11 @@ void test_mixed_prefill_qsa_mma_and_int8() {
             } res;
 
             if (chunked_scalar_ref) {
-                // Scalar QSA reference: run prefill in chunks <= 64 (< 128 -> scalar kernel!) and decodes individually.
+                // Scalar QSA reference: chunks <= 3 stay below MMA (max_q_len >= 4, T >= 8) and TC prefill (>= 128).
                 StepResult rp;
                 int last_chunk_len = 0;
-                for (int off = 0; off < PREF_LEN; off += 64) {
-                    int n = std::min(64, PREF_LEN - off);
+                for (int off = 0; off < PREF_LEN; off += 3) {
+                    int n = std::min(3, PREF_LEN - off);
                     std::vector<uint32_t> sub(pref_chunk.begin() + off, pref_chunk.begin() + off + n);
                     std::vector<SeqState*> v = {&s_pref};
                     rp = run_batch_step(m, alloc, v, {sub}, {greedy_sampling()}, false, 1);
@@ -1025,6 +732,7 @@ void test_mixed_prefill_qsa_mma_and_int8() {
                     res.dec_dn_tok_out = rd.tokens[0];
                     res.dec_dn_hidden = rd.exported_hidden;
                 }
+                release_all();
                 return res;
             }
 
@@ -1066,6 +774,7 @@ void test_mixed_prefill_qsa_mma_and_int8() {
                     r.exported_hidden.begin() + (PREF_LEN + 1) * hc_h,
                     r.exported_hidden.begin() + (PREF_LEN + 2) * hc_h);
             }
+            release_all();
             return res;
         };
 
@@ -1109,15 +818,10 @@ void test_mixed_prefill_qsa_mma_and_int8() {
     // Full Qwen4 H=2048, HC=4, RANK=256, MOE_I=512, E=16, K=8, 5-bit dense + 3-bit MoE (2 layers, ~150 MiB VRAM).
     {
         SyntheticSpec sp;
-        sp.vocab_size = 256;
         sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn (D=256, NH=8, NKV=1)
         sp.full_mask = (1ULL << 1);
         sp.hidden_size = 2048;
-        sp.hc_count = 4;
         sp.hc_lowrank = 256;
-        sp.num_heads = 8;
-        sp.num_kv_heads = 1;
-        sp.head_dim = 256;
         sp.max_seq_len = 1024;
         sp.linear_nk = 8;
         sp.linear_nv = 16; // fdim_qkv = 4096 (int8_prefill supported!), v_dim = 2048
@@ -1125,19 +829,14 @@ void test_mixed_prefill_qsa_mma_and_int8() {
         sp.topk = 8;
         sp.moe_inter = 512;
         sp.shared_inter = 512;
-        sp.rotary_dim = 64;
-        sp.indexer_budget = 2048;
-        sp.indexer_cr = 4;
         sp.ple_layer_idx = -1; // keep compact HC active across layer 0 -> layer 1
-        sp.num_kv_blocks = 128;
-        sp.block_size = 16;
+        sp.num_kv_blocks = 300;
         sp.with_indexer = false;
         sp.dense_exl3_words = 80;  // 5-bit mul1 -> triggers int8_prefill::project
         sp.expert_exl3_words = 48; // 3-bit mul1 -> triggers moe_grouped_int8
 
         // Reuse 1 FP16 model + 1 INT8 model across all 3 subcases (instead of rebuilding 7 models).
         SyntheticSpec sp_fp16 = sp;
-        sp_fp16.num_kv_blocks = 300;
         SyntheticSpec sp_i8 = sp_fp16;
         sp_i8.int8_prefill = true;
         SyntheticQwen4 m_fp16, m_i8;
@@ -1146,7 +845,7 @@ void test_mixed_prefill_qsa_mma_and_int8() {
 
         uint64_t next_sid = 10;
         auto run_int8_case = [&](SyntheticQwen4& m, bool perturb_neighbors, int prefill_len, bool with_export) {
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, with_export ? (1ULL << 1) : 0ULL),
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, with_export ? (1ULL << 1) : 0ULL),
                         "export layer 1 (int8)");
             BlockAllocator alloc{0, sp_fp16.num_kv_blocks, sp_fp16.block_size};
 
@@ -1204,7 +903,7 @@ void test_mixed_prefill_qsa_mma_and_int8() {
         // 3) Pure-decode batch with T = num_seqs = 256 (max_q_len == 1) must NOT enter approximate INT8!
         {
             auto run_pure_decode_256 = [&](SyntheticQwen4& m) {
-                require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export pure decode 256");
+                require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export pure decode 256");
                 BlockAllocator alloc{0, sp_fp16.num_kv_blocks, sp_fp16.block_size};
                 std::vector<SeqState> seqs(256);
                 std::vector<SeqState*> ptrs(256);
@@ -1241,27 +940,8 @@ void benchmark_decode_graphs() {
     SyntheticSpec sp;
     sp.num_layers = 20;
     sp.full_mask = (1ULL << 3) | (1ULL << 7) | (1ULL << 11) | (1ULL << 15) | (1ULL << 19);
-    sp.hidden_size = 256;
-    sp.hc_count = 4;
-    sp.hc_lowrank = 64;
-    sp.num_heads = 8;
-    sp.num_kv_heads = 1;
-    sp.head_dim = 256;
     sp.max_seq_len = 512;
-    sp.linear_nk = 2;
-    sp.linear_nv = 2;
-    sp.num_experts = 4;
-    sp.topk = 2;
-    sp.moe_inter = 128;
-    sp.shared_inter = 128;
-    sp.rotary_dim = 64;
-    sp.indexer_budget = 2048;
-    sp.indexer_cr = 4;
-    sp.ple_layer_idx = 1;
-    sp.ple_embed_dim = 64;
     sp.num_kv_blocks = 128;
-    sp.block_size = 16;
-    sp.with_indexer = true;
 
     SyntheticQwen4 model;
     model.build(sp);
@@ -1350,27 +1030,11 @@ void test_working_pool_smooth_growth_and_idle_trim() {
     SyntheticSpec sp;
     sp.num_layers = 8;
     sp.full_mask = (1ULL << 3) | (1ULL << 7);
-    sp.hidden_size = 256;
-    sp.hc_count = 4;
-    sp.hc_lowrank = 64;
-    sp.num_heads = 8;
-    sp.num_kv_heads = 1;
-    sp.head_dim = 256;
     sp.max_seq_len = 512;
     sp.linear_nk = 4;
     sp.linear_nv = 8;
-    sp.num_experts = 4;
-    sp.topk = 2;
-    sp.moe_inter = 128;
-    sp.shared_inter = 128;
-    sp.rotary_dim = 64;
     sp.indexer_budget = 64; // qsa_sparse_threshold = 67 < max_seq_len=512 => qsa_active == true!
-    sp.indexer_cr = 4;
-    sp.ple_layer_idx = 1;
-    sp.ple_embed_dim = 64;
     sp.num_kv_blocks = 128;
-    sp.block_size = 16;
-    sp.with_indexer = true;
     sp.with_mtp = true;
     sp.seed = 90909u;
 
@@ -1636,26 +1300,17 @@ void test_working_pool_smooth_growth_and_idle_trim() {
 
 void test_submit_and_checkpoint_failure_rollback() {
     SyntheticSpec sp{};
-    sp.vocab_size = 256;
     sp.hidden_size = 128;
     sp.num_layers = 2;
     sp.full_mask = 0x2ULL;
-    sp.hc_count = 4;
     sp.hc_lowrank = 32;
     sp.num_heads = 4;
     sp.num_kv_heads = 2;
     sp.head_dim = 64;
     sp.rotary_dim = 32;
-    sp.linear_nk = 2;
-    sp.linear_nv = 2;
-    sp.num_experts = 4;
-    sp.topk = 2;
-    sp.moe_inter = 128;
-    sp.shared_inter = 128;
     sp.max_seq_len = 64;
     sp.ple_layer_idx = -1;
     sp.num_kv_blocks = 32;
-    sp.block_size = 16;
     sp.with_indexer = false;
     sp.with_mtp = true;
     sp.seed = 919191u;
@@ -1707,22 +1362,25 @@ void test_submit_and_checkpoint_failure_rollback() {
     }
 
     // Rejecting an unprimed sequence or a third ticket must preserve the last live export.
-    for (uint32_t pending : {1u, 2u}) {
+    {
         SyntheticQwen4 model;
         model.build(sp);
         const auto h = model.handle;
-        require_api(perfuse_cuda_configure_qwen4_hidden_export(h, 1), "enable ticket export");
-        uint32_t slots[2], rejected, token, rows = 0;
-        for (uint32_t i = 0; i < pending; ++i) {
-            require_api(submit_single_tok(h, i + 1, tok, 0, i, slots[i]), "submit pending step");
+        require_api(perfuse_cuda_qwen4_test_configure_hidden_export(h, 1), "enable ticket export");
+        for (uint32_t pending : {1u, 2u}) {
+            uint32_t slots[2], rejected, token, rows = 0;
+            for (uint32_t i = 0; i < pending; ++i) {
+                require_api(submit_single_tok(h, i + 1, tok, 0, i, slots[i]), "submit pending step");
+            }
+            require(submit_single_tok(h, 3, tok, pending == 1 ? 1 : 0, 2, rejected) != 0, "expected rejection");
+            for (uint32_t i = 0; i < pending; ++i) {
+                require_api(perfuse_cuda_collect_step(h, slots[i], &token, 1), "collect pending step");
+                perfuse_cuda_release_seq(h, i + 1);
+            }
+            std::vector<uint16_t> hidden(sp.hc_count * sp.hidden_size);
+            require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(h, 0, hidden.data(), hidden.size(), &rows), "read ticket export");
+            require(rows == 1, "rejected submit cleared the live step's hidden state");
         }
-        require(submit_single_tok(h, 3, tok, pending == 1 ? 1 : 0, 2, rejected) != 0, "expected rejection");
-        for (uint32_t i = 0; i < pending; ++i) {
-            require_api(perfuse_cuda_collect_step(h, slots[i], &token, 1), "collect pending step");
-        }
-        std::vector<uint16_t> hidden(sp.hc_count * sp.hidden_size);
-        require_api(perfuse_cuda_qwen4_copy_exported_hidden(h, 0, hidden.data(), hidden.size(), &rows), "read ticket export");
-        require(rows == 1, "rejected submit cleared the live step's hidden state");
     }
 
     // A failed sibling can sample before MTP priming fails. Relaying the
@@ -1889,23 +1547,7 @@ void test_submit_and_checkpoint_failure_rollback() {
             return prefill_single_tok(model.handle, sid, blk, "r6 prefill");
         };
 
-        // 4a. Legacy submit_mtp_round + collect_mtp_round_info updates committed_len directly.
-        {
-            uint32_t a0 = prefill_one(10, 0);
-            int32_t bt0 = 0;
-            uint32_t rslot = 0, rtoks[4] = {}, rcnt = 0;
-            require_api(perfuse_cuda_submit_mtp_round(model.handle, 10, a0, 1u, &bt0, 1, 2u, &rslot), "r6 legacy submit");
-            require_api(perfuse_cuda_collect_mtp_round_info(model.handle, rslot, rtoks, 3, &rcnt, nullptr), "r6 legacy collect");
-            uint64_t ck = 0;
-            require(perfuse_cuda_checkpoint_save(model.handle, 10, 1u, nullptr, 0, &ck) != 0,
-                    "r6 legacy old length must be rejected");
-            require_api(perfuse_cuda_checkpoint_save(model.handle, 10, 1u + rcnt, nullptr, 0, &ck),
-                        "r6 legacy new committed_len must be accepted");
-            perfuse_cuda_checkpoint_free(model.handle, ck);
-            perfuse_cuda_release_seq(model.handle, 10);
-        }
-
-        // 4b. B=2 speculative round with in-flight preempt_seq on seq 20 and survival of seq 21.
+        // B=2 speculative round with in-flight preempt_seq on seq 20 and survival of seq 21.
         for (bool use_preempt : {true, false}) {
             const uint64_t sid_drop = use_preempt ? 20 : 30;
             const uint64_t sid_keep = use_preempt ? 21 : 31;
@@ -2019,18 +1661,12 @@ void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 //   - Greedy decode is bit-identical across B = 1, 4, 8, 9, 16, 33
 //   - Opt-in INT8 MoE prefill (T=256) agrees tightly with FP16 prefill
 void test_exl3_v3_bitrates() {
-    for (int64_t words : {32, 40, 48, 56, 64}) {
-        const double bpw = static_cast<double>(words) / 16.0;
+    auto make_h2048_e16_spec = []() {
         SyntheticSpec sp;
-        sp.vocab_size = 256;
         sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn
         sp.full_mask = (1ULL << 1);
         sp.hidden_size = 2048;
-        sp.hc_count = 4;
         sp.hc_lowrank = 256;
-        sp.num_heads = 8;
-        sp.num_kv_heads = 1;
-        sp.head_dim = 256;
         sp.max_seq_len = 512;
         sp.linear_nk = 8;
         sp.linear_nv = 16;
@@ -2040,13 +1676,16 @@ void test_exl3_v3_bitrates() {
         sp.topk = 8;
         sp.moe_inter = 512;
         sp.shared_inter = 512;
-        sp.rotary_dim = 64;
         sp.indexer_budget = 512;
-        sp.indexer_cr = 4;
         sp.ple_layer_idx = -1;
         sp.num_kv_blocks = 128;
-        sp.block_size = 16;
         sp.with_indexer = false;
+        return sp;
+    };
+
+    for (int64_t words : {32, 40, 48, 56, 64}) {
+        const double bpw = static_cast<double>(words) / 16.0;
+        SyntheticSpec sp = make_h2048_e16_spec();
         sp.dense_exl3_words = 80; // 5-bit mul1 (matches v3 recipe)
         sp.expert_exl3_words = words;
         sp.zero_last_expert = true;
@@ -2059,7 +1698,7 @@ void test_exl3_v3_bitrates() {
         {
             SyntheticQwen4 m;
             m.build(sp);
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export v3 fast");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export v3 fast");
             BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
 
             const std::vector<int> widths = (words == 48)
@@ -2110,7 +1749,7 @@ void test_exl3_v3_bitrates() {
             ref_sp.last_expert_words = 80; // forces tab.uniform = false
             SyntheticQwen4 m;
             m.build(ref_sp);
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export v3 ref");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export v3 ref");
             {
                 BlockAllocator alloc{0, ref_sp.num_kv_blocks, ref_sp.block_size};
                 SeqState s{5100, 0, {}};
@@ -2143,7 +1782,7 @@ void test_exl3_v3_bitrates() {
             i8_sp.int8_prefill = true;
             SyntheticQwen4 m;
             m.build(i8_sp);
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export v3 int8");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export v3 int8");
             BlockAllocator alloc{0, i8_sp.num_kv_blocks, i8_sp.block_size};
             SeqState s{8002, 0, {}};
             std::vector<uint32_t> p(256);
@@ -2163,30 +1802,7 @@ void test_exl3_v3_bitrates() {
     // decode/wide-verify batch invariance, exl3_prefill<8/12>, and int8_prefill<8/12>.
     for (int64_t dense_words : {64, 96}) {
         const double bpw = static_cast<double>(dense_words) / 16.0;
-        SyntheticSpec sp;
-        sp.vocab_size = 256;
-        sp.num_layers = 2;
-        sp.full_mask = (1ULL << 1);
-        sp.hidden_size = 2048;
-        sp.hc_count = 4;
-        sp.hc_lowrank = 256;
-        sp.num_heads = 8;
-        sp.num_kv_heads = 1;
-        sp.head_dim = 256;
-        sp.max_seq_len = 512;
-        sp.linear_nk = 8;
-        sp.linear_nv = 16;
-        sp.num_experts = 16;
-        sp.topk = 8;
-        sp.moe_inter = 512;
-        sp.shared_inter = 512;
-        sp.rotary_dim = 64;
-        sp.indexer_budget = 512;
-        sp.indexer_cr = 4;
-        sp.ple_layer_idx = -1;
-        sp.num_kv_blocks = 128;
-        sp.block_size = 16;
-        sp.with_indexer = false;
+        SyntheticSpec sp = make_h2048_e16_spec();
         sp.dense_exl3_words = dense_words;
         sp.expert_exl3_words = 48; // 3-bit mul1 MoE
         sp.seed = 9500u + static_cast<uint32_t>(dense_words);
@@ -2196,7 +1812,7 @@ void test_exl3_v3_bitrates() {
         {
             SyntheticQwen4 m;
             m.build(sp);
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export dense");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export dense");
             BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
 
             for (int B : {1, 8, 9, 33}) {
@@ -2245,7 +1861,7 @@ void test_exl3_v3_bitrates() {
             i8_sp.int8_prefill = true;
             SyntheticQwen4 m;
             m.build(i8_sp);
-            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export dense int8");
+            require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 1), "export dense int8");
             BlockAllocator alloc{0, i8_sp.num_kv_blocks, i8_sp.block_size};
             SeqState s{8102, 0, {}};
             std::vector<uint32_t> p(256);
@@ -2264,28 +1880,17 @@ void test_exl3_v3_bitrates() {
     // (must chunk through moe_small instead of falling back to generic ungrouped split-K order).
     {
         SyntheticSpec sp;
-        sp.vocab_size = 256;
-        sp.num_layers = 4;
         sp.full_mask = 0xFULL;
-        sp.hidden_size = 256;
-        sp.hc_count = 4;
         sp.hc_lowrank = 256;
         sp.num_heads = 4;
         sp.num_kv_heads = 2;
         sp.head_dim = 64;
         sp.max_seq_len = 256;
-        sp.linear_nk = 2;
-        sp.linear_nv = 2;
-        sp.num_experts = 4;
         sp.topk = 1;
-        sp.moe_inter = 128;
-        sp.shared_inter = 128;
         sp.rotary_dim = 32;
         sp.indexer_budget = 256;
-        sp.indexer_cr = 4;
         sp.ple_layer_idx = -1;
         sp.num_kv_blocks = 64;
-        sp.block_size = 16;
         sp.with_indexer = false;
         sp.dense_exl3_words = 64;  // 4-bit mul1
         sp.expert_exl3_words = 40; // 2.5-bit mul1
@@ -2293,7 +1898,7 @@ void test_exl3_v3_bitrates() {
 
         SyntheticQwen4 m;
         m.build(sp);
-        require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 3), "export small-geom");
+        require_api(perfuse_cuda_qwen4_test_configure_hidden_export(m.handle, 1ULL << 3), "export small-geom");
         BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
 
         StepResult solo;

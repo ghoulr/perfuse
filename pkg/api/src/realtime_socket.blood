@@ -140,7 +140,7 @@ priv fn LivePeer.step(mut p: LivePeer, finals: std.sync.Channel<LiveJob>, previe
     if reply is .Ok(done) {
         live_result(mut p.session, done)
         // Audio may have accumulated while this preview was in flight.
-        if done.pass is .Preview && p.session.preview_mode is .Incremental { .. } { live_try_preview(mut p.session, previews) }
+        if done.pass is .Preview && p.session.config.preview { live_try_preview(mut p.session, previews) }
         return true
     }
     match http.ws_decode_frame(p.rx.view_of(), LIVE_MAX_MESSAGE) {

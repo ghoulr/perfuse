@@ -6,16 +6,15 @@ import statistics
 from pathlib import Path
 
 
-def measure(key, runs, *, blood):
+def measure(key, runs):
     for run in runs:
-        if (not blood and not run["saw_done"]) or run["finish_reason"] not in ("length", "stop"):
+        if run["finish_reason"] not in ("length", "stop"):
             raise ValueError("Incomplete SSE response")
-        if (not blood and run["token_count_source"] != "usage") or run["prompt_tokens"] is None or run["completion_tokens"] < 2:
+        if run["prompt_tokens"] is None or run["completion_tokens"] < 2:
             raise ValueError("Need server token counts and at least two generated tokens")
-        if (run["token_chunks"] < 2 if blood else run["post_ttft_tok_s"] is None) or run["decode_ms"] <= 0:
+        if run["token_chunks"] < 2 or run["decode_ms"] <= 0:
             raise ValueError("Need at least two non-empty SSE chunks and a positive decode duration")
-        cached = run["cached_tokens"] if blood else run["usage"]["prompt_tokens_details"]["cached_tokens"]
-        if cached != 0:
+        if run["cached_tokens"] != 0:
             raise ValueError("Prefix cache hit during an uncached comparison")
     outputs = {(r["prompt_tokens"], r["completion_tokens"], r["output_sha256"]) for r in runs}
     if len(outputs) != 1:
@@ -31,26 +30,23 @@ def compare(paths):
         label = report["label"]
         if not label:
             raise ValueError(f"Missing --label in {path}")
+        if not isinstance(report.get("cases"), dict):
+            raise ValueError(f"Expected perfuse-bench solo report in {path}")
         group = groups.setdefault(label, {})
-        blood = isinstance(report["cases"], dict)
-        cases = report["cases"].items() if blood else ((c["case_id"], c) for c in report["cases"])
-        for key, case in cases:
+        for key, case in report["cases"].items():
             if key in group:
                 raise ValueError(f"Duplicate case {key} for {label}")
             runs = case["runs"]
-            if blood:
-                # The Blood client requires [DONE] and server usage before writing a row.
-                digests = {batch["batch_sha256"] for batch in runs}
-                if len(digests) != 1 or any(len(batch["rows"]) != 1 for batch in runs):
-                    raise ValueError(f"Expected repeated solo requests for {key}")
-                digest, warmup = digests.pop(), report["warmup"]
-                runs = [batch["rows"][0] for batch in runs]
-            else:
-                digest, warmup = case.get("request_sha256"), len(case["warmups"])
+            # The Blood client requires [DONE] and server usage before writing a row.
+            digests = {batch["batch_sha256"] for batch in runs}
+            if len(digests) != 1 or any(len(batch["rows"]) != 1 for batch in runs):
+                raise ValueError(f"Expected repeated solo requests for {key}")
+            digest = digests.pop()
             if not digest:
                 raise ValueError(f"Missing request digest in {path}. Rerun perfuse-bench solo")
-            signature = (report["endpoint"], digest, warmup, len(runs))
-            group[key] = signature, measure(key, runs, blood=blood)
+            rows = [batch["rows"][0] for batch in runs]
+            signature = (report["endpoint"], digest, report["warmup"], len(rows))
+            group[key] = signature, measure(key, rows)
 
     if len(groups) < 2:
         raise ValueError("Provide reports for at least two distinct labels")

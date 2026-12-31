@@ -73,6 +73,38 @@ priv fn consume(mut reply: Reply, data: str, now: u64) fails { std.json.Bad, Inv
     }
 }
 
+// Preserve the field boundary between reasoning and content in the digest.
+priv fn output_digest(reasoning: str, content: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.str(reasoning)
+    w.str(content)
+    w.end_array()
+    sha256(w.view_of())
+}
+
+priv fn job_from_fields(
+    mut fields: Map<str, std.json.Value>,
+    finish: str = "either",
+    needle: str = "",
+    completions: bool = false,
+) -> Job fails { std.json.Bad, Invalid } {
+    let options = Map.new<str, std.json.Value>()
+    if fields.get_view("stream_options") is .Some(v) && !(v is .Null) {
+        options = std.json.decode<Map<str, std.json.Value>>(std.json.encode(v))?
+    }
+    options.insert("include_usage", .Bool { value: true })
+    fields.insert("stream", .Bool { value: true })
+    fields.insert("stream_options", std.json.Value.parse(std.json.encode(options))?)
+    let body = std.json.encode(fields)
+    let raw = std.json.Cursor.new(body)
+    let limit = raw.opt_u64("max_completion_tokens")? ?? raw.u64_or("max_tokens", 0)?
+    if limit == 0 || limit > 0xFFFFFFFFu64 {
+        fail Invalid { reason: "Set a token limit from 1 to 4294967295 in each request" }
+    }
+    Job { body, limit, finish: finish.clone(), needle: needle.clone(), completions, allow_reasoning: true }
+}
+
 priv fn completed(reply: Reply, job: Job, release: u64, start: u64, end: u64) -> Row fails { Invalid } {
     if !job.allow_reasoning && !reply.reasoning.is_empty() {
         fail Invalid { reason: "Expected a non-thinking reply" }
@@ -85,7 +117,7 @@ priv fn completed(reply: Reply, job: Job, release: u64, start: u64, end: u64) ->
         fail Invalid { reason: "Unexpected finish or length: ${reply.finish} (${reply.generated}/${job.limit})" }
     }
     if !job.schema.is_empty() {
-        let valid = grammar.validate_json_schema(job.schema, reply.content) catch {
+        let valid = grammar.validate_json_schema(job.schema, reply.content, "{}", .{ assert_formats: true }) catch {
             err => fail Invalid { reason: "Schema validation failed: $err" }
         }
         if !valid { fail Invalid { reason: "Reply does not match the requested schema" } }
@@ -104,7 +136,7 @@ priv fn completed(reply: Reply, job: Job, release: u64, start: u64, end: u64) ->
         itl_p95_ms: itl, decode_tok_s: rate
         needle_recalled: if job.needle.is_empty() { .None } else { .Some(recalled(reply.content, job.needle)) }
         prompt_tokens: reply.prompt, completion_tokens: reply.generated, cached_tokens: reply.cached
-        finish_reason: reply.finish.clone(), output_sha256: sha256("${reply.reasoning}${reply.content}"), token_chunks: reply.chunks
+        finish_reason: reply.finish.clone(), output_sha256: output_digest(reply.reasoning, reply.content), token_chunks: reply.chunks
         start_s: (start - release).to_f64() / 1e9
         first_token_s: (reply.first - release).to_f64() / 1e9
         end_s: (end - release).to_f64() / 1e9

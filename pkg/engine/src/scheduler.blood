@@ -2448,39 +2448,17 @@ priv fn prefill_budget(
     available
 }
 
-priv fn restore_skipped(mut running: Vec<SeqState>, move skipped: Vec<SeqState>) {
-    while !skipped.is_empty() {
-        let back_opt: Option<SeqState> = try {
-            Option<SeqState>.Some(skipped.pop_linear()?)
-        } catch {
-            NotFound => Option<SeqState>.None
-        }
-        if move back_opt is .Some(s) {
-            running.push_linear(move s)
-        }
-    }
-    std.Vec.drain_with(move skipped, { move s => running.push_linear(move s) })
-}
-
-/// Pops the newest preemptible (non-finished) sequence from `running`, leaving any
+/// Removes and returns the newest preemptible (non-finished) sequence from `running`, leaving any
 /// already-finished `pending_finish` sequences in place so they are never re-queued.
 priv fn pop_preemptible_victim(mut running: Vec<SeqState>) -> Option<SeqState> {
-    let skipped = Vec.new_linear<SeqState>()
-    while !running.is_empty() {
-        let top_opt: Option<SeqState> = try {
-            Option<SeqState>.Some(running.pop_linear()?)
-        } catch {
-            NotFound => Option<SeqState>.None
+    let i = running.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !running[i].pending_finish && !running[i].resources_released && running[i].pending_error.is_none() {
+            return running.try_remove(i)
         }
-        let .Some(s) = move top_opt else { break }
-        if !s.pending_finish && !s.resources_released && s.pending_error.is_none() {
-            restore_skipped(mut running, move skipped)
-            return Option<SeqState>.Some(move s)
-        }
-        skipped.push_linear(move s)
     }
-    restore_skipped(mut running, move skipped)
-    Option<SeqState>.None
+    .None
 }
 
 /// Returns the exact end of an unaligned image span when `aligned_target` falls inside
@@ -4972,10 +4950,10 @@ priv fn step_once(
     let sent = admitted_sent || flushed
     plan_waiting_forks(mut running, mut waiting, mut cache, capacity)
 
-    if pending.is_none() {
+    if pending.is_none() && !work.speech {
         match try_run_grouped_prefill(model, mut cache, mut running, cfg, capacity) {
             .Done { sent: gp_sent } => {
-                if allow_bg_offload && !work.speech && waiting.is_empty() {
+                if allow_bg_offload && waiting.is_empty() {
                     cache.maybe_background_offload(model)
                 }
                 return gp_sent || sent
@@ -4987,7 +4965,9 @@ priv fn step_once(
     if cache.policy.needs_state_anchor() && (running.len() > 1u64 || !waiting.is_empty()) {
         isolate_greedy_prefill(mut running, mut cache, model, step_budget, drained_prefill_seq, decode_due, wait_us > 0u64)
     }
-    maybe_expand_grouped_prefill(mut running, mut cache, model, cfg, waiting.is_empty())
+    if !work.speech {
+        maybe_expand_grouped_prefill(mut running, mut cache, model, cfg, waiting.is_empty())
+    }
     build_batch(mut running, cache.block_size, mut batch, model.meta.config.vocab_size)
     // Greedy recurrent prefill can exclude all decode rows even when each input
     // finishes in one step. Carry their service debt across prompt boundaries.

@@ -7,8 +7,7 @@ Build and run from repository root:
   flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_grouped_prefill
 */
 
-#include "perfuse_cuda_ops.h"
-#include "cuda_test_common.cuh"
+#include "cuda_synthetic_qwen4.cuh"
 #include "qwen4_grouped_prefill.cuh"
 
 #include <cuda_fp16.h>
@@ -160,23 +159,31 @@ void test_host_streams_pool() {
     pool.ensure(4ULL * 1024 * 1024, cap);
     require(pool.ptr != nullptr && pool.capacity_bytes == 4ULL * 1024 * 1024, "grow within cap");
 
-    // Fast-fails when exceeding macro-chunk cap.
+    // Fast-fails when exceeding macro-chunk cap without disturbing existing buffer.
     bool threw_cap = false;
     try {
         pool.ensure(16ULL * 1024 * 1024, cap);
-    } catch (const std::runtime_error&) {
-        threw_cap = true;
+    } catch (const std::runtime_error& e) {
+        threw_cap = (std::string(e.what()).find("macro-chunk host memory cap") != std::string::npos);
     }
-    require(threw_cap, "must fast-fail when exceeding macro-chunk host memory cap");
+    require(threw_cap, "must fast-fail at macro-chunk host memory cap guard");
+    require(pool.ptr != nullptr && pool.capacity_bytes == 4ULL * 1024 * 1024,
+            "macro-chunk cap failure must preserve existing pinned buffer");
 
-    // Fast-fails when exceeding system MemAvailable budget (request absurdly huge size).
-    bool threw_mem = false;
-    try {
-        pool.ensure(1024ULL * 1024 * 1024 * 1024, 0); // 1 TiB
-    } catch (const std::runtime_error&) {
-        threw_mem = true;
+    // Fast-fails when exceeding system MemAvailable budget before calling cudaHostAlloc.
+    if (tiered_cache::query_host_available_bytes() > 0ULL) {
+        bool threw_mem = false;
+        try {
+            pool.ensure(1ULL << 50, 0); // 1 PiB
+        } catch (const std::runtime_error& e) {
+            const std::string msg = e.what();
+            threw_mem = (msg.find("MemAvailable") != std::string::npos &&
+                         msg.find("safe host memory budget") != std::string::npos);
+        }
+        require(threw_mem, "must fast-fail at host MemAvailable budget guard (not cudaHostAlloc OOM)");
+        require(pool.ptr != nullptr && pool.capacity_bytes == 4ULL * 1024 * 1024,
+                "MemAvailable budget failure must preserve existing pinned buffer");
     }
-    require(threw_mem, "must fast-fail when exceeding host MemAvailable budget");
     pool.reset();
     require(pool.ptr == nullptr && pool.capacity_bytes == 0, "reset releases buffer");
     std::printf("  PASS: HostStreamsPool\n");
@@ -186,258 +193,31 @@ void test_host_streams_pool() {
 // 3. Synthetic Qwen4 EXL3 model builder with OffloadPool
 // ============================================================================
 
-struct OffloadModelSpec {
-    uint32_t vocab_size = 1024;
-    uint32_t hidden_size = 2048;
-    uint32_t num_layers = 4;
-    uint64_t full_mask = (1ULL << 3); // 3 GDN + 1 Full Attention (same 3:1 ratio as Qwen4-35B)
-    uint32_t num_heads = 16;
-    uint32_t num_kv_heads = 2;
-    uint32_t head_dim = 256;
-    uint32_t max_seq_len = 4096;
-    uint32_t hc_count = 4;
-    uint32_t hc_lowrank = 256;
-    uint32_t linear_nk = 2;
-    uint32_t linear_nv = 4;
-    uint32_t num_experts = 16;
-    uint32_t topk = 8;
-    uint32_t moe_inter = 512;
-    uint32_t shared_inter = 512;
-    uint32_t rotary_dim = 64;
-    uint32_t indexer_budget = 1024; // sparse threshold = 1027 -> chunk 0 (1024) dense, chunk 1 (2048) sparse
-    uint32_t indexer_cr = 4;
-    int32_t ple_layer_idx = 1;
-    uint32_t ple_embed_dim = 128;
-    uint32_t num_kv_blocks = 256;
-    uint32_t block_size = 16;
-    uint32_t offload_mib = 20;
-    uint32_t max_batched_tokens = 1024;
-    bool int8_prefill = false;
-    int64_t dense_exl3_words = 64;   // 4-bit mul1 (compatible with --int8-prefill)
-    int64_t expert_exl3_words = 48;  // 3-bit mul1 (compatible with INT8 MoE)
-    uint32_t seed = 98765u;
-};
-
-struct SyntheticOffloadQwen4 {
-    uint64_t handle = 0;
-    std::string tmp_dir;
-    PerfuseCudaModelConfig mcfg{};
-    PerfuseCudaQwen4Config qcfg{};
-    OffloadModelSpec spec{};
-    uint64_t per_expert_bytes = 0;
-    uint64_t total_offloaded_expert_bytes = 0;
-    uint64_t max_layer_expert_bytes = 0;
-
-    ~SyntheticOffloadQwen4() {
-        if (handle) perfuse_cuda_destroy(handle);
-        if (!tmp_dir.empty()) {
-            std::string f = tmp_dir + "/ngram_embedding.safetensors";
-            unlink(f.c_str());
-            rmdir(tmp_dir.c_str());
-        }
-    }
-
-    void build(const OffloadModelSpec& sp) {
-        spec = sp;
-        if (sp.ple_layer_idx >= 0) {
-            char tmpl[] = "/tmp/perfuse-grp-test-XXXXXX";
-            char* d = mkdtemp(tmpl);
-            require(d != nullptr, "mkdtemp failed");
-            tmp_dir = d;
-        }
-
-        mcfg = {};
-        mcfg.vocab_size = sp.vocab_size;
-        mcfg.hidden_size = sp.hidden_size;
-        mcfg.intermediate_size = sp.hidden_size;
-        mcfg.num_hidden_layers = sp.num_layers;
-        mcfg.num_attention_heads = sp.num_heads;
-        mcfg.num_key_value_heads = sp.num_kv_heads;
-        mcfg.head_dim = sp.head_dim;
-        mcfg.max_seq_len = sp.max_seq_len;
-        mcfg.rms_norm_eps = 1e-6f;
-        mcfg.rope_theta = 100000.0f;
-        mcfg.int8_prefill = sp.int8_prefill ? 1u : 0u;
-
-        qcfg = {};
-        qcfg.layer_is_full_mask = sp.full_mask;
-        qcfg.hc_count = sp.hc_count;
-        qcfg.hc_lowrank = sp.hc_lowrank;
-        qcfg.linear_conv_kernel_dim = 4;
-        qcfg.linear_num_key_heads = sp.linear_nk;
-        qcfg.linear_num_value_heads = sp.linear_nv;
-        qcfg.linear_key_head_dim = 128;
-        qcfg.linear_value_head_dim = 128;
-        qcfg.num_experts = sp.num_experts;
-        qcfg.num_experts_per_tok = sp.topk;
-        qcfg.moe_intermediate_size = sp.moe_inter;
-        qcfg.shared_expert_intermediate_size = sp.shared_inter;
-        qcfg.rotary_dim = sp.rotary_dim;
-        qcfg.indexer_n_heads = 4;
-        qcfg.indexer_kv_heads = 1;
-        qcfg.indexer_head_dim = 128;
-        qcfg.indexer_budget = sp.indexer_budget;
-        qcfg.indexer_compress_ratio = sp.indexer_cr;
-        qcfg.ple_layer_idx = sp.ple_layer_idx;
-        qcfg.ple_embed_dim = sp.ple_embed_dim;
-        qcfg.ple_conv_kernel_size = 4;
-        qcfg.ngram_size = 3;
-        qcfg.heads_per_ngram = 2;
-        qcfg.ple_eos_token_id = 0;
-        qcfg.output_gate_sigmoid = 1;
-        const uint8_t half_r = static_cast<uint8_t>(sp.rotary_dim / 2);
-        qcfg.mrope_h = static_cast<uint8_t>(half_r / 3);
-        qcfg.mrope_w = static_cast<uint8_t>(half_r / 3);
-        qcfg.mrope_t = static_cast<uint8_t>(half_r - qcfg.mrope_h - qcfg.mrope_w);
-
-        if (sp.ple_layer_idx >= 0) {
-            write_synthetic_ngram_file(tmp_dir, qcfg.ngram_size, qcfg.heads_per_ngram, qcfg.ple_embed_dim);
-        }
-
-        require_api(perfuse_cuda_create(&mcfg, &handle), "perfuse_cuda_create");
-        require_api(perfuse_cuda_configure_exl3(handle), "perfuse_cuda_configure_exl3");
-        require_api(perfuse_cuda_configure_qwen4(
-            handle, &qcfg,
-            tmp_dir.empty() ? nullptr : reinterpret_cast<const uint8_t*>(tmp_dir.data()),
-            tmp_dir.size()), "perfuse_cuda_configure_qwen4");
-
-        // Configure OffloadPool with staged per-layer cold experts.
-        const int64_t H = mcfg.hidden_size;
-        const int64_t MOE_I = qcfg.moe_intermediate_size;
-        const uint64_t proj_trellis_bytes =
-            static_cast<uint64_t>((H / 16) * (MOE_I / 16) * sp.expert_exl3_words) * sizeof(uint16_t);
-        per_expert_bytes = 3ULL * proj_trellis_bytes;
-        const size_t total_exps = static_cast<size_t>(sp.num_layers) * sp.num_experts;
-        std::vector<uint64_t> exp_bytes(total_exps, per_expert_bytes);
-        std::vector<uint32_t> exp_order(total_exps);
-        for (uint32_t l = 0; l < sp.num_layers; ++l) {
-            for (uint32_t e = 0; e < sp.num_experts; ++e) {
-                exp_order[l * sp.num_experts + e] = e;
-            }
-        }
-        require_api(perfuse_cuda_plan_qwen4_offload(
-            handle, sp.offload_mib, sp.max_batched_tokens,
-            exp_bytes.data(), exp_bytes.size(), exp_order.data(), exp_order.size()),
-            "perfuse_cuda_plan_qwen4_offload");
-
-        std::mt19937 rng(sp.seed);
-        std::normal_distribution<float> norm(0.0f, 0.08f);
-
-        auto load_f16 = [&](const std::string& name, std::initializer_list<int64_t> shape,
-                            float scale = 1.0f, float bias = 0.0f) {
-            int64_t n = 1;
-            std::vector<int64_t> sh(shape);
-            for (int64_t d : sh) n *= d;
-            std::vector<uint16_t> data(static_cast<size_t>(n));
-            for (int64_t i = 0; i < n; ++i) {
-                data[i] = perfuse_test::half_to_bits(__float2half(bias + scale * norm(rng)));
-            }
-            require_api(perfuse_cuda_load_weight(
-                handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
-                1u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
-                "load_f16 " + name);
-        };
-        auto load_exl3 = [&](const std::string& name, int64_t in_dim, int64_t out_dim, int64_t words) {
-            load_synthetic_exl3_weight(handle, rng, name, in_dim, out_dim, words);
-        };
-
-        const int64_t HC = qcfg.hc_count;
-        const int64_t HC_H = HC * H;
-        const int64_t RANK = qcfg.hc_lowrank;
-        const int64_t NH = mcfg.num_attention_heads;
-        const int64_t NKV = mcfg.num_key_value_heads;
-        const int64_t D = mcfg.head_dim;
-        const int64_t V = mcfg.vocab_size;
-        const int64_t NK = qcfg.linear_num_key_heads;
-        const int64_t NV = qcfg.linear_num_value_heads;
-        const int64_t DK = qcfg.linear_key_head_dim;
-        const int64_t DV = qcfg.linear_value_head_dim;
-        const int64_t fdim_qkv = 2 * NK * DK + NV * DV;
-        const int64_t v_dim = NV * DV;
-        const int64_t E = qcfg.num_experts;
-        const int64_t SH_I = qcfg.shared_expert_intermediate_size;
-
-        auto load_hc = [&](const std::string& pfx, bool with_inject) {
-            load_f16(pfx + ".hc_norm.weight", {HC_H}, 0.1f);
-            load_f16(pfx + ".input_mix_weight_down.weight", {RANK, HC_H}, 0.15f);
-            load_f16(pfx + ".input_mix_weight_up.weight", {HC_H, RANK}, 0.15f);
-            if (with_inject) load_f16(pfx + ".block_inject_weight.weight", {HC, HC_H}, 0.15f);
-        };
-        auto load_moe = [&](const std::string& p) {
-            load_f16(p + "mlp.gate.weight", {E, H}, 0.4f);
-            load_f16(p + "mlp.shared_expert_gate.weight", {1, H}, 0.2f);
-            load_exl3(p + "mlp.shared_expert.gate_proj", H, SH_I, sp.dense_exl3_words);
-            load_exl3(p + "mlp.shared_expert.up_proj", H, SH_I, sp.dense_exl3_words);
-            load_exl3(p + "mlp.shared_expert.down_proj", SH_I, H, sp.dense_exl3_words);
-            for (int64_t e = 0; e < E; ++e) {
-                std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
-                load_exl3(ep + "gate_proj", H, MOE_I, sp.expert_exl3_words);
-                load_exl3(ep + "up_proj", H, MOE_I, sp.expert_exl3_words);
-                load_exl3(ep + "down_proj", MOE_I, H, sp.expert_exl3_words);
-            }
-        };
-
-        load_f16("model.embed_tokens.weight", {V, H}, 1.0f);
-        load_exl3("lm_head", H, V, sp.dense_exl3_words);
-        load_hc("model.hyper_connection_mixer", false);
-
-        if (sp.ple_layer_idx >= 0) {
-            std::string pp = "model.layers." + std::to_string(sp.ple_layer_idx) + ".ple";
-            load_f16(pp + ".key_proj.weight", {HC_H, static_cast<int64_t>(qcfg.ple_embed_dim)}, 0.15f);
-            load_f16(pp + ".value_proj.weight", {H, static_cast<int64_t>(qcfg.ple_embed_dim)}, 0.15f);
-            load_f16(pp + ".norm_key.weight", {HC_H}, 0.1f);
-            load_f16(pp + ".norm_query.weight", {HC_H}, 0.1f);
-            load_f16(pp + ".norm_conv.weight", {HC_H}, 0.1f);
-            load_f16(pp + ".conv1d.weight", {HC_H, 1, static_cast<int64_t>(qcfg.ple_conv_kernel_size)}, 0.15f);
-        }
-
-        for (uint32_t l = 0; l < sp.num_layers; ++l) {
-            std::string p = "model.layers." + std::to_string(l) + ".";
-            if ((qcfg.layer_is_full_mask >> l) & 1ULL) {
-                load_hc(p + "attn_hyper_connection", true);
-                load_hc(p + "mlp_hyper_connection", true);
-                load_f16(p + "self_attn.q_norm.weight", {D}, 0.1f);
-                load_f16(p + "self_attn.k_norm.weight", {D}, 0.1f);
-                load_exl3(p + "self_attn.q_proj", H, NH * 2 * D, sp.dense_exl3_words);
-                load_exl3(p + "self_attn.k_proj", H, NKV * D, sp.dense_exl3_words);
-                load_exl3(p + "self_attn.v_proj", H, NKV * D, sp.dense_exl3_words);
-                load_exl3(p + "self_attn.o_proj", NH * D, H, sp.dense_exl3_words);
-                std::string ip = p + "self_attn.indexer.";
-                const int64_t idx_dk = qcfg.indexer_head_dim;
-                const int64_t idx_out = static_cast<int64_t>(qcfg.indexer_n_heads + qcfg.indexer_kv_heads) * idx_dk;
-                load_exl3(ip + "index_qk_proj", H, idx_out, sp.dense_exl3_words);
-                load_f16(ip + "q_layernorm.weight", {idx_dk}, 0.1f);
-                load_f16(ip + "k_layernorm.weight", {idx_dk}, 0.1f);
-                load_moe(p);
-            } else {
-                load_hc(p + "attn_hyper_connection", true);
-                load_hc(p + "mlp_hyper_connection", true);
-                load_exl3(p + "linear_attn.in_proj_qkv", H, fdim_qkv, sp.dense_exl3_words);
-                load_exl3(p + "linear_attn.in_proj_z", H, v_dim, sp.dense_exl3_words);
-                load_exl3(p + "linear_attn.out_proj", v_dim, H, sp.dense_exl3_words);
-                load_f16(p + "linear_attn.in_proj_b.weight", {NV, H}, 0.15f);
-                load_f16(p + "linear_attn.in_proj_a.weight", {NV, H}, 0.15f);
-                load_f16(p + "linear_attn.conv1d.weight", {fdim_qkv, 1, static_cast<int64_t>(qcfg.linear_conv_kernel_dim)}, 0.15f);
-                load_f16(p + "linear_attn.A_log", {NV}, 0.1f, -1.0f);
-                load_f16(p + "linear_attn.dt_bias", {NV}, 0.1f);
-                load_f16(p + "linear_attn.norm.weight", {DV}, 0.1f, 1.0f);
-                load_moe(p);
-            }
-        }
-
-        require_api(perfuse_cuda_finalize(handle, sp.num_kv_blocks, sp.block_size), "perfuse_cuda_finalize");
-        require(perfuse_cuda_supports_grouped_prefill(handle) == 1,
-                "staged offloaded Qwen4 model must report supports_grouped_prefill == 1");
-
-        PerfuseCudaMemoryInfo mem{};
-        require_api(perfuse_cuda_memory_info(handle, &mem), "memory_info");
-        total_offloaded_expert_bytes = mem.expert_bytes;
-        const uint64_t max_exps_per_layer = (mem.experts + sp.num_layers - 1) / sp.num_layers;
-        max_layer_expert_bytes = max_exps_per_layer * per_expert_bytes;
-        require(mem.experts > 0 && mem.expert_bytes > 0 && mem.staging_bytes > 0,
-                "model must have staged offloaded experts");
-    }
-};
+SyntheticSpec offload_spec(bool int8_prefill = false) {
+    SyntheticSpec sp;
+    sp.vocab_size = 1024;
+    sp.hidden_size = 2048;
+    sp.num_heads = 16;
+    sp.num_kv_heads = 2;
+    sp.max_seq_len = 4096;
+    sp.hc_lowrank = 256;
+    sp.linear_nv = 4;
+    sp.num_experts = 16;
+    sp.topk = 8;
+    sp.moe_inter = sp.shared_inter = 512;
+    sp.indexer_budget = 1024; // Dense first chunk, sparse second chunk.
+    sp.ple_embed_dim = 128;
+    sp.offload_mib = 20;
+    sp.int8_prefill = int8_prefill;
+    sp.dense_exl3_words = 64;
+    sp.expert_exl3_words = 48;
+    sp.seed = 98765u;
+    sp.stddev = 0.08f;
+    sp.projection_scale = 0.15f;
+    sp.gate_scale = 0.4f;
+    sp.embedding_scale = 1.0f;
+    return sp;
+}
 
 struct PrefillOutputs {
     uint32_t sampled_token = 0;
@@ -455,7 +235,7 @@ struct PrefillOutputs {
 };
 
 PrefillOutputs run_prefill_sequence(
-    const SyntheticOffloadQwen4& m,
+    const SyntheticQwen4& m,
     uint64_t seq_id,
     const std::vector<uint32_t>& tokens,
     uint32_t step_chunk_size,
@@ -622,17 +402,14 @@ void compare_outputs_exact(const PrefillOutputs& ref, const PrefillOutputs& got,
 void test_grouped_vs_column_major_equivalence() {
     std::printf("[3/5] Testing Layer-Grouped vs Standard Column-Major Prefill equivalence (FP16)...\n");
 
-    OffloadModelSpec sp;
-    sp.int8_prefill = false;
-    sp.max_batched_tokens = 1024;
-    sp.offload_mib = 20;
+    const auto sp = offload_spec();
 
     // 3200 tokens = 4 chunks (1024 + 1024 + 1024 + 128), crossing QSA sparse threshold (> 259)!
     std::vector<uint32_t> prompt(3200);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 131 + 17) % sp.vocab_size);
 
     // Baseline: standard column-major chunked prefill (4 chunks of 1024) on a single reusable model.
-    SyntheticOffloadQwen4 model;
+    SyntheticQwen4 model;
     model.build(sp);
     const uint64_t one_layer_bytes = model.max_layer_expert_bytes;
     const uint64_t all_layer_bytes = model.total_offloaded_expert_bytes;
@@ -659,46 +436,24 @@ void test_grouped_vs_column_major_equivalence() {
                 "baseline expected 3 standard H2D passes for 3 chunks >= 1024");
     }
 
-    // Case A: G = 1 layer per group (4 groups on 4 layers).
-    {
-        const uint64_t budget_g1 = align_up(one_layer_bytes);
-        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            model.handle, 1024, 16384, budget_g1, 1), "cfg G=1");
-        PrefillOutputs got = run_prefill_sequence(model, 2, prompt, 3200);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
-        require(dc == 1 && got.last_groups == 4 && got.last_chunks == 4, "G=1 stats");
-        require(dg == all_layer_bytes, "G=1 must transfer each layer's cold experts exactly once");
-        require(ds == 0, "G=1 must not run standard prefetch");
-        compare_outputs_exact(ref, got, "FP16 G=1 (4 groups)");
-    }
-
-    // Case C: G = 4 layers per group (1 group, zero host_streams traffic).
+    // Case C (run before Case G): G = 4 layers per group (1 group, zero host_streams allocation).
+    // Also pre-warms d_ple_packed and d_meta_packed to 3200 tokens so Case G's second async submit
+    // does not trigger an implicit cudaFree sync before hitting in-flight host_streams growth.
     {
         const uint64_t budget_g4 = 4ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 16384, budget_g4, 1), "cfg G=4");
-        PrefillOutputs got = run_prefill_sequence(model, 3, prompt, 3200);
+        PrefillOutputs got = run_prefill_sequence(model, 2, prompt, 3200);
         auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
         require(dc == 1 && got.last_groups == 1 && got.last_chunks == 4, "G=4 stats");
         require(dg == all_layer_bytes && ds == 0, "G=4 single H2D pass");
         compare_outputs_exact(ref, got, "FP16 G=4 (1 group)");
     }
 
-    // Case D: Multi-macro-chunk with non-divisible macro_chunk=2500 (snaps cleanly to 2048 -> 2 macro-chunks, G=2).
-    {
-        const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
-        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            model.handle, 1024, 2500, budget_g2, 1), "cfg multi-macro non-divisible");
-        PrefillOutputs got = run_prefill_sequence(model, 4, prompt, 3200);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
-        require(dc == 1 && got.last_groups == 2 && got.last_chunks == 4, "multi-macro stats");
-        require(dg == 2ULL * all_layer_bytes && ds == 0,
-                "2 macro-chunks must transfer 2x expert passes (vs 3x standard)");
-        compare_outputs_exact(ref, got, "FP16 multi-macro (2500->2048)");
-    }
-
-    // Case G: Back-to-back async dual-slot grouped prefill (slot 0: 1536 tokens, slot 1: 1664 tokens,
-    // exercising overlapped dual slots + host_streams growth while slot 0 is in flight).
+    // Case G (run while host_streams capacity == 0, after Case C warmed 3200-token scratch buffers):
+    // Back-to-back async dual-slot grouped prefill (first submit: 1536 tokens, second submit: 1664 tokens),
+    // genuinely exercising overlapped dual slots AND in-flight host_streams growth (1536 -> 1664)
+    // while the first submit is still executing.
     {
         const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
@@ -707,7 +462,7 @@ void test_grouped_vs_column_major_equivalence() {
         const uint32_t total_blocks = static_cast<uint32_t>((prompt.size() + bs - 1) / bs);
         std::vector<int32_t> bt(total_blocks);
         std::iota(bt.begin(), bt.end(), 0);
-        const uint64_t sid = 5;
+        const uint64_t sid = 3;
         auto submit_range = [&](uint32_t pos, uint32_t ct, bool sample_last) -> uint32_t {
             std::vector<uint32_t> toks(prompt.begin() + pos, prompt.begin() + pos + ct);
             std::vector<uint32_t> poss(ct);
@@ -738,10 +493,37 @@ void test_grouped_vs_column_major_equivalence() {
         uint64_t gcalls = 0, gh2d = 0, sh2d = 0;
         require_api(perfuse_cuda_qwen4_test_grouped_prefill_stats(
             model.handle, &gcalls, &gh2d, &sh2d, nullptr, nullptr), "dual-slot stats");
-        require(gcalls - p_calls == 2 && sh2d - p_sh2d == 0, "both back-to-back async steps must run grouped");
+        require(gcalls - p_calls == 2 && gh2d - p_gh2d == 2ULL * all_layer_bytes && sh2d - p_sh2d == 0,
+                "both back-to-back async steps must run grouped");
         p_calls = gcalls; p_gh2d = gh2d; p_sh2d = sh2d;
         require(sampled == ref.sampled_token, "dual-slot async sampled token mismatch");
         std::printf("  [FP16 dual-slot async (1536+1664)] tok=%u/%u\n", ref.sampled_token, sampled);
+    }
+
+    // Case A: G = 1 layer per group (4 groups on 4 layers).
+    {
+        const uint64_t budget_g1 = align_up(one_layer_bytes);
+        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
+            model.handle, 1024, 16384, budget_g1, 1), "cfg G=1");
+        PrefillOutputs got = run_prefill_sequence(model, 4, prompt, 3200);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        require(dc == 1 && got.last_groups == 4 && got.last_chunks == 4, "G=1 stats");
+        require(dg == all_layer_bytes, "G=1 must transfer each layer's cold experts exactly once");
+        require(ds == 0, "G=1 must not run standard prefetch");
+        compare_outputs_exact(ref, got, "FP16 G=1 (4 groups)");
+    }
+
+    // Case D: Multi-macro-chunk with non-divisible macro_chunk=2500 (snaps cleanly to 2048 -> 2 macro-chunks, G=2).
+    {
+        const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
+        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
+            model.handle, 1024, 2500, budget_g2, 1), "cfg multi-macro non-divisible");
+        PrefillOutputs got = run_prefill_sequence(model, 5, prompt, 3200);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        require(dc == 1 && got.last_groups == 2 && got.last_chunks == 4, "multi-macro stats");
+        require(dg == 2ULL * all_layer_bytes && ds == 0,
+                "2 macro-chunks must transfer 2x expert passes (vs 3x standard)");
+        compare_outputs_exact(ref, got, "FP16 multi-macro (2500->2048)");
     }
 
     // Case E: Non-zero prefix continuation (prefix [0..1024) standard, suffix [1024..3200) grouped with reset=0).
@@ -779,16 +561,13 @@ void test_grouped_vs_column_major_equivalence() {
 
 void test_grouped_int8_prefill() {
     std::printf("[4/5] Testing Layer-Grouped Prefill with --int8-prefill enabled...\n");
-    OffloadModelSpec sp;
-    sp.int8_prefill = true;
-    sp.max_batched_tokens = 1024;
-    sp.offload_mib = 20;
+    const auto sp = offload_spec(true);
 
     // 2048 tokens = 2 chunks of 1024 (both >= 256 -> INT8 MoE, and >= PREFETCH_ROWS=1024).
     std::vector<uint32_t> prompt(2048);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 257 + 31) % sp.vocab_size);
 
-    SyntheticOffloadQwen4 model;
+    SyntheticQwen4 model;
     model.build(sp);
     const uint64_t one_layer_bytes = model.max_layer_expert_bytes;
     const uint64_t all_layer_bytes = model.total_offloaded_expert_bytes;
@@ -835,12 +614,9 @@ void test_grouped_int8_prefill() {
 
 void test_auto_mode_and_vram_cleanup() {
     std::printf("[5/5] Testing auto-mode trigger and transient VRAM cleanup...\n");
-    OffloadModelSpec sp;
-    sp.int8_prefill = false;
-    sp.max_batched_tokens = 1024;
-    sp.offload_mib = 20;
+    const auto sp = offload_spec();
 
-    SyntheticOffloadQwen4 m;
+    SyntheticQwen4 m;
     m.build(sp);
 
     // Warm up persistent scratchpads to micro_chunk=1024 first so free_before -> free_after isolates

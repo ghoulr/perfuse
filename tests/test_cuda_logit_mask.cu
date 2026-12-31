@@ -42,6 +42,7 @@ __device__ inline float2 unpack2(__half2 v) { return __half22float2(v); }
 namespace {
 
 using perfuse_test::check_cuda;
+using perfuse_test::DevBuf;
 using perfuse_test::require;
 
 template <class T>
@@ -61,38 +62,6 @@ const char* type_name() {
     if constexpr (std::is_same_v<T, __half>) return "FP16";
     else return "BF16";
 }
-
-struct DevBuf {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-    DevBuf() = default;
-    ~DevBuf() { reset(); }
-    DevBuf(const DevBuf&) = delete;
-    DevBuf& operator=(const DevBuf&) = delete;
-    void reset() {
-        if (ptr) { cudaFree(ptr); ptr = nullptr; bytes = 0; }
-    }
-    void alloc(size_t n) {
-        reset();
-        if (n > 0) { check_cuda(cudaMalloc(&ptr, n), "cudaMalloc"); bytes = n; }
-    }
-    template <typename T>
-    void upload(const std::vector<T>& v) {
-        size_t n = v.size() * sizeof(T);
-        if (n > bytes) alloc(n);
-        if (n > 0) check_cuda(cudaMemcpy(ptr, v.data(), n, cudaMemcpyHostToDevice), "upload");
-    }
-    template <typename T>
-    std::vector<T> download(size_t count) const {
-        std::vector<T> out(count);
-        if (count > 0) {
-            check_cuda(cudaMemcpy(out.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost), "download");
-        }
-        return out;
-    }
-    template <typename T>
-    T* as() const { return reinterpret_cast<T*>(ptr); }
-};
 
 void set_bit(std::vector<uint32_t>& masks, size_t base_word, uint32_t tok) {
     masks[base_word + (tok >> 5)] |= (1u << (tok & 31));

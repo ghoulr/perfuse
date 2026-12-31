@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 
+extern "C" int32_t perfuse_cuda_qwen4_test_configure_hidden_export(uint64_t, uint64_t);
+extern "C" int32_t perfuse_cuda_qwen4_test_copy_exported_hidden(uint64_t, uint32_t, uint16_t*, size_t, uint32_t*);
+
 namespace perfuse_test {
 
 inline void check_cuda(cudaError_t err, const char* what) {
@@ -137,11 +140,11 @@ inline void write_synthetic_ngram_file(const std::string& dir, int ngram_size, i
 
 inline void load_synthetic_exl3_weight(
     uint64_t handle, std::mt19937& rng, const std::string& name,
-    int64_t in_dim, int64_t out_dim, int64_t words = 32
+    int64_t in_dim, int64_t out_dim, int64_t words = 32, bool zero = false
 ) {
     std::vector<int64_t> tshape = {in_dim / 16, out_dim / 16, words};
     std::vector<uint16_t> trellis(static_cast<size_t>((in_dim / 16) * (out_dim / 16) * words));
-    for (auto& w : trellis) w = static_cast<uint16_t>(rng() & 0xFFFFu);
+    if (!zero) for (auto& w : trellis) w = static_cast<uint16_t>(rng() & 0xFFFFu);
     std::string tname = name + ".trellis";
     require_api(perfuse_cuda_load_weight(
         handle, reinterpret_cast<const uint8_t*>(tname.data()), tname.size(),
@@ -149,8 +152,10 @@ inline void load_synthetic_exl3_weight(
         "load_exl3 trellis " + name);
 
     std::vector<uint16_t> suh(static_cast<size_t>(in_dim)), svh(static_cast<size_t>(out_dim));
-    for (auto& v : suh) v = half_to_bits(__float2half((rng() & 1) ? 0.25f : -0.25f));
-    for (auto& v : svh) v = half_to_bits(__float2half((rng() & 1) ? 0.15f : -0.15f));
+    if (!zero) {
+        for (auto& v : suh) v = half_to_bits(__float2half((rng() & 1) ? 0.25f : -0.25f));
+        for (auto& v : svh) v = half_to_bits(__float2half((rng() & 1) ? 0.15f : -0.15f));
+    }
     int64_t in_s = in_dim, out_s = out_dim;
     std::string suname = name + ".suh", svname = name + ".svh";
     require_api(perfuse_cuda_load_weight(

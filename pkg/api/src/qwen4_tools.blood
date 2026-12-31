@@ -147,9 +147,7 @@ priv fn write_json_cursor(cur: std.json.Cursor, mut out: std.bytes.Bytes, depth:
             out.push_byte('[')
             let arr = cur
             let first = true
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(el) = opt else { break }
+            while arr.next_elem()? is .Some(el) {
                 if !first {
                     out.push_str(if spaced { ", " } else { "," })
                 }
@@ -162,9 +160,7 @@ priv fn write_json_cursor(cur: std.json.Cursor, mut out: std.bytes.Bytes, depth:
             out.push_byte('{')
             let obj = cur
             let first = true
-            while true {
-                let opt = obj.next_field()?
-                let .Some(f) = opt else { break }
+            while obj.next_field()? is .Some(f) {
                 if !first {
                     out.push_str(if spaced { ", " } else { "," })
                 }
@@ -332,9 +328,8 @@ priv fn parse_tools_value_for_choice(
         fail Error.BadRequest { msg: "'tools' must be an array" }
     }
     let arr = tc
-    while true {
-        let opt = arr.next_elem()?
-        let .Some(item) = opt else { break }
+    let seen_names: Set<str> = Set.new()
+    while arr.next_elem()? is .Some(item) {
         if !(item.kind()? is .Object) {
             fail Error.BadRequest { msg: "each entry in 'tools' must be an object" }
         }
@@ -357,8 +352,15 @@ priv fn parse_tools_value_for_choice(
             fail Error.BadRequest { msg: "tool 'function.name' must be a string" }
         }
         let name = name_cur.as_str()?
-        if name.is_empty() {
+        let trimmed_name = name.trim()
+        if trimmed_name.is_empty() {
             fail Error.BadRequest { msg: "tool 'function.name' must not be empty" }
+        }
+        if trimmed_name.len() != name.len() {
+            fail Error.BadRequest { msg: "tool 'function.name' must not have leading or trailing whitespace" }
+        }
+        if !seen_names.insert(name.clone()) {
+            fail Error.BadRequest { msg: "duplicate tool 'function.name' '$name'" }
         }
         if fn_cur.get_field("strict")? is .Some(sc) && !(sc.kind()? is .Null) {
             if !(sc.kind()? is .Bool) {
@@ -432,9 +434,7 @@ priv fn parse_tools_value_for_choice(
 priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.ToolArg> fails { std.json.Bad, Error } {
     let args: Vec<tokenizer.ToolArg> = []
     let cur = obj
-    while true {
-        let opt = cur.next_field()?
-        let .Some(f) = opt else { break }
+    while cur.next_field()? is .Some(f) {
         let name = f.key_str()?
         let value_text = if f.value.kind()? is .Str {
             f.value.as_str()?
@@ -479,13 +479,6 @@ priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.ToolArg> fai
     fail Error.BadRequest { msg: "tool call 'arguments' must be a JSON string or object" }
 }
 
-@derive(Copy, Eq)
-pub enum MessageTarget {
-    Both
-    FlatOnly
-    PartsOnly
-}
-
 priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: str) -> Vec<tokenizer.ToolCall> fails { std.json.Bad, Error } {
     let out: Vec<tokenizer.ToolCall> = []
     let .Some(tcc) = tcc_opt else { return out }
@@ -495,9 +488,7 @@ priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: s
         fail Error.BadRequest { msg: "message 'tool_calls' must be an array" }
     }
     let arr = tcc
-    while true {
-        let opt = arr.next_elem()?
-        let .Some(el) = opt else { break }
+    while arr.next_elem()? is .Some(el) {
         if role != "assistant" {
             fail Error.BadRequest { msg: "'tool_calls' is only valid on assistant messages" }
         }
@@ -550,9 +541,7 @@ priv fn parse_message_reasoning_value(field_opt: Option<std.json.Cursor>) -> str
     if k is .Array {
         let out = std.text.Builder.new()
         let arr = rc
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(part) = opt else { break }
+        while arr.next_elem()? is .Some(part) {
             let pk = part.kind()?
             if pk is .Str {
                 out.push_str(part.as_str()?)
@@ -579,44 +568,26 @@ priv fn parse_message_reasoning_value(field_opt: Option<std.json.Cursor>) -> str
 
 priv fn parse_message_content_value(
     content_opt: Option<std.json.Cursor>,
-    target: MessageTarget,
     mut urls: Vec<str>,
-) -> (str, Vec<tokenizer.ContentPart>) fails { std.json.Bad, Error } {
+) -> Vec<tokenizer.ContentPart> fails { std.json.Bad, Error } {
     let parts: Vec<tokenizer.ContentPart> = []
-    let .Some(content) = content_opt else { return ("", parts) }
+    let .Some(content) = content_opt else { return parts }
     let ck = content.kind()?
-    if ck is .Null { return ("", parts) }
+    if ck is .Null { return parts }
     if ck is .Str {
         let s = content.as_str()?
-        match target {
-            .FlatOnly => return (move s, parts)
-            .PartsOnly => {
-                if !s.is_empty() {
-                    parts.push(tokenizer.ContentPart.Text { text: move s })
-                }
-                return ("", parts)
-            }
-            .Both => {
-                if !s.is_empty() {
-                    parts.push(tokenizer.ContentPart.Text { text: s.clone() })
-                }
-                return (move s, parts)
-            }
-        }
+        if !s.is_empty() { parts.push(tokenizer.ContentPart.Text { text: move s }) }
+        return parts
     }
     if !(ck is .Array) {
         fail Error.BadRequest { msg: "message 'content' must be a string, array, or null" }
     }
-    let want_flat = !(target is .PartsOnly)
-    let want_parts = !(target is .FlatOnly)
-    let text = std.text.Builder.new()
     let arr = content
     while true {
         let .Some(part) = arr.next_elem()? else { break }
         if part.kind()? is .Str {
             let s = part.as_str()?
-            if want_flat { text.push_str(s) }
-            if want_parts && !s.is_empty() {
+            if !s.is_empty() {
                 parts.push(tokenizer.ContentPart.Text { text: move s })
             }
             continue
@@ -626,9 +597,7 @@ priv fn parse_message_content_value(
         let part_text: Option<JsonSpan> = .None
         let part_image_url: Option<JsonSpan> = .None
         let pobj = part
-        while true {
-            let pf_opt = pobj.next_field()?
-            let .Some(pf) = pf_opt else { break }
+        while pobj.next_field()? is .Some(pf) {
             let key = pf.key_str()?
             let vlen = pf.value.raw()?.len()
             let end = pobj.offset()
@@ -644,46 +613,40 @@ priv fn parse_message_content_value(
         match tc.as_str()? {
             "text" => {
                 let s = require_span_cursor(part_raw, part_text, "text")?.as_str()?
-                if want_flat { text.push_str(s) }
-                if want_parts && !s.is_empty() {
+                if !s.is_empty() {
                     parts.push(tokenizer.ContentPart.Text { text: move s })
                 }
             }
             "image_url" => {
                 let iu_cur = require_span_cursor(part_raw, part_image_url, "image_url")?
                 urls.push(iu_cur.field("url")?.as_str()?)
-                if want_flat { text.push_str(core.image_placeholder()) }
-                if want_parts { parts.push(tokenizer.ContentPart.Image) }
+
+                parts.push(tokenizer.ContentPart.Image)
             }
             _ => fail Error.BadRequest { msg: "expected a text or image_url content part" }
         }
     }
-    (if want_flat { text.finish() } else { "" }, parts)
+    parts
 }
 
 pub struct ParsedChatMessages {
-    pub messages: Vec<tokenizer.ChatMessage>
     pub part_messages: Vec<tokenizer.PartMessage>
     pub image_urls: Vec<str>
     pub has_tool_history: bool
 }
 
-priv fn parse_chat_messages_for(
+priv fn parse_chat_messages(
     msgs_cur: std.json.Cursor,
-    target: MessageTarget,
 ) -> ParsedChatMessages fails { std.json.Bad, Error } {
     if !(msgs_cur.kind()? is .Array) {
         fail Error.BadRequest { msg: "'messages' must be an array" }
     }
-    let messages: Vec<tokenizer.ChatMessage> = []
     let part_messages: Vec<tokenizer.PartMessage> = []
     let image_urls: Vec<str> = []
     let has_tool_history = false
 
     let arr = msgs_cur
-    while true {
-        let opt = arr.next_elem()?
-        let .Some(item) = opt else { break }
+    while arr.next_elem()? is .Some(item) {
         if !(item.kind()? is .Object) {
             fail Error.BadRequest { msg: "each entry in 'messages' must be an object" }
         }
@@ -696,9 +659,7 @@ priv fn parse_chat_messages_for(
         let tool_call_id_sp: Option<JsonSpan> = .None
         let id_sp: Option<JsonSpan> = .None
         let obj = item
-        while true {
-            let f_opt = obj.next_field()?
-            let .Some(f) = f_opt else { break }
+        while obj.next_field()? is .Some(f) {
             let key = f.key_str()?
             let vlen = f.value.raw()?.len()
             let end = obj.offset()
@@ -720,7 +681,7 @@ priv fn parse_chat_messages_for(
                 msg: "unsupported message role '$role'; expected system, developer, user, assistant, or tool",
             }
         }
-        let (flat_content, parts) = parse_message_content_value(span_cursor(item_raw, content_sp), target, mut image_urls)?
+        let parts = parse_message_content_value(span_cursor(item_raw, content_sp), mut image_urls)?
         let reasoning_span = if reasoning_content_sp.is_some() { reasoning_content_sp } else { reasoning_sp }
         let reasoning = parse_message_reasoning_value(span_cursor(item_raw, reasoning_span))?
         let tool_calls = parse_message_tool_calls_value(span_cursor(item_raw, tool_calls_sp), role)?
@@ -749,35 +710,12 @@ priv fn parse_chat_messages_for(
         if role == "tool" || !tool_calls.is_empty() {
             has_tool_history = true
         }
-        match target {
-            .Both => {
-                messages.push(tokenizer.ChatMessage { role: role.clone(), content: flat_content })
-                part_messages.push(tokenizer.PartMessage {
-                    role,
-                    parts,
-                    reasoning,
-                    tool_calls,
-                    tool_call_id,
-                })
-            }
-            .FlatOnly => {
-                messages.push(tokenizer.ChatMessage { role, content: flat_content })
-            }
-            .PartsOnly => {
-                part_messages.push(tokenizer.PartMessage {
-                    role,
-                    parts,
-                    reasoning,
-                    tool_calls,
-                    tool_call_id,
-                })
-            }
-        }
+        part_messages.push(tokenizer.PartMessage { role, parts, reasoning, tool_calls, tool_call_id })
     }
-    if messages.is_empty() && part_messages.is_empty() {
+    if part_messages.is_empty() {
         fail Error.BadRequest { msg: "'messages' must be a non-empty array" }
     }
-    ParsedChatMessages { messages, part_messages, image_urls, has_tool_history }
+    ParsedChatMessages { part_messages, image_urls, has_tool_history }
 }
 
 // ---- Qwen4 XML tool-call body parsing & schema-aware JSON encoding --------
@@ -1399,45 +1337,5 @@ pub fn encode_chat_response_full_json(
     w.end_array()
     write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
     w.end_object()
-    w.finish()
-}
-
-pub fn encode_chat_tool_chunk_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    include_role: bool,
-    tc: ToolCallDelta,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64 + tc.arguments.len())
-    write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
-    write_chat_tool_delta_fields(mut w, tc.index, tc.id, tc.name, tc.arguments)
-    write_chat_chunk_close(mut w, .None, false)
-    w.finish()
-}
-
-pub fn encode_chat_reasoning_chunk_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    include_role: bool,
-    reasoning_delta: str,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64 + reasoning_delta.len())
-    write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
-    w.field_str("reasoning_content", reasoning_delta)
-    write_chat_chunk_close(mut w, .None, false)
-    w.finish()
-}
-
-pub fn encode_chat_finish_chunk_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    finish_reason: str,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64)
-    write_chat_chunk_open(mut w, req_id, created, model_id, false)
-    write_chat_chunk_close(mut w, .Some(finish_reason.clone()), false)
     w.finish()
 }

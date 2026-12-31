@@ -117,8 +117,10 @@ struct GroupedPrefillPlanner {
 
         // Check host memory budget for inter-group residual staging (50% FP32, 70% FP16, else decline).
         if (host_avail_bytes == 0ULL) return out;
-        const uint64_t fp32_bytes = static_cast<uint64_t>(total_tokens) *
-                                    static_cast<uint64_t>(topo.residual_bytes_per_token);
+        // HostResidualStaging keeps one pinned input and two pinned output chunks.
+        const uint64_t rows = total_tokens + 3ULL * chunk_size;
+        if (rows > UINT64_MAX / topo.residual_bytes_per_token) return out;
+        const uint64_t fp32_bytes = rows * topo.residual_bytes_per_token;
         const uint64_t fp16_bytes = fp32_bytes / 2ULL;
         const uint64_t fp32_budget = (host_avail_bytes / 100ULL) * FP32_HOST_PCT;
         const uint64_t fp16_budget = (host_avail_bytes / 100ULL) * FP16_HOST_PCT;

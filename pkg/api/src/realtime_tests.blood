@@ -179,6 +179,97 @@ test "realtime WebSocket upgrades and transcribes PCM on a pause" {
     }
 }
 
+priv fn verify_snapshot_preview_scheduling(port: u16)
+    needs { std.sys.Net, std.sys.Clock, ApiMockAsrCtrl } fails { std.sys.IoError, http.WsError, std.json.Bad }
+{
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let ws = http.WsClient.connect("localhost", "/v1/realtime?model=whisper-1&intent=transcription", [8u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
+    std.sys.Net.send(fd, ws.tx_view())?
+    ws.consume_tx(ws.tx_view().len())
+    let messages: Vec<str> = []
+    live_read(fd, mut ws, mut messages, 1u64)?
+    assert std.json.Cursor.new(messages[0]).field("type")?.as_str()? == "session.created"
+
+    live_send(fd, mut ws, r#"{"type":"transcription_session.update","session":{"live_preview":true,"turn_detection":null}}"#)?
+    live_read(fd, mut ws, mut messages, 2u64)?
+    assert std.json.Cursor.new(messages[1]).field("type")?.as_str()? == "transcription_session.updated"
+
+    let pcm = std.bytes.Bytes.new()
+    for _ in 0u64..14400u64 { pcm.push_u16_le(4096u16) }
+    let audio = std.enc.base64_str(pcm.view_of(), .Standard)
+    let append = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$audio\"}"
+    let commit = r#"{"type":"input_audio_buffer.commit"}"#
+
+    // 1. Audio appended while a snapshot preview is in flight must trigger a catch-up preview once it finishes.
+    ApiMockAsrCtrl.set_mode(2u64)
+    for _ in 0u64..5u64 { live_send(fd, mut ws, append)? }
+    assert ApiMockAsrCtrl.wait_slow_entered()
+    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","event_id":"sync-snap","audio":"!"}"#)?
+    live_read(fd, mut ws, mut messages, 3u64)?
+    assert std.json.Cursor.new(messages[2]).field("error")?.field("event_id")?.as_str()? == "sync-snap"
+    assert ApiMockAsrCtrl.calls() == 1u64
+    ApiMockAsrCtrl.release_slow()
+    live_read(fd, mut ws, mut messages, 5u64)?
+    let p1 = std.json.Cursor.new(messages[3])
+    let p2 = std.json.Cursor.new(messages[4])
+    assert p1.field("type")?.as_str()? == "conversation.item.input_audio_transcription.preview"
+    assert p2.field("type")?.as_str()? == "conversation.item.input_audio_transcription.preview"
+    assert p1.field("item_id")?.as_str()? == p2.field("item_id")?.as_str()?
+    assert ApiMockAsrCtrl.calls() == 2u64
+
+    ApiMockAsrCtrl.set_mode(0u64)
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut messages, 7u64)?
+    assert std.json.Cursor.new(messages[6]).field("transcript")?.as_str()? == "ok:115200"
+
+    // 2. Disabling live_preview while a snapshot preview is in flight must not schedule a new preview on completion.
+    ApiMockAsrCtrl.set_mode(2u64)
+    for _ in 0u64..5u64 { live_send(fd, mut ws, append)? }
+    assert ApiMockAsrCtrl.wait_slow_entered()
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.clear"}"#)?
+    live_send(fd, mut ws, r#"{"type":"transcription_session.update","session":{"live_preview":false,"turn_detection":null}}"#)?
+    for _ in 0u64..5u64 { live_send(fd, mut ws, append)? }
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","event_id":"sync-off","audio":"!"}"#)?
+    live_read(fd, mut ws, mut messages, 10u64)?
+    assert std.json.Cursor.new(messages[7]).field("type")?.as_str()? == "input_audio_buffer.cleared"
+    assert std.json.Cursor.new(messages[8]).field("type")?.as_str()? == "transcription_session.updated"
+    assert std.json.Cursor.new(messages[9]).field("error")?.field("event_id")?.as_str()? == "sync-off"
+    assert ApiMockAsrCtrl.calls() == 1u64
+    ApiMockAsrCtrl.release_slow()
+    std.sys.Clock.sleep(std.time.millis(50i64))
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","event_id":"sync-after","audio":"!"}"#)?
+    live_read(fd, mut ws, mut messages, 11u64)?
+    assert std.json.Cursor.new(messages[10]).field("error")?.field("event_id")?.as_str()? == "sync-after"
+    assert ApiMockAsrCtrl.calls() == 1u64
+
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut messages, 14u64)?
+    assert std.json.Cursor.new(messages[11]).field("type")?.as_str()? == "input_audio_buffer.committed"
+    assert std.json.Cursor.new(messages[12]).field("type")?.as_str()? == "conversation.item.input_audio_transcription.delta"
+    assert std.json.Cursor.new(messages[13]).field("type")?.as_str()? == "conversation.item.input_audio_transcription.completed"
+    assert ApiMockAsrCtrl.calls() == 2u64
+}
+
+test "realtime snapshot preview catches up after pending and respects live_preview disable" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, ApiMockAsrCtrlMem } {
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
+        scope {
+            let srv = fork {
+                provide { TestTranscriber(true) } {
+                    loopback_run_server(fix, TestLlmServerOpts { asr_enabled: true })
+                }
+            }
+            let result: Option<()> = try verify_snapshot_preview_scheduling(fix.port)
+            loopback_shutdown(fix)
+            std.tasks.Task.join_ok<()>(move srv)
+            assert result.is_some()
+        }
+    }
+}
+
 test "realtime upgrade requires an unambiguous transcription intent" {
     assert live_transcription_query(b"intent=transcription&model=whisper-1")
     assert !live_transcription_query(b"model=whisper-1")

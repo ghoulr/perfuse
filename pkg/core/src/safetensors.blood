@@ -543,12 +543,6 @@ priv fn parse_is_dflash2(text: str, path: str) -> bool fails { EngineError } {
     }
 }
 
-/// Checks whether `draft_dir/config.json` declares `DFlash2DraftModel` in `architectures`.
-pub fn is_dflash2_draft_dir(draft_dir: str) -> bool needs { std.sys.Fs } fails { EngineError } {
-    let path = std.path.join(draft_dir, "config.json")
-    parse_is_dflash2(read_json(path)?, path)?
-}
-
 priv fn parse_dflash2_config(text: str, path: str, target: ModelMeta) -> DFlash2Config fails { EngineError } {
     if target.qwen4.is_none() {
         fail EngineError.InvalidConfig { msg: "DFlash2 draft requires a Qwen4 target" }
@@ -674,14 +668,6 @@ priv fn parse_dflash2_config(text: str, path: str, target: ModelMeta) -> DFlash2
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed DFlash2 config.json: $path" }
         _ => ?
     }
-}
-
-/// Parses and validates a DFlash2 draft `config.json` against the target model metadata.
-pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config needs { std.sys.Fs } fails { EngineError } {
-    if target.qwen4.is_none() {
-        fail EngineError.InvalidConfig { msg: "DFlash2 draft requires a Qwen4 target" }
-    }
-    parse_dflash2_config(read_json(path)?, path, target)?
 }
 
 priv fn load_draft_dir(

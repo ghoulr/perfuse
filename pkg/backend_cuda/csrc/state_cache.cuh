@@ -32,48 +32,14 @@ constexpr int32_t CKPT_STATUS_READY_HOST = 2;
 constexpr int32_t CKPT_STATUS_FAILED     = 3;
 
 struct CheckpointLayout {
-    size_t gdn_rec_bytes = 0;
-    size_t gdn_conv_bytes = 0;
-    int num_gdn_layers = 0;
-    size_t ple_conv_bytes = 0;
-    size_t qsa_raw_k_bytes = 0;
-    int num_full_layers = 0;
-    size_t mtp_carry_bytes = 0;
-    size_t mtp_qsa_raw_k_bytes = 0;
-    size_t draft_mask_bytes = 0;
-    size_t draft_scores_bytes = 0;
-    size_t draft_active_bytes = 0;
-    size_t penalty_prompt_seen_bytes = 0;
     size_t total_bytes = 0;
     uint64_t layout_hash = 0;
 
     static size_t align16(size_t n) { return (n + 15u) & ~static_cast<size_t>(15u); }
 
-    void finalize() {
-        size_t off = 0;
-        for (int g = 0; g < num_gdn_layers; ++g) {
-            off += align16(gdn_rec_bytes);
-            off += align16(gdn_conv_bytes);
-        }
-        if (ple_conv_bytes) off += align16(ple_conv_bytes);
-        for (int f = 0; f < num_full_layers; ++f) {
-            if (qsa_raw_k_bytes) off += align16(qsa_raw_k_bytes);
-        }
-        if (mtp_carry_bytes) off += align16(mtp_carry_bytes);
-        if (mtp_qsa_raw_k_bytes) off += align16(mtp_qsa_raw_k_bytes);
-        if (draft_mask_bytes) {
-            off += align16(draft_mask_bytes);
-            off += align16(draft_scores_bytes);
-            off += align16(draft_active_bytes);
-        }
-        if (penalty_prompt_seen_bytes) off += align16(penalty_prompt_seen_bytes);
-        total_bytes = off;
-        uint64_t h = splitmix64(static_cast<uint64_t>(total_bytes) ^ (static_cast<uint64_t>(num_gdn_layers) << 40));
-        h ^= splitmix64(gdn_rec_bytes ^ (gdn_conv_bytes << 24));
-        h ^= splitmix64(ple_conv_bytes ^ (qsa_raw_k_bytes << 16) ^ (static_cast<uint64_t>(num_full_layers) << 48));
-        h ^= splitmix64(mtp_carry_bytes ^ (mtp_qsa_raw_k_bytes << 20) ^ (draft_mask_bytes << 40));
-        h ^= splitmix64(penalty_prompt_seen_bytes ^ 0x9E3779B97F4A7C15ULL);
-        layout_hash = h;
+    void append(size_t bytes) {
+        total_bytes += align16(bytes);
+        layout_hash = splitmix64(layout_hash ^ bytes);
     }
 };
 

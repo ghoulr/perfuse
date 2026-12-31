@@ -92,7 +92,7 @@ python3 -I benchmarks/test_verify.py
 
 ## 同时提交一批任务
 
-使用 [batch](../app/bench/src/batch.blood) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求调用项目的 Draft 2020-12 校验器。每条请求需指定输出上限，单批最多 64 路，批次摘要覆盖原始 JSONL 文件。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。
+使用 [batch](../app/bench/src/batch.blood) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求调用项目的 Draft 2020-12 校验器并启用 `format` 断言，与服务端约束解码口径一致。每条请求需指定输出上限，单批最多 64 路，批次摘要覆盖原始 JSONL 文件。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。
 
 ```sh
 build/perfuse-bench batch requests.jsonl \
@@ -209,7 +209,7 @@ build/perfuse-bench solo \
   --thinking-mode off --output /tmp/perfuse-solo.json
 ```
 
-用 `--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题，`--cases short_chat,code_gen` 选择子集。`solo` 和 `long` 可使用 `--endpoint completions`、`--thinking-mode on|off|omit`、`--cache-prompt true|false|omit` 和 `--extra-body`。默认温度 0、top-p 1、种子 42、关闭思考。报告只保存摘要和指标。TTFT 从发送到首个正文或思考片段，`decode_tok_s` 使用首字后的输出，`itl_p95_ms` 为非空片段的间隔 P95。确定性可对照各轮 `output_sha256`。可选 `--record-resources`（或 `--record-vram`）在 Linux 上通过 `nvidia-smi` 和 `/proc/meminfo` 采集整卡显存和主机可用内存，写入 `<output>.resources.json`。默认 GPU 0，每 500 ms 采样，可用 `--gpu-index` 和 `--sample-ms` 调整。该选项只观测客户端所在机器，采样间隔内的瞬时峰值可能遗漏。
+用 `--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题，`--cases short_chat,code_gen` 选择子集。`solo` 和 `long` 可使用 `--endpoint completions`、`--thinking-mode on|off|omit`、`--cache-prompt true|false|omit` 和 `--extra-body`。默认温度 0、top-p 1、种子 42、关闭思考。报告只保存摘要和指标。TTFT 从发送到首个正文或思考片段，`decode_tok_s` 使用首字后的输出，`itl_p95_ms` 为非空片段的间隔 P95。确定性可对照各轮 `output_sha256`（对 `[reasoning, content]` JSON 数组计算 SHA-256 以保留字段边界；与旧版拼接摘要不兼容，跨版本比较 `output_sha256` 或 `compare_sse.py` 的 `Same output` 需使用新版重跑基线）。可选 `--record-resources`（或 `--record-vram`）在 Linux 上通过 `nvidia-smi` 和 `/proc/meminfo` 采集整卡显存和主机可用内存，写入 `<output>.resources.json`。默认 GPU 0，每 500 ms 采样，可用 `--gpu-index` 和 `--sample-ms` 调整。该选项只观测客户端所在机器，采样间隔内的瞬时峰值可能遗漏。
 
 ### 长上下文并发
 

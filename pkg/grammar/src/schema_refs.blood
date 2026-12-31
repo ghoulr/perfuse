@@ -312,6 +312,10 @@ priv fn SchemaScope.at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
     next
 }
 
+priv fn scope_at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
+    s.at(id)
+}
+
 priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { Error }
     ensures { id => id < r.resources.len() }
 {
