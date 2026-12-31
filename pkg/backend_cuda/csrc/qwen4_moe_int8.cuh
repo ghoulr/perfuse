@@ -67,76 +67,41 @@ __global__ void moe_int8_suh_rms_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
-__device__ __forceinline__ void moe_int8_mma_m16n8k32(
-    int32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1
-) {
 #if defined(__HIP_PLATFORM_AMD__)
-    using int8x16 = int8_t __attribute__((ext_vector_type(16)));
-    using int32x8 = int32_t __attribute__((ext_vector_type(8)));
+using moe_int8_i8x16 = int8_t __attribute__((ext_vector_type(16)));
+using moe_int8_i32x8 = int32_t __attribute__((ext_vector_type(8)));
 
-    const int lane = static_cast<int>(threadIdx.x & 31u);
+// Pack two 16x8x16 decoded weight halves (cols 0..7 and 8..15) into one
+// native RDNA3 wave32 16x16x16 WMMA B fragment (lane l holds col l&15, k=0..15).
+__device__ __forceinline__ moe_int8_i8x16 moe_int8_pack_b16_amd(
+    uint32_t b0, uint32_t b1, int lane
+) {
     const int r16 = lane & 15;
     const int base_grp = r16 & 7;
-    const bool hi_row = (r16 >= 8);
-
-    uint32_t a0_w[4], a1_w[4], b0_w[4] = {}, b1_w[4] = {};
+    const bool hi_col = (r16 >= 8);
+    uint32_t bw[4];
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
         const int src = base_grp * 4 + t;
-        const uint32_t lo0 = __shfl(a[0], src, 32);
-        const uint32_t lo1 = __shfl(a[1], src, 32);
-        const uint32_t hi0 = __shfl(a[2], src, 32);
-        const uint32_t hi1 = __shfl(a[3], src, 32);
-        a0_w[t] = hi_row ? lo1 : lo0;
-        a1_w[t] = hi_row ? hi1 : hi0;
-        const uint32_t vb0 = __shfl(b0, src, 32);
-        const uint32_t vb1 = __shfl(b1, src, 32);
-        if (r16 < 8) {
-            b0_w[t] = vb0;
-            b1_w[t] = vb1;
-        }
+        const uint32_t v0 = __shfl(b0, src, 32);
+        const uint32_t v1 = __shfl(b1, src, 32);
+        bw[t] = hi_col ? v1 : v0;
     }
-
-    int8x16 a0_frag, a1_frag, b0_frag, b1_frag;
-    __builtin_memcpy(&a0_frag, a0_w, sizeof(a0_frag));
-    __builtin_memcpy(&a1_frag, a1_w, sizeof(a1_frag));
-    __builtin_memcpy(&b0_frag, b0_w, sizeof(b0_frag));
-    __builtin_memcpy(&b1_frag, b1_w, sizeof(b1_frag));
-
-    int32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
-    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0_frag, true, b0_frag, acc, false);
-    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1_frag, true, b1_frag, acc, false);
-
-    const int grp = lane >> 2;
-    const int tid = lane & 3;
-    const int col0 = 2 * tid;
-    const int col1 = col0 + 1;
-    const int half_sel = (grp & 1) * 16;
-    const int idx_lo = grp >> 1;
-    const int idx_hi = (grp + 8) >> 1;
-
-    int32_t s_lo0 = 0, s_lo1 = 0, s_hi0 = 0, s_hi1 = 0;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int32_t v_lo0 = __shfl(acc[k], half_sel + col0, 32);
-        const int32_t v_lo1 = __shfl(acc[k], half_sel + col1, 32);
-        const int32_t v_hi0 = __shfl(acc[k + 4], half_sel + col0, 32);
-        const int32_t v_hi1 = __shfl(acc[k + 4], half_sel + col1, 32);
-        if (idx_lo == k) { s_lo0 = v_lo0; s_lo1 = v_lo1; }
-        if (idx_hi == k + 4) { s_hi0 = v_hi0; s_hi1 = v_hi1; }
-    }
-    d[0] += s_lo0;
-    d[1] += s_lo1;
-    d[2] += s_hi0;
-    d[3] += s_hi1;
+    moe_int8_i8x16 frag;
+    __builtin_memcpy(&frag, bw, sizeof(frag));
+    return frag;
+}
 #else
+__device__ __forceinline__ void moe_int8_mma_m16n8k32(
+    int32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1
+) {
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#endif
 }
+#endif
 
 // Bits 8..15, read as signed, give round((sum(product bytes) - 510.2683) / 4).
 // The bias includes 128 for rounding before the shift.
@@ -162,7 +127,13 @@ __device__ __forceinline__ uint32_t moe_int8_bfe16(uint32_t x, uint32_t pos) {
 }
 
 __device__ __forceinline__ uint32_t moe_int8_pack4_r(int32_t r0, int32_t r1, int32_t r2, int32_t r3) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t p01 = __builtin_amdgcn_perm(static_cast<uint32_t>(r1), static_cast<uint32_t>(r0), 0x00000501u);
+    const uint32_t p23 = __builtin_amdgcn_perm(static_cast<uint32_t>(r3), static_cast<uint32_t>(r2), 0x00000501u);
+    return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
+#else
     return __byte_perm(__byte_perm(r0, r1, 0x0051u), __byte_perm(r2, r3, 0x0051u), 0x5410u);
+#endif
 }
 
 template<int Rate2>
@@ -294,8 +265,10 @@ __global__ void moe_grouped_gate_up_int8_kernel(
     const int lane = threadIdx.x & 31;
     const int is_up = (wid >= HALF_WARPS) ? 1 : 0;
     const int w_local = is_up ? (wid - HALF_WARPS) : wid;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int tid = lane & 3;
+#endif
 
     __shared__ int32_t s_tok[BM];
     __shared__ int32_t s_meta[3];
@@ -351,9 +324,14 @@ __global__ void moe_grouped_gate_up_int8_kernel(
     const int n_tile_base = w_local * NT;
     const size_t k_stride = static_cast<size_t>(cols) * STEP;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    moe_int8_i32x8 acc_w[2][NT] = {};
+    const int r16 = lane & 15;
+#else
     int32_t sum[2][NT][2][4] = {};
     const int ldm_row0 = lane & 15;
     const int ldm_col0 = (lane >> 4) * 16;
+#endif
     struct alignas(8) Half4 { __half2 lo, hi; };
 
     auto run_k_loop = [&] __attribute__((always_inline)) (auto mt_tag, auto cs_tag) {
@@ -405,6 +383,60 @@ __global__ void moe_grouped_gate_up_int8_kernel(
         }
         __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+        uint32_t w_cur[NT];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            w_cur[n] = load_w(tile_ptr + n * STEP);
+        }
+
+        #pragma unroll 1
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const int cur = kb & 1;
+            const bool more = (kb + 1) < k_blocks;
+            Half4 sg = {}, su = {}, xp = {};
+            if (more) {
+                sg = load_pack(suh_g, kb + 1);
+                su = load_pack(suh_u, kb + 1);
+                xp = load_x(my_tok[0], kb + 1);
+            }
+
+            #pragma unroll 1
+            for (int ks = 0; ks < 8; ++ks) {
+                const bool has_next = (ks < 7) || more;
+                if (has_next) tile_ptr += k_stride;
+                moe_int8_i8x16 a_frag[MT];
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    a_frag[m] = *reinterpret_cast<const moe_int8_i8x16*>(
+                        &smem.a[cur][is_up][m * 16 + r16][ks * 16]);
+                }
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b0, b1;
+                    moe_int8_decode_mul1<Rate2>(w_cur[n], lane, b0, b1);
+                    if (has_next) w_cur[n] = load_w(tile_ptr + n * STEP);
+                    const moe_int8_i8x16 b_frag = moe_int8_pack_b16_amd(b0, b1, lane);
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                            true, a_frag[m], true, b_frag, acc_w[m][n], false);
+                    }
+                }
+                if constexpr (NROWS_W == 1) {
+                    if (more && ks == 0) xform_one(cur ^ 1, wid, my_tok[0], xp, sg, su);
+                } else {
+                    if (more && (ks == 0 || ks == 4)) {
+                        int i = ks >> 2;
+                        auto row = xp;
+                        if (i == 0) xp = load_x(my_tok[1], kb + 1);
+                        xform_one(cur ^ 1, wid + i * TOTAL_WARPS, my_tok[i], row, sg, su);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#else
         uint32_t w_lo[NT], w_hi[NT];
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
@@ -460,22 +492,30 @@ __global__ void moe_grouped_gate_up_int8_kernel(
             }
             __syncthreads();
         }
+#endif
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (has_m1) run_k_loop(std::integral_constant<int, 2>{}, std::false_type{});
+    else        run_k_loop(std::integral_constant<int, 1>{}, std::false_type{});
+#else
     auto disp = [&] __attribute__((always_inline)) (auto cs_tag) {
         if (has_m1) run_k_loop(std::integral_constant<int, 2>{}, cs_tag);
         else        run_k_loop(std::integral_constant<int, 1>{}, cs_tag);
     };
     if (tile_id >= num_tiles[1]) disp(std::true_type{});
     else disp(std::false_type{});
+#endif
 
     const int ee = s_meta[0], rs = s_meta[1], rc = s_meta[2];
     #pragma unroll
     for (int mh = 0; mh < 2; ++mh) {
         if (mh == 1 && !has_m1) break;
         if (mh > 0) __syncthreads();
+#if !defined(__HIP_PLATFORM_AMD__)
         float sc0 = s_out_sc[is_up][mh * 16 + group];
         float sc1 = s_out_sc[is_up][mh * 16 + group + 8];
+#endif
         float my_vd[NB_CTA][4];
         #pragma unroll
         for (int nb = 0; nb < NB_CTA; ++nb) {
@@ -485,6 +525,16 @@ __global__ void moe_grouped_gate_up_int8_kernel(
             for (int n = 0; n < NT; ++n) {
                 const int local_n_tile = w_local * NT + n;
                 if (local_n_tile >= nb_tile_lo && local_n_tile < nb_tile_hi) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    const int col = (local_n_tile - nb_tile_lo) * 16 + r16;
+                    const int row_par = lane >> 4;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int r = i * 2 + row_par;
+                        smem.c[is_up][r][col] =
+                            float(acc_w[mh][n][i]) * s_out_sc[is_up][mh * 16 + r];
+                    }
+#else
                     const int cb = (local_n_tile - nb_tile_lo) * 16 + tid * 2;
                     *reinterpret_cast<float2*>(&smem.c[is_up][group][cb]) =
                         make_float2(float(sum[mh][n][0][0]) * sc0, float(sum[mh][n][0][1]) * sc0);
@@ -494,6 +544,7 @@ __global__ void moe_grouped_gate_up_int8_kernel(
                         make_float2(float(sum[mh][n][1][0]) * sc0, float(sum[mh][n][1][1]) * sc0);
                     *reinterpret_cast<float2*>(&smem.c[is_up][group + 8][cb + 8]) =
                         make_float2(float(sum[mh][n][1][2]) * sc1, float(sum[mh][n][1][3]) * sc1);
+#endif
                 }
             }
             __syncthreads();
@@ -569,7 +620,9 @@ __global__ void moe_grouped_down_int8_kernel(
 #else
     const int tile_id = blockIdx.y;
     if (tile_id >= num_tiles[0]) return;
+#if !defined(__HIP_PLATFORM_AMD__)
     const bool use_cs = (tile_id >= num_tiles[1]);
+#endif
 
     constexpr int BM = 32, NB_CTA = 2, TOTAL_WARPS = 8, NT = 2;
     constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 4 * Rate2;
@@ -578,8 +631,10 @@ __global__ void moe_grouped_down_int8_kernel(
     const int n_block_base = n_block_offset + n_block_local_base;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int tid = lane & 3;
+#endif
 
     const int e = tile_expert[tile_id];
     const int row_start = tile_start[tile_id];
@@ -598,9 +653,14 @@ __global__ void moe_grouped_down_int8_kernel(
     const size_t k_stride = static_cast<size_t>(cols) * STEP;
     const int i_blocks = I >> 7;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    moe_int8_i32x8 acc_w[2][NT] = {};
+    const int r16 = lane & 15;
+#else
     int32_t acc[2][NT][2][4] = {};
     const int ldm_row0 = lane & 15;
     const int ldm_col0 = (lane >> 4) * 16;
+#endif
 
     auto run_k_loop = [&] __attribute__((always_inline)) (auto mt_tag, auto cs_tag) {
         constexpr int MT = decltype(mt_tag)::value;
@@ -634,6 +694,45 @@ __global__ void moe_grouped_down_int8_kernel(
         __syncthreads();
 
         const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_sub4_word<Rate2>(lane);
+#if defined(__HIP_PLATFORM_AMD__)
+        uint32_t w_cur[NT];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            w_cur[n] = load_w(tile_ptr + n * STEP);
+        }
+
+        #pragma unroll 1
+        for (int kb = 0; kb < i_blocks; ++kb) {
+            const int cur = kb & 1;
+            const bool more = (kb + 1) < i_blocks;
+            if (more) load_a_stage(cur ^ 1, kb + 1);
+
+            #pragma unroll 1
+            for (int ks = 0; ks < 8; ++ks) {
+                const bool has_next = (ks < 7) || more;
+                if (has_next) tile_ptr += k_stride;
+                moe_int8_i8x16 a_frag[MT];
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    a_frag[m] = *reinterpret_cast<const moe_int8_i8x16*>(
+                        &smem.a[cur][m * 16 + r16][ks * 16]);
+                }
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b0, b1;
+                    moe_int8_decode_mul1<Rate2>(w_cur[n], lane, b0, b1);
+                    if (has_next) w_cur[n] = load_w(tile_ptr + n * STEP);
+                    const moe_int8_i8x16 b_frag = moe_int8_pack_b16_amd(b0, b1, lane);
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                            true, a_frag[m], true, b_frag, acc_w[m][n], false);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#else
         uint32_t w_lo[NT], w_hi[NT];
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
@@ -674,8 +773,13 @@ __global__ void moe_grouped_down_int8_kernel(
             }
             __syncthreads();
         }
+#endif
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (has_m1) run_k_loop(std::integral_constant<int, 2>{}, std::false_type{});
+    else        run_k_loop(std::integral_constant<int, 1>{}, std::false_type{});
+#else
     if (use_cs) {
         if (has_m1) run_k_loop(std::integral_constant<int, 2>{}, std::true_type{});
         else        run_k_loop(std::integral_constant<int, 1>{}, std::true_type{});
@@ -683,6 +787,7 @@ __global__ void moe_grouped_down_int8_kernel(
         if (has_m1) run_k_loop(std::integral_constant<int, 2>{}, std::false_type{});
         else        run_k_loop(std::integral_constant<int, 1>{}, std::false_type{});
     }
+#endif
 
     #pragma unroll
     for (int nb = 0; nb < NB_CTA; ++nb) {
@@ -695,13 +800,24 @@ __global__ void moe_grouped_down_int8_kernel(
         for (int mh = 0; mh < 2; ++mh) {
             if (mh == 1 && !has_m1) break;
             if (nb > 0 || mh > 0) __syncthreads();
+#if !defined(__HIP_PLATFORM_AMD__)
             float sc0 = s_scale[mh * 16 + group];
             float sc1 = s_scale[mh * 16 + group + 8];
+#endif
 
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 const int local_n_tile = wid * NT + n;
                 if (local_n_tile >= nb_tile_lo && local_n_tile < nb_tile_hi) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    const int col = (local_n_tile - nb_tile_lo) * 16 + r16;
+                    const int row_par = lane >> 4;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int r = i * 2 + row_par;
+                        smem.c[r][col] = float(acc_w[mh][n][i]) * s_scale[mh * 16 + r];
+                    }
+#else
                     const int cb = (local_n_tile - nb_tile_lo) * 16 + tid * 2;
                     *reinterpret_cast<float2*>(&smem.c[group][cb]) =
                         make_float2(float(acc[mh][n][0][0]) * sc0, float(acc[mh][n][0][1]) * sc0);
@@ -711,6 +827,7 @@ __global__ void moe_grouped_down_int8_kernel(
                         make_float2(float(acc[mh][n][1][0]) * sc0, float(acc[mh][n][1][1]) * sc0);
                     *reinterpret_cast<float2*>(&smem.c[group + 8][cb + 8]) =
                         make_float2(float(acc[mh][n][1][2]) * sc1, float(acc[mh][n][1][3]) * sc1);
+#endif
                 }
             }
             __syncthreads();
