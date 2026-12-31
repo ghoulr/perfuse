@@ -161,7 +161,18 @@ __device__ __forceinline__ void had128(float (&v)[4], int lane) {
     for (int bit = 1; bit < 32; bit <<= 1) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(__HIP_PLATFORM_AMD__)
+            uint32_t u = __float_as_uint(v[i]);
+            uint32_t r;
+            if (bit == 1)      r = __builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true);
+            else if (bit == 2) r = __builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true);
+            else if (bit == 4) r = __builtin_amdgcn_ds_swizzle(u, (0x04 << 10) | 0x1f);
+            else if (bit == 8) r = __builtin_amdgcn_ds_swizzle(u, (0x08 << 10) | 0x1f);
+            else               r = __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+            float other = __uint_as_float(r);
+#else
             float other = __shfl_xor_sync(0xffffffff, v[i], bit);
+#endif
             v[i] = (lane & bit) ? other - v[i] : v[i] + other;
         }
     }
@@ -373,6 +384,7 @@ __device__ __forceinline__ void transform_to_smem(const fp16* __restrict__ x_row
     *reinterpret_cast<Pack<fp16>*>(dst + lane * 4) = result;
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 // Fully fused single-kernel projection for small row counts (1..8) on single-part
 // 5/6-bit mul1 matrices when outputs/128 saturates SMs without cross-block split-K.
 template<int Rate, int Book, bool Single, class Output>
@@ -410,11 +422,7 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
         }
         __syncthreads();
         const fp16* sx = smem.x[slot][r_idx];
-#if defined(__HIP_PLATFORM_AMD__)
-        #pragma unroll 1
-#else
         #pragma unroll 2
-#endif
         for (int j = 0; j < 8; ++j) {
             const int k = k128 * 8 + j;
             const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
@@ -459,6 +467,7 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
         *out = result;
     }
 }
+#endif // !defined(__HIP_PLATFORM_AMD__)
 
 // Compact 3-word register-window decoder for 5-bit (rate2=10) and 6-bit (rate2=12)
 // mul1 tiles. Cuts global loads from 8 to 3 per tile and packs HFMA2 across pairs.
@@ -671,6 +680,132 @@ __device__ __forceinline__ void decode_mul1_dense_smem(
     else decode_raw3<Rate>(load_smem_raw3<Rate>(smem_tile, lane), lane, b);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Fully fused single-kernel projection for small row counts (1..8) on AMD wave32 WMMA.
+// Uses the compact 3-word mul1 decoder for 5/6-bit (and 1-word warp decoder for 4-bit)
+// with native 16x16x16 WMMA instead of 2x emulated m16n8k16.
+template<int Rate, int Book, bool Single, class Output>
+__global__ __launch_bounds__(128, Single ? 6 : 8)
+void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ suh,
+                          const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
+                          Output* __restrict__ dst, int rows, int inputs, int outputs, int stride,
+                          bool residual) {
+    constexpr int WN = 4;
+    constexpr int NT = 2;
+    constexpr int MAX_R = Single ? 1 : 8;
+    constexpr int SX_STRIDE = Single ? 128 : 136;
+    constexpr int SOUT_STRIDE = Single ? 128 : 144;
+    constexpr int step = 4 * Rate;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int block_col128 = blockIdx.x;
+    const int first_col = block_col128 * 8 + warp_id * NT;
+    const int cols = outputs >> 4;
+    const int r_idx = Single ? 0 : min(lane & 15, rows - 1);
+
+    alignas(16) __shared__ union {
+        fp16 x[2][MAX_R][SX_STRIDE];
+        float out[MAX_R][SOUT_STRIDE];
+    } smem;
+
+    const int num_k128 = inputs >> 7;
+    qwen4::amd_wmma::F32x8 sum_w[NT] = {};
+
+    #pragma unroll 1
+    for (int k128 = 0; k128 < num_k128; ++k128) {
+        const int slot = k128 & 1;
+        for (int r = warp_id; r < (Single ? 1 : rows); r += WN) {
+            transform_to_smem(x + size_t(r) * inputs + k128 * 128,
+                              suh + k128 * 128, smem.x[slot][r], lane);
+        }
+        __syncthreads();
+        const fp16* sx = smem.x[slot][r_idx];
+        if constexpr (Book == 2 && (Rate == 10 || Rate == 12)) {
+            RawWords3 pre[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                pre[n] = load_raw3<Rate>(trellis + (size_t(k128 * 8) * cols + first_col + n) * step, lane);
+            }
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16_32b(sx + j * 16);
+                RawWords3 cur[NT];
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) cur[n] = pre[n];
+                if (j < 7) {
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        pre[n] = load_raw3<Rate>(trellis + (size_t(k128 * 8 + j + 1) * cols + first_col + n) * step, lane);
+                    }
+                }
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b[4];
+                    decode_raw3<Rate>(cur[n], lane, b);
+                    const qwen4::amd_wmma::F16x16 b_frag =
+                        qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                    sum_w[n] = qwen4::amd_wmma::mma_exact(a_frag, b_frag, sum_w[n]);
+                }
+            }
+        } else {
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                const int k = k128 * 8 + j;
+                const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16_32b(sx + j * 16);
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b[4];
+                    const auto* tile = trellis + (size_t(k) * cols + first_col + n) * step;
+                    if constexpr (Book == 2 && Rate == 8) decode_mul1_dense_gmem<8>(tile, lane, b);
+                    else fragment<Rate, Book>(tile, lane, Rate, Book, b);
+                    const qwen4::amd_wmma::F16x16 b_frag =
+                        qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                    sum_w[n] = qwen4::amd_wmma::mma_exact(a_frag, b_frag, sum_w[n]);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    const int col_off = qwen4::amd_wmma::acc_col(lane);
+    if constexpr (Single) {
+        if (lane < 16) {
+            float* row_out = smem.out[0] + warp_id * NT * 16 + col_off;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) row_out[n * 16] = sum_w[n][0];
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r_out = qwen4::amd_wmma::acc_row(lane, i);
+            if (r_out < rows) {
+                float* row_out = smem.out[r_out] + warp_id * NT * 16 + col_off;
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) row_out[n * 16] = sum_w[n][i];
+            }
+        }
+    }
+    __syncthreads();
+
+    const int out_col = block_col128 * 128 + lane * 4;
+    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
+    for (int r = warp_id; r < (Single ? 1 : rows); r += WN) {
+        auto p = *reinterpret_cast<const float4*>(smem.out[r] + lane * 4);
+        float v[4] = {p.x, p.y, p.z, p.w};
+        had128(v, lane);
+        auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(r) * stride + out_col);
+        Pack<Output> result;
+        if (residual) result = *out;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float val = v[i] * float(w.v[i]);
+            result.v[i] = Output(residual ? float(result.v[i]) + val : val);
+        }
+        *out = result;
+    }
+}
+#endif // defined(__HIP_PLATFORM_AMD__)
+
 // Each compute stream owns its scratch and one padded counter per output group.
 // The last CTA resets its counter before the next projection on that stream.
 struct alignas(128) SplitkCounter {
@@ -717,9 +852,31 @@ __device__ __forceinline__ void store_release_u32(uint32_t* addr, uint32_t val) 
 template<int Splits, bool Coherent = true>
 __device__ __forceinline__ void reduce_ordered_f4(const float* __restrict__ base, int count,
                                                   float (&v)[4]) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Cap batch size on AMD to keep Splits=16/32 reductions from inflating VGPR count.
+    constexpr int Group = (Splits && Splits <= 8) ? Splits : 8;
+#else
     constexpr int Group = Splits ? Splits : 8;
+#endif
     int s = 0;
     const int end = Splits ? Splits : count;
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (Splits > 0 && Splits <= 8) {
+        float4 values[Splits];
+        #pragma unroll
+        for (int j = 0; j < Splits; ++j) {
+            const float4* p = reinterpret_cast<const float4*>(base + j * 128);
+            values[j] = Coherent ? __ldcg(p) : __ldg(p);
+        }
+        #pragma unroll
+        for (int j = 0; j < Splits; ++j) {
+            v[0] += values[j].x; v[1] += values[j].y;
+            v[2] += values[j].z; v[3] += values[j].w;
+        }
+        return;
+    }
+    #pragma unroll 1
+#endif
     for (; s + Group <= end; s += Group) {
         float4 values[Group];
         #pragma unroll
@@ -811,6 +968,51 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, Product product, i
         size_t tile = (size_t(first + j) * gridDim.x + blockIdx.x) * 8 + warp;
         words[j] = __ldg(w.trellis + tile * 32 + lane);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    const int r = Single ? 0 : min(lane & 15, active - 1);
+    constexpr int SX_STRIDE = Single ? 128 : 136;
+    alignas(16) __shared__ fp16 sx[Single ? 1 : 8][SX_STRIDE];
+    const fp16* data;
+    if constexpr (Stack) {
+        data = x + size_t(first_row + r) * inputs + first * 16;
+    } else {
+        const int k128 = (first >> 3) * 128;
+        if (warp < active) {
+            transform_to_smem(x + size_t(warp) * inputs + k128, w.suh + k128, sx[warp], lane);
+        }
+        __syncthreads();
+        data = sx[r] + (first & 7) * 16;
+    }
+    qwen4::amd_wmma::F32x8 sum_w = {};
+    constexpr int TILE_UNROLL = (Tiles <= 4) ? Tiles : 2;
+    #pragma unroll TILE_UNROLL
+    for (int j = 0; j < Tiles; ++j) {
+        const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16_32b(data + j * 16);
+        uint32_t b[4];
+        decode_mul1_sub4_warp<8>(words[j], lane, b);
+        const qwen4::amd_wmma::F16x16 b_frag =
+            qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+        sum_w = qwen4::amd_wmma::mma_exact(a_frag, b_frag, sum_w);
+    }
+    const int col_off = qwen4::amd_wmma::acc_col(lane);
+    if constexpr (Single) {
+        if (lane < 16) {
+            const size_t group = size_t(blockIdx.x) * total + first_row;
+            float* out = w.partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col_off;
+            *out = sum_w[0];
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = qwen4::amd_wmma::acc_row(lane, i);
+            if (row < active) {
+                const size_t group = size_t(blockIdx.x) * total + first_row + row;
+                float* out = w.partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col_off;
+                *out = sum_w[i];
+            }
+        }
+    }
+#else
     const int row = lane >> 2;
     const int col = (lane & 3) * 2;
     const int r = min(row, active - 1);
@@ -841,6 +1043,7 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, Product product, i
         *reinterpret_cast<float2*>(out) = make_float2(lo[0], lo[1]);
         *reinterpret_cast<float2*>(out + 8) = make_float2(hi[0], hi[1]);
     }
+#endif
 }
 
 // Transform and project 1..8 rows of a single-part 5/6-bit mul1 matrix.
@@ -862,13 +1065,19 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
     constexpr int COLS_PER_BLK = WN * NT * 16;
     constexpr int BX_PER_128 = 128 / COLS_PER_BLK;
     constexpr int WARPS = WN * WK;
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int SX_STRIDE = Single ? 128 : 136;
+#else
     constexpr int SX_STRIDE = (!Single && WK > 1) ? 136 : 128;
+#endif
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wn = (WN == 1) ? 0 : (warp_id % WN);
     const int wk = (WK == 1) ? 0 : (warp_id / WN);
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int first_col = (blockIdx.x * WN + wn) * NT;
     const int cols = outputs >> 4;
 
@@ -877,10 +1086,18 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
     const int num_k128 = inputs >> 7;
     const int k_first = KBlocks ? KBlocks * int(blockIdx.z) : (num_k128 * int(blockIdx.z)) / int(gridDim.z);
     const int k_last = KBlocks ? k_first + KBlocks : (num_k128 * int(blockIdx.z + 1)) / int(gridDim.z);
+#if defined(__HIP_PLATFORM_AMD__)
+    const int r_idx = Single ? 0 : min(lane & 15, rows - 1);
+#else
     const int r_idx = Single ? 0 : min(lane >> 2, rows - 1);
+#endif
     const int active_rows = Single ? 1 : rows;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[NT] = {};
+#else
     float sum[NT][2][4] = {};
+#endif
 
     auto preload_k = [&](int k_tile, RawWords3 (&out)[NT]) __attribute__((always_inline)) {
         #pragma unroll
@@ -890,6 +1107,21 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
     };
     auto mma_step = [&](const fp16* sx, int j, bool has_next, int next_k,
                         RawWords3 (&pre)[NT]) __attribute__((always_inline)) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16_32b(sx + j * 16);
+        RawWords3 cur[NT];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) cur[n] = pre[n];
+        if (has_next) preload_k(next_k, pre);
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            uint32_t b[4];
+            decode_raw3<Rate>(cur[n], lane, b);
+            const qwen4::amd_wmma::F16x16 b_frag =
+                qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+            sum_w[n] = qwen4::amd_wmma::mma_exact(a_frag, b_frag, sum_w[n]);
+        }
+#else
         const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
         uint32_t a[4] = {p[0], p[0], p[4], p[4]};
         RawWords3 cur[NT];
@@ -903,6 +1135,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
             mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
             mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
         }
+#endif
     };
 
     auto transform_pair = [&] {
@@ -956,8 +1189,8 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
         transform_pair();
         __syncthreads();
 #if defined(__HIP_PLATFORM_AMD__)
-        // Bound unrolling on AMD WMMA emulation to prevent VGPR spilling across 16 K-tiles.
-        #pragma unroll 2
+        // Keep KBlocks==2 loop rolled on AMD to stay <= 96 VGPRs (max wave occupancy).
+        #pragma unroll 1
 #else
         #pragma unroll
 #endif
@@ -1010,6 +1243,80 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
 
     // With one warp along K the MMA accumulators are already the partials.
     // For WK > 1, warp wk == 0 keeps its own sum in registers and reads only wk = 1..WK-1.
+#if defined(__HIP_PLATFORM_AMD__)
+    const int col_off = qwen4::amd_wmma::acc_col(lane);
+    constexpr int SOUT_STRIDE = Single ? (WN * NT * 16) : (WN * NT * 16 + 16);
+    alignas(16) __shared__ float s_out[WK > 1 ? (WK - 1) : 1][MAX_R][SOUT_STRIDE];
+    if constexpr (WK > 1) {
+        if (wk > 0) {
+            if constexpr (Single) {
+                if (lane < 16) {
+                    float* dst_p = s_out[wk - 1][0] + wn * NT * 16 + col_off;
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) dst_p[n * 16] = sum_w[n][0];
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r_out = qwen4::amd_wmma::acc_row(lane, i);
+                    if (r_out < active_rows) {
+                        float* dst_p = s_out[wk - 1][r_out] + wn * NT * 16 + col_off;
+                        #pragma unroll
+                        for (int n = 0; n < NT; ++n) dst_p[n * 16] = sum_w[n][i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wk == 0) {
+        if constexpr (Single) {
+            if (lane < 16) {
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    float acc = 0.0f;
+                    acc += sum_w[n][0];
+                    if constexpr (WK > 1) {
+                        #pragma unroll
+                        for (int w = 0; w < WK - 1; ++w) {
+                            acc += s_out[w][0][wn * NT * 16 + n * 16 + col_off];
+                        }
+                    }
+                    const int out_c = (first_col + n) * 16 + col_off;
+                    const int g128 = out_c >> 7;
+                    const int local = out_c & 127;
+                    const size_t offset = (size_t(g128) * gridDim.z + blockIdx.z) * 128 + local;
+                    __stcg(partial + offset, acc);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r_out = qwen4::amd_wmma::acc_row(lane, i);
+                if (r_out < active_rows) {
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        float acc = 0.0f;
+                        acc += sum_w[n][i];
+                        if constexpr (WK > 1) {
+                            #pragma unroll
+                            for (int w = 0; w < WK - 1; ++w) {
+                                acc += s_out[w][r_out][wn * NT * 16 + n * 16 + col_off];
+                            }
+                        }
+                        const int out_c = (first_col + n) * 16 + col_off;
+                        const int g128 = out_c >> 7;
+                        const int local = out_c & 127;
+                        const size_t group = size_t(g128) * active_rows + r_out;
+                        const size_t offset = (group * gridDim.z + blockIdx.z) * 128 + local;
+                        __stcg(partial + offset, acc);
+                    }
+                }
+            }
+        }
+    }
+#else
     const int r_out = lane >> 2;
     const bool active = r_out < active_rows;
     constexpr int SOUT_STRIDE = Single ? (WN * NT * 16) : (WN * NT * 16 + 8);
@@ -1052,6 +1359,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
             __stcg(reinterpret_cast<float2*>(partial + offset + 8), acc1);
         }
     }
+#endif
     if constexpr (PartialOnly) return;
 
     __syncthreads();
