@@ -70,7 +70,9 @@ __device__ __forceinline__ void mtp_subset_head_mul1_body(
     const int lane = threadIdx.x & 31;
     const int wn = warp_id & 3;
     const int wk = warp_id >> 2;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int row = blockIdx.y;
 
     const fp16* x_row = x + static_cast<size_t>(row) * inputs;
@@ -92,6 +94,67 @@ __device__ __forceinline__ void mtp_subset_head_mul1_body(
     __syncthreads();
 
     const int k_tiles = inputs >> 4;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Native RDNA 3.5 wave32 16x16x16 WMMA path with software trellis prefetch.
+    // When WK == 1 (4 waves/CTA for high 40-CU occupancy), 4-chunk K accumulation
+    // preserves the exact WK == 4 FP32 reduction order bit-for-bit with zero extra LDS.
+    using RawTile = std::conditional_t<Rate == 8, uint32_t, exl3::RawWords3>;
+    auto load_tile = [&](int k_tile, int n) __attribute__((always_inline)) -> RawTile {
+        const auto* tile = trellis + (static_cast<size_t>(k_tile) * cols + first_col + n) * STEP;
+        if constexpr (Rate == 8) return __ldg(tile + lane);
+        else return exl3::load_raw3<Rate>(tile, lane);
+    };
+    const qwen4::amd_wmma::F32x8 zero_c = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int CHUNKS = (WK == 1) ? 4 : 1;
+    float total[NT] = {};
+
+    for (int ch = 0; ch < CHUNKS; ++ch) {
+        const int k_first = (WK == 1) ? ((k_tiles * ch) / 4) : ((k_tiles * wk) / WK);
+        const int k_last = (WK == 1) ? ((k_tiles * (ch + 1)) / 4) : ((k_tiles * (wk + 1)) / WK);
+        float sub[NT] = {};
+        if (k_first < k_last) {
+            RawTile pre[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) pre[n] = load_tile(k_first, n);
+            #pragma unroll 1
+            for (int k = k_first; k < k_last; ++k) {
+                const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16_32b(smem.x + k * 16);
+                RawTile cur[NT];
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) cur[n] = pre[n];
+                if (k + 1 < k_last) {
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) pre[n] = load_tile(k + 1, n);
+                }
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b[4];
+                    if constexpr (Rate == 8) exl3::decode_mul1_sub4_warp<8>(cur[n], lane, b);
+                    else exl3::decode_raw3<Rate>(cur[n], lane, b);
+                    const qwen4::amd_wmma::F16x16 b_frag =
+                        qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                    const qwen4::amd_wmma::F32x8 prod =
+                        __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, zero_c);
+                    float p0 = prod[0];
+                    asm volatile("" : "+v"(p0));
+                    sub[n] = __fadd_rn(sub[n], p0);
+                }
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) total[n] = __fadd_rn(total[n], sub[n]);
+    }
+
+    __syncthreads();
+    if (lane < 16) {
+        float* row_out = smem.out[wk] + wn * NT * 16 + lane;
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            row_out[n * 16] = total[n];
+        }
+    }
+    __syncthreads();
+#else
     const int k_first = (k_tiles * wk) / WK;
     const int k_last = (k_tiles * (wk + 1)) / WK;
 
@@ -119,6 +182,7 @@ __device__ __forceinline__ void mtp_subset_head_mul1_body(
         }
     }
     __syncthreads();
+#endif
 
     if (warp_id == 0) {
         float v[4] = {0.f, 0.f, 0.f, 0.f};
@@ -173,7 +237,11 @@ __device__ __forceinline__ void mtp_subset_head_mul1_body(
 // 128-column blocks, with fused block-level FP16 argmax (no logits write).
 // Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
 template<int Rate, int WK>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ __launch_bounds__(128 * WK, WK == 1 ? 8 : (WK == 4 ? 2 : 4))
+#else
 __global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
+#endif
 void mtp_subset_head_mul1_kernel(
     const fp16* __restrict__ x,
     const fp16* __restrict__ suh,
@@ -198,7 +266,11 @@ void mtp_subset_head_mul1_kernel(
 // for lossless stochastic (T > 0) or penalized speculative drafting.
 // Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
 template<int Rate, int WK>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ __launch_bounds__(128 * WK, WK == 1 ? 8 : (WK == 4 ? 2 : 4))
+#else
 __global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
+#endif
 void mtp_subset_head_mul1_logits_kernel(
     const fp16* __restrict__ x,
     const fp16* __restrict__ suh,
@@ -621,7 +693,11 @@ struct DraftHeadState {
             check_cuda(cudaGetLastError(), "fitq_subset_head_kernel");
         } else {
             exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
+#if defined(__HIP_PLATFORM_AMD__)
+                mtp_subset_head_mul1_kernel<decltype(rate_tag)::value, 1><<<dim3(M, num_rows), 128, 0, stream>>>(
+#else
                 mtp_subset_head_mul1_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
+#endif
                     hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
                     lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
                     view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M, view.single_seq_slot);
@@ -653,7 +729,11 @@ struct DraftHeadState {
             return;
         }
         exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
+#if defined(__HIP_PLATFORM_AMD__)
+            mtp_subset_head_mul1_logits_kernel<decltype(rate_tag)::value, 1><<<dim3(M, num_rows), 128, 0, stream>>>(
+#else
             mtp_subset_head_mul1_logits_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
+#endif
                 hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
                 lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
                 out_logits, inputs, lm_head.outputs, M, view.single_seq_slot);
