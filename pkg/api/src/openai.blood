@@ -41,6 +41,26 @@ pub struct GenerationDefaults {
 
 pub fn GenerationDefaults.standard() -> GenerationDefaults { GenerationDefaults {} }
 
+pub fn GenerationDefaults.from_config(config: str) -> GenerationDefaults fails { core.EngineError } {
+    let defaults = GenerationDefaults.standard()
+    if config.is_empty() { return defaults }
+    try {
+        let fields = scan_request_fields(config, "expected an object")?
+        defaults.sampling = parse_sampling_fields(config, fields, defaults.sampling)?
+        let cur = std.json.Cursor.new(config)
+        if !cur.bool_or("do_sample", true)? {
+            defaults.sampling.temperature = 0.0f32
+        }
+        if cur.opt_field("max_new_tokens")? is .Some(n) {
+            defaults.max_tokens = .Some(validate_u32_field(n.as_u64()?, "max_new_tokens")?)
+        }
+    } catch {
+        Error.BadRequest { msg } => fail core.EngineError.InvalidConfig { msg: "generation_config.json: $msg" }
+        _ => fail core.EngineError.InvalidConfig { msg: "malformed generation_config.json" }
+    }
+    defaults
+}
+
 pub fn GenerationDefaults.set_flag(mut defaults: GenerationDefaults, flag: str, value: str) fails { core.EngineError } {
     if flag == "--max-tokens" {
         defaults.max_tokens = .Some(cli.parse_u32_flag(value, flag)?)

@@ -70,6 +70,8 @@ build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b \
   --kv-cache-dtype int4 --kv-cache-tokens 8K --concurrent 2 --max-batched-tokens 256 --mtp 0
 ```
 
+Perfuse 自动采用这两份快照的采样配置（`temperature=1.0`、`top_k=20`、`top_p=0.95`）。实测 1.75 bpw 在 `top_k=0`、`top_p=1.0` 时，长回答可能逐渐混入无关的多语言片段。若出现这种情况，请检查启动日志和客户端是否覆盖了[默认生成参数](#默认生成参数)。
+
 在 RTX 5070 Ti 上按上述配置启动，1.75 和 2.75 bpw 快照加载后的整卡显存占用分别约为 8.7 和 12.9 GiB。将 `--mtp 0` 替换为 `--mtp 3` 或 `--draft-model "$DFLASH2_MODEL"` 启用投机解码。两种方式均可配合 `--vision --image-max-pixels 262144`。在 16 GiB 显卡上同时启用 2.75 bpw、视觉和投机解码时，实测处理请求后仅剩约 0.4 GiB 显存，提高图片分辨率或并发数前请检查余量。
 
 2.75 bpw 快照有 17 个分片，约 50.9 GiB。1.75 bpw 快照有 16 个分片，约 46.9 GiB。两者均包含约 38.2 GiB 的原始 BF16 Engram 表，通过主机文件映射按需读取行，建议放在本地 SSD。
@@ -94,7 +96,7 @@ Qwen4 支持两种无损投机解码方案（互斥，不可同时传入），`G
 - 单路历史片段匹配（支持单轮最多 31 个历史候选）与 CUDA Graph 加速；
 - 多路并发、前缀缓存以及带图请求在预填完成后的纯文本解码阶段。
 
-此外，非 Qwen4 目标模型（如 Qwen3-VL，需 CUDA 12.8+、128 维注意力头、BF16/EXL3 且未启用 `--fp8`）保留了 `--draft-model ngram` 与 `--draft-model DIR`（匹配 Qwen3-VL 目标的 EAGLE3 草稿目录）入口。该路径**仅在整批全部采用贪心采样（`temperature: 0`）**、无惩罚参数（`presence_penalty`/`frequency_penalty` 为 `0`、`repetition_penalty` 为 `1.0`）、无结构化输出掩码、纯文本连续解码且并发路数不超过上限（`ngram` 限单路，EAGLE3 在 EXL3 下最多 8 路 / BF16 下最多 32 路）时触发投机解码；默认 `--temperature 1.0` 时仅维护历史并使用普通解码，其他不满足投机条件的步骤使用普通解码，EAGLE3 可能同时预热草稿缓存（该路径不汇报 `mtp_stats`）。
+此外，非 Qwen4 目标模型（如 Qwen3-VL，需 CUDA 12.8+、128 维注意力头、BF16/EXL3 且未启用 `--fp8`）保留了 `--draft-model ngram` 与 `--draft-model DIR`（匹配 Qwen3-VL 目标的 EAGLE3 草稿目录）入口。该路径**仅在整批全部采用贪心采样（`temperature: 0`）**、无惩罚参数（`presence_penalty`/`frequency_penalty` 为 `0`、`repetition_penalty` 为 `1.0`）、无结构化输出掩码、纯文本连续解码且并发路数不超过上限（`ngram` 限单路，EAGLE3 在 EXL3 下最多 8 路 / BF16 下最多 32 路）时触发投机解码；当 `temperature > 0` 时仅维护历史并使用普通解码，其他不满足投机条件的步骤使用普通解码，EAGLE3 可能同时预热草稿缓存（该路径不汇报 `mtp_stats`）。
 
 Qwen4 的 MTP 和 DFlash2 支持 `response_format`、强制 `tool_choice`，也允许有约束与无约束的请求混批。引擎沿草稿逐位置生成文法掩码，约束主模型的验收分布。单路遇到唯一合法的完整草稿时可以跳过草稿模型。带约束请求不使用 31 个 token 的历史长草稿。投机轮只选择已就绪且有足够生成余量和 KV 空间的序列。等图、客户端背压或对齐检查点的序列可以暂时留在批外。普通步和投机轮仍然共用主模型，切换前先收取在途结果。
 
@@ -347,7 +349,9 @@ asyncio.run(main())
 
 ### 默认生成参数
 
-以下参数均可在启动时设为服务默认值，单个 HTTP 请求传入对应字段时会覆盖启动值：
+聊天和补全接口按字段独立选择参数，优先级从高到低为 **HTTP 请求 > CLI 启动参数 > 模型目录下的 `generation_config.json` > 下表中的引擎默认值**。缺失或为 `null` 的字段沿用下一层的值。显式的 `0` 会生效，例如 `--top-k 0` 只取消候选数量限制，仍沿用模型的 `top_p`。
+
+模型配置中的采样字段与下表的 HTTP 字段同名。模型指定 `do_sample: false` 时默认使用贪心解码，仍可通过 CLI 或请求指定温度。生成长度取模型的 `max_new_tokens`，不使用包含输入长度的 `max_length`。
 
 | 启动参数 | HTTP 字段 | 默认值与范围 |
 | --- | --- | --- |

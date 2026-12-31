@@ -284,6 +284,7 @@ pub struct ModelMeta {
     pub gpu_kv_blocks: u32 = 0u32
     pub max_position_embeddings: u32 = 0u32
     pub quantization_config: str = ""
+    pub generation_config: str = ""
     pub model_dir: str = ""
     pub offload_mib: u32 = 0u32
     pub max_batched_tokens: u32 = 0u32

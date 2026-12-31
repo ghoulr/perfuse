@@ -1043,10 +1043,11 @@ pub fn inspect_model_meta(
 ) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
     let meta = load_config_json(std.path.join(model_dir, "config.json"), 1u32, options)?
     meta.architecture = .Some(meta.resolve_arch_spec()?)
+    merge_generation_config(std.path.join(model_dir, "generation_config.json"), mut meta)?
     meta
 }
 
-/// Appends any additional `eos_token_id` entries from `generation_config.json` (int or array).
+/// Collect additional EOS IDs and keep the same snapshot for server generation defaults.
 pub fn merge_generation_config(path: str, mut meta: ModelMeta) needs { std.sys.Fs } fails { EngineError } {
     let exists = file_exists(path)?
     if !exists {
@@ -1074,6 +1075,7 @@ pub fn merge_generation_config(path: str, mut meta: ModelMeta) needs { std.sys.F
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed generation_config.json: $path" }
         _ => ?
     }
+    meta.generation_config = move text
     for id in extra {
         if !meta.is_eos(id) {
             meta.eos_token_ids.push(id)
