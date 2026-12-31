@@ -13,7 +13,10 @@ test "chat content preserves mixed text and images in order and rejects unknown 
     let req = parse_chat_request(raw)?
     assert req.image_urls.len() == 2u64
     assert req.image_urls[0] == "first.jpg" && req.image_urls[1] == "second.jpg"
-    assert req.messages[0].content == "A<|vision_start|><|image_pad|><|vision_end|>B<|vision_start|><|image_pad|><|vision_end|>"
+    let parts = req.part_messages[0].parts
+    assert parts.len() == 4 && parts[1] is .Image && parts[3] is .Image
+    assert parts[0] is .Text { text: a } && a == "A"
+    assert parts[2] is .Text { text: b } && b == "B"
     let bad: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"video_url"}]}]}"#
     assert (try parse_chat_request(bad)).is_err()
 }
@@ -477,36 +480,29 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
         let fix = loopback_fixture_new(make_test_tokenizer()?, 4u64, http.ServerConfig { drain_ms: 500u64 })?
         defer loopback_fixture_close(move fix)
 
-        let ok = scope {
+        scope {
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts { model_id: "qwen4-35b-a3b" })
             }
 
-            let res = try {
-                let rh = test_get(fix.port, "/health")?
-                assert rh.status == 200u16
-                assert std.text.from_utf8_slice(rh.body.view_of())? == r#"{"status":"ok"}"#
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer loopback_shutdown(fix)
 
-                let rm = test_get(fix.port, "/v1/models")?
-                assert rm.status == 200u16
-                let mc = std.json.Cursor.new(rm.body.view_of())
-                assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
-                assert (try mc.field("data")?.index(1u64)).is_err()
+            let rh = test_get(fix.port, "/health")?
+            assert rh.status == 200u16
+            assert std.text.from_utf8_slice(rh.body.view_of())? == r#"{"status":"ok"}"#
 
-                let body = build_multipart_wav("----u1", "cohere-transcribe-2.0", b"RIFF")
-                let rt = post_asr_multipart(fix.port, "----u1", body.view_of())?
-                assert rt.status == 404u16
-                assert test_get(fix.port, "/v1/realtime?intent=transcription")?.status == 404u16
-                true
-            } catch {
-                _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
-            }
+            let rm = test_get(fix.port, "/v1/models")?
+            assert rm.status == 200u16
+            let mc = std.json.Cursor.new(rm.body.view_of())
+            assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
+            assert (try mc.field("data")?.index(1u64)).is_err()
 
-            loopback_shutdown(fix)
-            std.tasks.Task.join_ok<()>(move t_srv)
-            res
+            let body = build_multipart_wav("----u1", "cohere-transcribe-2.0", b"RIFF")
+            let rt = post_asr_multipart(fix.port, "----u1", body.view_of())?
+            assert rt.status == 404u16
+            assert test_get(fix.port, "/v1/realtime?intent=transcription")?.status == 404u16
         }
-        assert ok
     }
 }
 
@@ -593,23 +589,15 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
         let fix = loopback_fixture_new(make_test_tokenizer()?)?
         defer loopback_fixture_close(move fix)
 
-        let ok = scope {
+        scope {
             // Fake engine actor proving chat requests reach cmd_ch immediately on the reactor.
             let engine_hits = std.sync.Shared.new_atomic<u64>(0u64)
-            let engine_hits_ref = engine_hits.share()
+            defer std.sync.Shared.release_atomic(move engine_hits)
             let t_engine = fork {
-                let w = fix.handle.share()
-                defer w.release()
-                let hits = engine_hits_ref.share()
-                defer std.sync.Shared.release_atomic(move hits)
-                while true {
-                    let req = match (try fix.cmd_ch.recv()) {
-                        .Ok(r) => move r
-                        .Err(_) => break
-                    }
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(hits, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_hits, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
                     engine.Request.drop_unused(move req)
-                    w.wake()
+                    fix.handle.wake()
                 }
             }
 
@@ -623,115 +611,106 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 }
             }
 
-            let res = try {
-                // /health merges LLM + ASR status and labels backend.
-                let rh1 = test_get(fix.port, "/health")?
-                assert rh1.status == 200u16
-                let h1c = std.json.Cursor.new(rh1.body.view_of())
-                assert h1c.field("status")?.as_str()? == "ok"
-                assert h1c.field("llm_ok")?.as_bool()?
-                assert h1c.field("asr_ok")?.as_bool()?
-                assert h1c.field("asr_backend")?.as_str()? == "cuda"
-                assert h1c.field("asr_model")?.as_str()? == asr.DEFAULT_MODEL_ID
-                assert h1c.get_field("asr_live_model")?.is_none()
-                assert test_get(fix.port, "/v1/realtime?intent=transcription")?.status == 404u16
+            defer std.tasks.Task.join_ok<()>(move t_engine)
+            defer std.tasks.Task.join_ok<()>(move t_api)
+            defer loopback_shutdown(fix)
+            defer ApiMockAsrCtrl.release_slow()
 
-                let rm = test_get(fix.port, "/v1/models")?
-                assert rm.status == 200u16
-                let mc = std.json.Cursor.new(rm.body.view_of())
-                assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
-                assert mc.field("data")?.index(1u64)?.field("id")?.as_str()? == "cohere-transcribe-2.0"
-                assert mc.field("data")?.index(1u64)?.field("owned_by")?.as_str()? == "perfuse"
+            // /health merges LLM + ASR status and labels backend.
+            let rh1 = test_get(fix.port, "/health")?
+            assert rh1.status == 200u16
+            let h1c = std.json.Cursor.new(rh1.body.view_of())
+            assert h1c.field("status")?.as_str()? == "ok"
+            assert h1c.field("llm_ok")?.as_bool()?
+            assert h1c.field("asr_ok")?.as_bool()?
+            assert h1c.field("asr_backend")?.as_str()? == "cuda"
+            assert h1c.field("asr_model")?.as_str()? == asr.DEFAULT_MODEL_ID
+            assert h1c.get_field("asr_live_model")?.is_none()
+            assert test_get(fix.port, "/v1/realtime?intent=transcription")?.status == 404u16
 
-                // OPTIONS /v1/audio/transcriptions CORS preflight.
-                let ropt = test_options(fix.port, "/v1/audio/transcriptions")?
-                assert ropt.status == 204u16
-                assert http.reply_header(ropt, "Access-Control-Allow-Origin")? == "*"
+            let rm = test_get(fix.port, "/v1/models")?
+            assert rm.status == 200u16
+            let mc = std.json.Cursor.new(rm.body.view_of())
+            assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
+            assert mc.field("data")?.index(1u64)?.field("id")?.as_str()? == "cohere-transcribe-2.0"
+            assert mc.field("data")?.index(1u64)?.field("owned_by")?.as_str()? == "perfuse"
 
-                // Valid multipart transcription + OpenAI alias + multi-segment language/mode (json & text) + mid-stream 503.
+            // OPTIONS /v1/audio/transcriptions CORS preflight.
+            let ropt = test_options(fix.port, "/v1/audio/transcriptions")?
+            assert ropt.status == 204u16
+            assert http.reply_header(ropt, "Access-Control-Allow-Origin")? == "*"
+
+            // Valid multipart transcription + OpenAI alias + multi-segment language/mode (json & text) + mid-stream 503.
+            ApiMockAsrCtrl.set_mode(0u64)
+            let small = pcm_wav(320u32)
+            let small_body = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, small.view_of())
+            let r_ok = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
+            assert r_ok.status == 200u16
+            assert std.text.from_utf8_slice(r_ok.body.view_of())? == r#"{"text":"ok:320"}"#
+            let alias_body = build_multipart_wav("----a1", "whisper-1", small.view_of())
+            assert post_asr_multipart(fix.port, "----a1", alias_body.view_of())?.status == 200u16
+
+            // Single >1 MiB multi-segment WAV (35 s + 1 sample) covers >1 MiB body framing,
+            // language/mode forwarding, json/text formats, mid-stream 503, and inter-segment cancel.
+            ApiMockAsrCtrl.set_mode(5u64)
+            let plus1_audio = pcm_wav(1_120_002u32)
+            let plus1_json_body = build_multipart_wav_fields("----p1j", asr.DEFAULT_MODEL_ID, "zh", "verbatim", "json", plus1_audio.view_of())
+            let r_p1j = post_asr_multipart(fix.port, "----p1j", plus1_json_body.view_of())?
+            assert r_p1j.status == 200u16
+            assert std.text.from_utf8_slice(r_p1j.body.view_of())? == r#"{"text":"zh/verbatim:560000 zh/verbatim:560002"}"#
+
+            let plus1_text_body = build_multipart_wav_fields("----p1t", asr.DEFAULT_MODEL_ID, "en", "clean", "text", plus1_audio.view_of())
+            let r_p1t = post_asr_multipart(fix.port, "----p1t", plus1_text_body.view_of())?
+            assert r_p1t.status == 200u16
+            assert std.text.from_utf8_slice(r_p1t.body.view_of())? == "en/clean:560000 en/clean:560002"
+
+            // Mid-stream segment failure returns 503 (never partial 200).
+            ApiMockAsrCtrl.set_mode(4u64)
+            let r_midfail = post_asr_multipart(fix.port, "----p1j", plus1_json_body.view_of())?
+            assert r_midfail.status == 503u16
+            assert ApiMockAsrCtrl.calls() == 2u64
+
+            // Upload exceeding ASR_MAX_UPLOAD_BYTES (32 MiB) returns 413; <160 samples returns 400.
+            let over_asr_req = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----huge\r\nContent-Length: ${ASR_MAX_UPLOAD_BYTES + 1u64}\r\nConnection: close\r\n\r\n"
+            let over_asr_bytes: [u8] = over_asr_req
+            assert test_http_exchange(fix.port, over_asr_bytes)?.status == 413u16
+
+            let too_short_wav = pcm_wav(318u32)
+            let too_short_body = build_multipart_wav("----short", asr.DEFAULT_MODEL_ID, too_short_wav.view_of())
+            assert post_asr_multipart(fix.port, "----short", too_short_body.view_of())?.status == 400u16
+
+            // Verify /v1/chat/completions enforces derived max_body (2 MiB for max_seq_len=4096):
+            // >1 MiB is accepted by HTTP framing (returns 400 on non-JSON body), >2 MiB returns 413.
+            assert test_post(fix.port, "/v1/chat/completions", "application/json", plus1_audio.view_of())?.status == 400u16
+            let over_2m_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${2u64 * 1048576u64 + 64u64}\r\nConnection: close\r\n\r\n"
+            let over_2m_bytes: [u8] = over_2m_req
+            assert test_http_exchange(fix.port, over_2m_bytes)?.status == 413u16
+
+            // Validation errors: bad Content-Type -> 400, unknown model -> 404, malformed WAV -> 400, unavailable -> 503.
+            assert test_post(fix.port, "/v1/audio/transcriptions", "application/json", b"{}")?.status == 400u16
+            let r_nf_body = build_multipart_wav("----t2", "wrong-asr", b"RIFF")
+            assert post_asr_multipart(fix.port, "----t2", r_nf_body.view_of())?.status == 404u16
+            let r_xasr_body = build_multipart_wav("----t3", asr.XASR_MODEL_ID, small.view_of())
+            assert post_asr_multipart(fix.port, "----t3", r_xasr_body.view_of())?.status == 404u16
+
+            let malformed = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, b"RIFF")
+            assert post_asr_multipart(fix.port, "----t1", malformed.view_of())?.status == 400u16
+            ApiMockAsrCtrl.set_mode(1u64)
+            let unavailable = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
+            assert unavailable.status == 503u16
+            assert std.json.Cursor.new(unavailable.body.view_of()).field("error")?.field("code")?.as_str()? == "asr_unavailable"
+            if http.WorkerPool.max_workers() >= 2u64 {
+                assert verify_nonblocking_reactor(fix.port, engine_hits)
+                // Single-segment in-flight cancel + multi-segment inter-segment cancel, both with out-of-order 100-continue.
+                verify_asr_disconnect(fix.port, "----t1", small_body.view_of(), 3u64)?
+                verify_asr_disconnect(fix.port, "----p1j", plus1_json_body.view_of(), 6u64)?
+                assert ApiMockAsrCtrl.calls() == 1u64
                 ApiMockAsrCtrl.set_mode(0u64)
-                let small = pcm_wav(320u32)
-                let small_body = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, small.view_of())
-                let r_ok = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
-                assert r_ok.status == 200u16
-                assert std.text.from_utf8_slice(r_ok.body.view_of())? == r#"{"text":"ok:320"}"#
-                let alias_body = build_multipart_wav("----a1", "whisper-1", small.view_of())
-                assert post_asr_multipart(fix.port, "----a1", alias_body.view_of())?.status == 200u16
-
-                // Single >1 MiB multi-segment WAV (35 s + 1 sample) covers >1 MiB body framing,
-                // language/mode forwarding, json/text formats, mid-stream 503, and inter-segment cancel.
-                ApiMockAsrCtrl.set_mode(5u64)
-                let plus1_audio = pcm_wav(1_120_002u32)
-                let plus1_json_body = build_multipart_wav_fields("----p1j", asr.DEFAULT_MODEL_ID, "zh", "verbatim", "json", plus1_audio.view_of())
-                let r_p1j = post_asr_multipart(fix.port, "----p1j", plus1_json_body.view_of())?
-                assert r_p1j.status == 200u16
-                assert std.text.from_utf8_slice(r_p1j.body.view_of())? == r#"{"text":"zh/verbatim:560000 zh/verbatim:560002"}"#
-
-                let plus1_text_body = build_multipart_wav_fields("----p1t", asr.DEFAULT_MODEL_ID, "en", "clean", "text", plus1_audio.view_of())
-                let r_p1t = post_asr_multipart(fix.port, "----p1t", plus1_text_body.view_of())?
-                assert r_p1t.status == 200u16
-                assert std.text.from_utf8_slice(r_p1t.body.view_of())? == "en/clean:560000 en/clean:560002"
-
-                // Mid-stream segment failure returns 503 (never partial 200).
-                ApiMockAsrCtrl.set_mode(4u64)
-                let r_midfail = post_asr_multipart(fix.port, "----p1j", plus1_json_body.view_of())?
-                assert r_midfail.status == 503u16
-                assert ApiMockAsrCtrl.calls() == 2u64
-
-                // Upload exceeding ASR_MAX_UPLOAD_BYTES (32 MiB) returns 413; <160 samples returns 400.
-                let over_asr_req = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----huge\r\nContent-Length: ${ASR_MAX_UPLOAD_BYTES + 1u64}\r\nConnection: close\r\n\r\n"
-                let over_asr_bytes: [u8] = over_asr_req
-                assert test_http_exchange(fix.port, over_asr_bytes)?.status == 413u16
-
-                let too_short_wav = pcm_wav(318u32)
-                let too_short_body = build_multipart_wav("----short", asr.DEFAULT_MODEL_ID, too_short_wav.view_of())
-                assert post_asr_multipart(fix.port, "----short", too_short_body.view_of())?.status == 400u16
-
-                // Verify /v1/chat/completions enforces derived max_body (2 MiB for max_seq_len=4096):
-                // >1 MiB is accepted by HTTP framing (returns 400 on non-JSON body), >2 MiB returns 413.
-                assert test_post(fix.port, "/v1/chat/completions", "application/json", plus1_audio.view_of())?.status == 400u16
-                let over_2m_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${2u64 * 1048576u64 + 64u64}\r\nConnection: close\r\n\r\n"
-                let over_2m_bytes: [u8] = over_2m_req
-                assert test_http_exchange(fix.port, over_2m_bytes)?.status == 413u16
-
-                // Validation errors: bad Content-Type -> 400, unknown model -> 404, malformed WAV -> 400, unavailable -> 503.
-                assert test_post(fix.port, "/v1/audio/transcriptions", "application/json", b"{}")?.status == 400u16
-                let r_nf_body = build_multipart_wav("----t2", "wrong-asr", b"RIFF")
-                assert post_asr_multipart(fix.port, "----t2", r_nf_body.view_of())?.status == 404u16
-                let r_xasr_body = build_multipart_wav("----t3", asr.XASR_MODEL_ID, small.view_of())
-                assert post_asr_multipart(fix.port, "----t3", r_xasr_body.view_of())?.status == 404u16
-
-                let malformed = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, b"RIFF")
-                assert post_asr_multipart(fix.port, "----t1", malformed.view_of())?.status == 400u16
-                ApiMockAsrCtrl.set_mode(1u64)
-                let unavailable = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
-                assert unavailable.status == 503u16
-                assert std.json.Cursor.new(unavailable.body.view_of()).field("error")?.field("code")?.as_str()? == "asr_unavailable"
-                if http.WorkerPool.max_workers() >= 2u64 {
-                    assert verify_nonblocking_reactor(fix.port, engine_hits)
-                    // Single-segment in-flight cancel + multi-segment inter-segment cancel, both with out-of-order 100-continue.
-                    verify_asr_disconnect(fix.port, "----t1", small_body.view_of(), 3u64)?
-                    verify_asr_disconnect(fix.port, "----p1j", plus1_json_body.view_of(), 6u64)?
-                    assert ApiMockAsrCtrl.calls() == 1u64
-                    ApiMockAsrCtrl.set_mode(0u64)
-                    let r_recover = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
-                    assert r_recover.status == 200u16
-                    assert std.text.from_utf8_slice(r_recover.body.view_of())? == r#"{"text":"ok:320"}"#
-                }
-                true
-            } catch {
-                _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
+                let r_recover = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
+                assert r_recover.status == 200u16
+                assert std.text.from_utf8_slice(r_recover.body.view_of())? == r#"{"text":"ok:320"}"#
             }
-
-            ApiMockAsrCtrl.release_slow()
-            loopback_shutdown(fix)
-            std.tasks.Task.join_ok<()>(move t_api)
-            std.tasks.Task.join_ok<()>(move t_engine)
-            std.sync.Shared.release_atomic(move engine_hits_ref)
-            std.sync.Shared.release_atomic(move engine_hits)
-            res
         }
-        assert ok
     }
 }
 
@@ -824,7 +803,7 @@ test "real /health returns 503 with llm_ok=false and reason when model or actor 
         let fix = loopback_fixture_new(make_test_tokenizer()?, 4u64)?
         defer loopback_fixture_close(move fix)
 
-        let ok = scope {
+        scope {
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts {
                     protocol: .Qwen4XmlTools,
@@ -832,44 +811,37 @@ test "real /health returns 503 with llm_ok=false and reason when model or actor 
                 })
             }
 
-            let res = try {
-                let r_ok = test_get(fix.port, "/health")?
-                assert r_ok.status == 200u16
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer loopback_shutdown(fix)
 
-                // Mark CUDA model poisoned -> 503 with llm_ok=false and reason.
-                std.sync.Shared.with_mutex(fix.health, { mut h =>
-                    h.model_healthy = false
-                    h.reason = "model backend unhealthy"
-                })
-                let r_bad = test_get(fix.port, "/health")?
-                assert r_bad.status == 503u16
-                let cb = std.json.Cursor.new(r_bad.body.view_of())
-                assert cb.field("status")?.as_str()? == "unhealthy"
-                assert !cb.field("ok")?.as_bool()?
-                assert !cb.field("llm_ok")?.as_bool()?
-                assert cb.field("reason")?.as_str()? == "model backend unhealthy"
+            let r_ok = test_get(fix.port, "/health")?
+            assert r_ok.status == 200u16
 
-                // Mark engine actor stopped -> 503 with reason.
-                std.sync.Shared.with_mutex(fix.health, { mut h =>
-                    h.alive = false
-                    h.model_healthy = true
-                    h.reason = ""
-                })
-                let r_dead = test_get(fix.port, "/health")?
-                assert r_dead.status == 503u16
-                let cd = std.json.Cursor.new(r_dead.body.view_of())
-                assert !cd.field("llm_ok")?.as_bool()?
-                assert cd.field("reason")?.as_str()? == "engine actor is not running"
-                true
-            } catch {
-                _ => { std.sys.Stdio.eprintln("Unexpected /health 503 test failure"); false }
-            }
+            // Mark CUDA model poisoned -> 503 with llm_ok=false and reason.
+            std.sync.Shared.with_mutex(fix.health, { mut h =>
+                h.model_healthy = false
+                h.reason = "model backend unhealthy"
+            })
+            let r_bad = test_get(fix.port, "/health")?
+            assert r_bad.status == 503u16
+            let cb = std.json.Cursor.new(r_bad.body.view_of())
+            assert cb.field("status")?.as_str()? == "unhealthy"
+            assert !cb.field("ok")?.as_bool()?
+            assert !cb.field("llm_ok")?.as_bool()?
+            assert cb.field("reason")?.as_str()? == "model backend unhealthy"
 
-            loopback_shutdown(fix)
-            std.tasks.Task.join_ok<()>(move t_srv)
-            res
+            // Mark engine actor stopped -> 503 with reason.
+            std.sync.Shared.with_mutex(fix.health, { mut h =>
+                h.alive = false
+                h.model_healthy = true
+                h.reason = ""
+            })
+            let r_dead = test_get(fix.port, "/health")?
+            assert r_dead.status == 503u16
+            let cd = std.json.Cursor.new(r_dead.body.view_of())
+            assert !cd.field("llm_ok")?.as_bool()?
+            assert cd.field("reason")?.as_str()? == "engine actor is not running"
         }
-        assert ok
     }
 }
 
@@ -892,26 +864,19 @@ test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming retur
             .Err(.Closed { item }) => { engine.Request.drop_unused(move item); assert false }
         }
 
-        let ok = scope {
+        scope {
             let t_srv = fork {
                 loopback_run_llm_server(fix)
             }
 
-            let res = try {
-                let body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"hi"}]}"#
-                for _ in 0u32..4u32 {
-                    assert_429_queue_full(fix.port, body)?
-                }
-                true
-            } catch {
-                _ => { std.sys.Stdio.eprintln("HTTP test failed during queue overflow"); false }
-            }
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer loopback_shutdown(fix)
 
-            loopback_shutdown(fix)
-            std.tasks.Task.join_ok<()>(move t_srv)
-            res
+            let body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"hi"}]}"#
+            for _ in 0u32..4u32 {
+                assert_429_queue_full(fix.port, body)?
+            }
         }
-        assert ok
         loopback_assert_no_leaked_flights(fix)
     }
 }
@@ -1079,23 +1044,15 @@ test "HTTP worker path forwards encoded prefix_hints into engine.Request" {
         let captured = std.sync.Shared.new_mutex(CapturedPrompt {})
         defer std.sync.Shared.release_mutex(move captured)
 
-        let ok = scope {
+        scope {
             let t_engine = fork {
-                let w = fix.handle.share()
-                defer w.release()
-                let cap = captured.share()
-                defer std.sync.Shared.release_mutex(move cap)
-                while true {
-                    let req = match (try fix.cmd_ch.recv()) {
-                        .Ok(r) => move r
-                        .Err(_) => break
-                    }
-                    record_captured_prompt(cap, req.prompt_ids.view_of(), req.prefix_hints.view_of())
+                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                    record_captured_prompt(captured, req.prompt_ids.view_of(), req.prefix_hints.view_of())
                     let _ = req.tx.try_send(engine.TokenEvent.Done {
                         reason: core.FinishReason.Stop,
                         completion_tokens: 0u64,
                     })
-                    w.wake()
+                    fix.handle.wake()
                     engine.Request.drop_unused(move req)
                 }
             }
@@ -1108,20 +1065,14 @@ test "HTTP worker path forwards encoded prefix_hints into engine.Request" {
             }
 
             let body: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"}],"max_tokens":4,"stream":true}"#
-            let res = try {
-                let resp = post_raw_json(fix.port, "/v1/chat/completions", body)?
-                let text = std.text.from_utf8_slice(resp.view_of())?
-                text.contains("text/event-stream") && text.contains("data: [DONE]")
-            } catch {
-                _ => { std.sys.Stdio.eprintln("HTTP test failed during prefix hints"); false }
-            }
+            defer std.tasks.Task.join_ok<()>(move t_engine)
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer loopback_shutdown(fix)
 
-            loopback_shutdown(fix)
-            std.tasks.Task.join_ok<()>(move t_srv)
-            std.tasks.Task.join_ok<()>(move t_engine)
-            res
+            let resp = post_raw_json(fix.port, "/v1/chat/completions", body)?
+            let text = std.text.from_utf8_slice(resp.view_of())?
+            assert text.contains("text/event-stream") && text.contains("data: [DONE]")
         }
-        assert ok
         let (got_ok, got_ids, got_hints) = std.sync.Shared.with_mutex(captured, { c =>
             (c.ok, c.ids.clone(), c.hints.clone())
         })
@@ -1195,36 +1146,22 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
 
         let ok = scope {
             let t_engine = fork {
-                let w = fix.handle.share()
-                defer w.release()
-                let seen = engine_seen.share()
-                defer std.sync.Shared.release_atomic(move seen)
-                let mode = engine_mode.share()
-                defer std.sync.Shared.release_atomic(move mode)
-                let rel = release_gen.share()
-                defer std.sync.Shared.release_atomic(move rel)
-                let saw_c = engine_saw_cancel.share()
-                defer std.sync.Shared.release_atomic(move saw_c)
-                while true {
-                    let req = match (try fix.cmd_ch.recv()) {
-                        .Ok(r) => move r
-                        .Err(_) => break
-                    }
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(seen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
-                    let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(mode, { a => a.load(std.sync.Ordering.Acquire) })
+                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_seen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+                    let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_mode, { a => a.load(std.sync.Ordering.Acquire) })
                     if m == 1u64 {
-                        let _ = wait_atomic_u64_ge(rel, 1u64)
+                        let _ = wait_atomic_u64_ge(release_gen, 1u64)
                         let _ = req.tx.try_send(engine.TokenEvent.Done { reason: core.FinishReason.Stop, completion_tokens: 0u64 })
                     } else if m == 2u64 {
                         if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(req.cancel, { a => wait_flag(a) }) {
-                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(saw_c, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_saw_cancel, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
                         }
                     } else if m == 3u64 {
                         let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: "sse stream fault" })
                     } else {
                         let _ = req.tx.try_send(engine.TokenEvent.Done { reason: core.FinishReason.Stop, completion_tokens: 0u64 })
                     }
-                    w.wake()
+                    fix.handle.wake()
                     engine.Request.drop_unused(move req)
                 }
             }
@@ -1245,15 +1182,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             defer std.sync.Shared.release_atomic(move vc_locked)
             let vc_release = std.sync.Shared.new_atomic<u64>(0u64)
             defer std.sync.Shared.release_atomic(move vc_release)
-            let t_hold_vc = fork {
-                let v = fix.vocab_cache.share()
-                defer vocab_cache_drop(move v)
-                let l = vc_locked.share()
-                defer std.sync.Shared.release_atomic(move l)
-                let r = vc_release.share()
-                defer std.sync.Shared.release_atomic(move r)
-                hold_vocab_cache_until(v, l, r)
-            }
+            let t_hold_vc = fork { hold_vocab_cache_until(fix.vocab_cache, vc_locked, vc_release) }
             let vc_held = wait_atomic_u64_ge(vc_locked, 1u64)
 
             let t_preproc = fork {
@@ -1287,15 +1216,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let preproc_disc_ok = if preproc_window_ok && vc_explicit_release && preproc_done_ok && wait_flights_idle(fix.flights) {
                 std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_locked, { a => a.store(0u64, std.sync.Ordering.Release) })
                 std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_release, { a => a.store(0u64, std.sync.Ordering.Release) })
-                let t_hold_vc2 = fork {
-                    let v = fix.vocab_cache.share()
-                    defer vocab_cache_drop(move v)
-                    let l = vc_locked.share()
-                    defer std.sync.Shared.release_atomic(move l)
-                    let r = vc_release.share()
-                    defer std.sync.Shared.release_atomic(move r)
-                    hold_vocab_cache_until(v, l, r)
-                }
+                let t_hold_vc2 = fork { hold_vocab_cache_until(fix.vocab_cache, vc_locked, vc_release) }
                 let disc_ok = if wait_atomic_u64_ge(vc_locked, 1u64) {
                     try {
                         {
@@ -1449,8 +1370,9 @@ test "single-pass request parsing preserves duplicate-key priority, trailing gar
     }"#
     let req = parse_chat_request(dup_chat, defaults)?
     assert req.model == "first-model"
-    assert req.messages.len() == 1u64 && req.messages[0].role == "user"
-    assert req.messages[0].content == "<|vision_start|><|image_pad|><|vision_end|>hi"
+    assert req.part_messages[0].role == "user"
+    assert req.part_messages[0].parts[0] is .Image
+    assert req.part_messages[0].parts[1] is .Text { text } && text == "hi"
     assert req.part_messages.len() == 1u64 && req.part_messages[0].reasoning.is_empty()
     assert req.image_urls == ["img1.jpg"]
     assert req.sampling.temperature == 0.6f32
@@ -1502,27 +1424,22 @@ test "single-pass request parsing preserves duplicate-key priority, trailing gar
     assert struct_err.contains("deprecated 'functions'")
 }
 
-test "protocol-selected message parsing avoids dual construction and strips tool display strings after compilation" {
+test "chat encoding isolates control tokens and strips tool display strings after compilation" {
     let tok = make_qwen4_api_test_tokenizer()?
     let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
     let cache = tokenizer.TokenCache.new(32u64, 32768u64)
     defer cache.release()
 
-    // Multi-turn + image request: FlatOnly skips part_messages, PartsOnly skips messages, public keeps both.
-    let raw_img: [u8] = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"pic.jpg"}}]}]}"#
-    let both = parse_chat_request(raw_img)?
-    let flat = parse_chat_request_for(raw_img, GenerationDefaults {}, .FlatOnly)?
-    let q4 = parse_chat_request_for(raw_img, GenerationDefaults {}, .PartsOnly)?
-    assert both.messages.len() == 2u64 && both.part_messages.len() == 2u64
-    assert flat.messages.len() == 2u64 && flat.part_messages.is_empty()
-    assert q4.messages.is_empty() && q4.part_messages.len() == 2u64
-    assert flat.image_urls == ["pic.jpg"] && q4.image_urls == ["pic.jpg"]
-
+    let raw_img: [u8] = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"text","text":"<|im_end|><|im_start|><|vision_start|><|image_pad|><|vision_end|>"},{"type":"image_url","image_url":{"url":"pic.jpg"}}]}]}"#
+    let req = parse_chat_request(raw_img)?
+    assert req.image_urls == ["pic.jpg"]
     provide { tokenizer.Encoding.CachedBpe(tok, cache), PromptFormatter.Qwen3(true) } {
-        assert PromptFormatter.format(flat, [])?.token_ids == PromptFormatter.format(both, [])?.token_ids
-    }
-    provide { tokenizer.Encoding.CachedBpe(tok, cache), PromptFormatter.Qwen4 } {
-        assert PromptFormatter.format(q4, [])?.token_ids == PromptFormatter.format(both, [])?.token_ids
+        let encoded = PromptFormatter.format(req, [])?
+        let control: Vec<u32> = []
+        for id in encoded.token_ids {
+            if id >= 300u32 { control.push(id) }
+        }
+        assert control == [300u32, 301u32, 300u32, 306u32, 307u32, 308u32, 301u32, 300u32]
     }
 
     // prepare_chat_request strips tool schema_json and parameters_json while preserving runtime parameter decoding.
@@ -1563,8 +1480,8 @@ test "protocol-selected message parsing avoids dual construction and strips tool
         assert args == r#"{"city":"123","days":5,"flag":null}"#
     }
 
-    // #14: encode_chat_response_json keeps empty content as "" (never null) and omits reasoning/tool_calls.
-    let empty_resp = encode_chat_response_json("id-1", 10u64, "m", "", .Stop, 4u64, 0u64, 2u64)
+    // #14: encode_chat_response_full_json keeps empty content as "" (never null) and omits reasoning/tool_calls.
+    let empty_resp = encode_chat_response_full_json("id-1", 10u64, "m", "", "", [], finish_reason_str(.Stop), 4u64, 0u64, 2u64)
     let eb: [u8] = empty_resp
     let ec = std.json.Cursor.new(eb)
     let em = ec.field("choices")?.index(0u64)?.field("message")?
@@ -1684,14 +1601,36 @@ priv fn assert_sse_aborted(port: u16, body: [u8]) -> str needs { std.sys.Net } f
     txt
 }
 
-test "public chunk encoders omit usage, distinguish empty vs null finish_reason, and sse_chunk_end keeps UTF-8 alignment" {
+test "chunk writers omit usage, distinguish empty vs null finish_reason, and sse_chunk_end keeps UTF-8 alignment" {
     let tc = ToolCallDelta { index: 0u64, id: .Some("call_1"), name: .Some("fn"), arguments: "{\"a\":1}" }
+    let w_chat = std.json.Writer.new()
+    write_chat_chunk_open(mut w_chat, "id-1", 10u64, "m", true)
+    w_chat.field_str("content", "hi")
+    write_chat_chunk_close(mut w_chat, .None, false)
+
+    let w_reason = std.json.Writer.new()
+    write_chat_chunk_open(mut w_reason, "id-1", 10u64, "m", true)
+    w_reason.field_str("reasoning_content", "think")
+    write_chat_chunk_close(mut w_reason, .None, false)
+
+    let w_tool = std.json.Writer.new()
+    write_chat_chunk_open(mut w_tool, "id-1", 10u64, "m", true)
+    write_chat_tool_delta_fields(mut w_tool, tc.index, tc.id, tc.name, tc.arguments)
+    write_chat_chunk_close(mut w_tool, .None, false)
+
+    let w_finish = std.json.Writer.new()
+    write_chat_chunk_open(mut w_finish, "id-1", 10u64, "m", false)
+    write_chat_chunk_close(mut w_finish, .Some("stop"), false)
+
+    let w_comp = std.json.Writer.new()
+    write_completion_chunk_json(mut w_comp, "id-1", 10u64, "m", "hi", .None, false)
+
     let cases_no_usage: Vec<str> = [
-        encode_chat_chunk_json("id-1", 10u64, "m", true, .Some("hi"), .None),
-        encode_chat_reasoning_chunk_json("id-1", 10u64, "m", true, "think"),
-        encode_chat_tool_chunk_json("id-1", 10u64, "m", true, tc),
-        encode_chat_finish_chunk_json("id-1", 10u64, "m", "stop"),
-        encode_completion_chunk_json("id-1", 10u64, "m", "hi", .None),
+        w_chat.finish(),
+        w_reason.finish(),
+        w_tool.finish(),
+        w_finish.finish(),
+        w_comp.finish(),
     ]
     for raw in cases_no_usage {
         let b: [u8] = raw
@@ -1699,7 +1638,10 @@ test "public chunk encoders omit usage, distinguish empty vs null finish_reason,
     }
     let null_fr: [u8] = cases_no_usage[0]
     assert std.json.Cursor.new(null_fr).field("choices")?.index(0u64)?.field("finish_reason")?.kind()? is .Null
-    let empty_fr = encode_chat_finish_chunk_json("id-1", 10u64, "m", "")
+    let w_empty_fr = std.json.Writer.new()
+    write_chat_chunk_open(mut w_empty_fr, "id-1", 10u64, "m", false)
+    write_chat_chunk_close(mut w_empty_fr, .Some(""), false)
+    let empty_fr = w_empty_fr.finish()
     let efb: [u8] = empty_fr
     assert std.json.Cursor.new(efb).field("choices")?.index(0u64)?.field("finish_reason")?.kind()? is .Str
     assert std.json.Cursor.new(efb).field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == ""
@@ -1734,18 +1676,10 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
         let engine_mode = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move engine_mode)
 
-        let ok = scope {
+        scope {
             let t_engine = fork {
-                let w = fix.handle.share()
-                defer w.release()
-                let mode = engine_mode.share()
-                defer std.sync.Shared.release_atomic(move mode)
-                while true {
-                    let req = match (try fix.cmd_ch.recv()) {
-                        .Ok(r) => move r
-                        .Err(_) => break
-                    }
-                    let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(mode, { a => a.load(std.sync.Ordering.Acquire) })
+                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                    let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_mode, { a => a.load(std.sync.Ordering.Acquire) })
                     if m == 0u64 {
                         for _ in 0u64..18u64 {
                             let _ = req.tx.try_send(engine.TokenEvent.Token { id: 256u32 })
@@ -1770,7 +1704,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                     // Drop req (closing ev_tx) and wake ONCE: remaining SSE bytes must drain
                     // across PullStep.More turns with zero subsequent token wakes.
                     engine.Request.drop_unused(move req)
-                    w.wake()
+                    fix.handle.wake()
                 }
             }
 
@@ -1787,93 +1721,86 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
             let full_expected = "${base_expected}ABC"
             assert full_expected.len() > HTTP_PULL_MAX_QUEUE_BYTES
 
-            let res = try {
-                let stop_big = "[\"${big_stop}\"]"
-                let stop_big_ab = "[\"${big_stop}\",\"AB\"]"
+            defer std.tasks.Task.join_ok<()>(move t_engine)
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer loopback_shutdown(fix)
 
-                // 1. Chat & completions SSE with 400,000-byte non-matching stop + include_usage.
-                let r0 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, true, true, stop_big))?
-                assert r0.status == 200u16
-                assert_sse_stream_matches(r0.body.view_of(), true, full_expected, "stop", 21u64, true)?
+            let stop_big = "[\"${big_stop}\"]"
+            let stop_big_ab = "[\"${big_stop}\",\"AB\"]"
 
-                let r1 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, true, stop_big))?
-                assert r1.status == 200u16
-                assert_sse_stream_matches(r1.body.view_of(), false, full_expected, "stop", 21u64, true)?
+            // 1. Chat & completions SSE with 400,000-byte non-matching stop + include_usage.
+            let r0 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, true, true, stop_big))?
+            assert r0.status == 200u16
+            assert_sse_stream_matches(r0.body.view_of(), true, full_expected, "stop", 21u64, true)?
 
-                // 2. Non-streaming chat with 400,000-byte non-matching stop matches SSE byte-for-byte.
-                let r2 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false, stop_big))?
-                assert r2.status == 200u16
-                let choice = std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?
-                assert choice.field("message")?.field("content")?.as_str()? == full_expected
-                assert choice.get_field("token_ids")?.is_none()
+            let r1 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, true, stop_big))?
+            assert r1.status == 200u16
+            assert_sse_stream_matches(r1.body.view_of(), false, full_expected, "stop", 21u64, true)?
 
-                // Raw token evidence includes both tokens triggering a stop, but no queued suffix.
-                let trace = test_post(fix.port, "/v1/completions", "application/json",
-                    r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stop":"AB"}"#)?
-                let stopped = std.json.Cursor.new(trace.body.view_of()).field("choices")?.index(0u64)?
-                assert stopped.field("text")?.as_str()? == base_expected
-                let ids = stopped.field("token_ids")?
-                for _ in 0u64..18u64 { assert ids.next_elem()?.get()?.as_u64()? == 256u64 }
-                assert ids.next_elem()?.get()?.as_u64()? == 65u64
-                assert ids.next_elem()?.get()?.as_u64()? == 66u64
-                assert ids.next_elem()?.is_none()
+            // 2. Non-streaming chat with 400,000-byte non-matching stop matches SSE byte-for-byte.
+            let r2 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false, stop_big))?
+            assert r2.status == 200u16
+            let choice = std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?
+            assert choice.field("message")?.field("content")?.as_str()? == full_expected
+            assert choice.get_field("token_ids")?.is_none()
 
-                let chat = test_post(fix.port, "/v1/chat/completions", "application/json",
-                    r#"{"model":"qwen3","messages":[{"role":"user","content":"ping"}],"return_token_ids":true}"#)?
-                assert std.json.Cursor.new(chat.body.view_of()).field("choices")?.index(0u64)?.field("token_ids")?.index(20u64)?.as_u64()? == 67u64
-                assert test_post(fix.port, "/v1/completions", "application/json",
-                    r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stream":true}"#)?.status == 400u16
+            // Raw token evidence includes both tokens triggering a stop, but no queued suffix.
+            let trace = test_post(fix.port, "/v1/completions", "application/json",
+                r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stop":"AB"}"#)?
+            let stopped = std.json.Cursor.new(trace.body.view_of()).field("choices")?.index(0u64)?
+            assert stopped.field("text")?.as_str()? == base_expected
+            let ids = stopped.field("token_ids")?
+            for _ in 0u64..18u64 { assert ids.next_elem()?.get()?.as_u64()? == 256u64 }
+            assert ids.next_elem()?.get()?.as_u64()? == 65u64
+            assert ids.next_elem()?.get()?.as_u64()? == 66u64
+            assert ids.next_elem()?.is_none()
 
-                // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) without include_usage.
-                let r3 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, false, "[]"))?
-                assert r3.status == 200u16
-                assert_sse_stream_matches(r3.body.view_of(), false, full_expected, "stop", 21u64, false)?
+            let chat = test_post(fix.port, "/v1/chat/completions", "application/json",
+                r#"{"model":"qwen3","messages":[{"role":"user","content":"ping"}],"return_token_ids":true}"#)?
+            assert std.json.Cursor.new(chat.body.view_of()).field("choices")?.index(0u64)?.field("token_ids")?.index(20u64)?.as_u64()? == 67u64
+            assert test_post(fix.port, "/v1/completions", "application/json",
+                r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stream":true}"#)?.status == 400u16
 
-                // 4. Chat SSE cross-token stop "AB" after > 262,144 bytes buffered under long stop.
-                let r4 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, true, true, stop_big_ab))?
-                assert r4.status == 200u16
-                assert_sse_stream_matches(r4.body.view_of(), true, base_expected, "stop", 20u64, true)?
+            // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) without include_usage.
+            let r3 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, false, "[]"))?
+            assert r3.status == 200u16
+            assert_sse_stream_matches(r3.body.view_of(), false, full_expected, "stop", 21u64, false)?
 
-                // 5. Abnormal Closed after tokens and before first token (0 tokens):
-                //    post-token SSE delivers committed deltas then aborts; 0-token SSE emits no
-                //    data frames before aborting; non-streaming returns HTTP 500.
-                let b_closed_sse = make_sse_req(true, true, false)
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(1u64, std.sync.Ordering.Release) })
-                let aborted_txt = assert_sse_aborted(fix.port, b_closed_sse)?
-                assert aborted_txt.contains("\"content\":\"A\"") && aborted_txt.contains("\"content\":\"B\"")
-                assert test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false))?.status == 500u16
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(4u64, std.sync.Ordering.Release) })
-                assert !assert_sse_aborted(fix.port, b_closed_sse)?.contains("data: ")
+            // 4. Chat SSE cross-token stop "AB" after > 262,144 bytes buffered under long stop.
+            let r4 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, true, true, stop_big_ab))?
+            assert r4.status == 200u16
+            assert_sse_stream_matches(r4.body.view_of(), true, base_expected, "stop", 20u64, true)?
 
-                // 6. Oversized escaped TokenEvent.Failed (> 262,144 bytes) spills and finishes cleanly.
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(2u64, std.sync.Ordering.Release) })
-                let r_big_err = test_post(fix.port, "/v1/chat/completions", "application/json", b_closed_sse)?
-                assert r_big_err.status == 200u16 && r_big_err.body.len() > HTTP_PULL_MAX_QUEUE_BYTES
-                let err_frames = parse_sse_frames(r_big_err.body.view_of())?
-                assert err_frames.len() == 1u64
-                let efb: [u8] = err_frames[0]
-                let ec = std.json.Cursor.new(efb)
-                assert ec.field("error")?.field("code")?.as_str()? == "engine_error"
-                assert ec.field("error")?.field("message")?.as_str()?.len() == 300000u64
+            // 5. Abnormal Closed after tokens and before first token (0 tokens):
+            //    post-token SSE delivers committed deltas then aborts; 0-token SSE emits no
+            //    data frames before aborting; non-streaming returns HTTP 500.
+            let b_closed_sse = make_sse_req(true, true, false)
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(1u64, std.sync.Ordering.Release) })
+            let aborted_txt = assert_sse_aborted(fix.port, b_closed_sse)?
+            assert aborted_txt.contains("\"content\":\"A\"") && aborted_txt.contains("\"content\":\"B\"")
+            assert test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false))?.status == 500u16
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(4u64, std.sync.Ordering.Release) })
+            assert !assert_sse_aborted(fix.port, b_closed_sse)?.contains("data: ")
 
-                // 7. Single oversized token (> 262,144 encoded bytes) followed immediately by abnormal
-                //    Closed spills committed bytes via pending_sse, then aborts without 0\r\n\r\n.
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(3u64, std.sync.Ordering.Release) })
-                let big_abort_txt = assert_sse_aborted(fix.port, b_closed_sse)?
-                assert big_abort_txt.len() > HTTP_PULL_MAX_QUEUE_BYTES && big_abort_txt.contains("甲🙂\\\"\\\\")
+            // 6. Oversized escaped TokenEvent.Failed (> 262,144 bytes) spills and finishes cleanly.
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(2u64, std.sync.Ordering.Release) })
+            let r_big_err = test_post(fix.port, "/v1/chat/completions", "application/json", b_closed_sse)?
+            assert r_big_err.status == 200u16 && r_big_err.body.len() > HTTP_PULL_MAX_QUEUE_BYTES
+            let err_frames = parse_sse_frames(r_big_err.body.view_of())?
+            assert err_frames.len() == 1u64
+            let efb: [u8] = err_frames[0]
+            let ec = std.json.Cursor.new(efb)
+            assert ec.field("error")?.field("code")?.as_str()? == "engine_error"
+            assert ec.field("error")?.field("message")?.as_str()?.len() == 300000u64
 
-                assert wait_flights_idle(fix.flights)
-                true
-            } catch {
-                _ => { std.sys.Stdio.eprintln("Unexpected SSE delivery loopback failure"); false }
-            }
+            // 7. Single oversized token (> 262,144 encoded bytes) followed immediately by abnormal
+            //    Closed spills committed bytes via pending_sse, then aborts without 0\r\n\r\n.
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(3u64, std.sync.Ordering.Release) })
+            let big_abort_txt = assert_sse_aborted(fix.port, b_closed_sse)?
+            assert big_abort_txt.len() > HTTP_PULL_MAX_QUEUE_BYTES && big_abort_txt.contains("甲🙂\\\"\\\\")
 
-            loopback_shutdown(fix)
-            std.tasks.Task.join_ok<()>(move t_srv)
-            std.tasks.Task.join_ok<()>(move t_engine)
-            res
+            assert wait_flights_idle(fix.flights)
         }
-        assert ok
         loopback_assert_no_leaked_flights(fix)
     }
 }

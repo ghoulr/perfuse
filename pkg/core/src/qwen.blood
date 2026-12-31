@@ -112,7 +112,7 @@ pub fn load_qwen_model(
     QwenLoader.finalize_model(handle, request.num_kv_blocks, request.block_size)?
     LoadedModel {
         handle, meta, num_kv_blocks: request.num_kv_blocks, block_size: request.block_size,
-        mtp_rounds: mtp, speculation, offload_placement,
+        speculation, offload_placement,
         draft_label: if block_drafts > 0u32 { "spec=dflash2(block=${block_drafts + 1u32})" } else { "" },
         grouped_prefill: QwenLoader.supports_grouped_prefill(handle),
     }
@@ -177,9 +177,6 @@ priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
     let supports_int4_kv = has_hybrid && m.config.head_dim == 256u32
     let supports_exl3 = has_hybrid && is_exl3
 
-    let selector_kind = BlockSelectorKind.Dense
-    let select_granularity = 0u32
-    let index_bytes_per_token = 0u64
     let state_mode = PrefixStateMode.PureKv
     let tail_context_tokens = 0u64
 
@@ -187,17 +184,6 @@ priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
         state_mode = PrefixStateMode.RecurrentAnchor
         if q4.ple_layer_idx >= 0i32 && q4.ngram_size > 1u32 {
             tail_context_tokens = (q4.ngram_size - 1u32).to_u64()
-        }
-        let full_layers = popcount_u64(q4.layer_is_full_mask)
-        if q4.indexer_compress_ratio > 0u32 && q4.indexer_head_dim > 0u32 &&
-            q4.indexer_kv_heads > 0u32 && full_layers > 0u64 {
-            selector_kind = BlockSelectorKind.QsaSparse
-            select_granularity = q4.indexer_compress_ratio
-            // 8-bit sparse index entry per compressed pool: kv_heads * (head_dim + 2-byte scale)
-            // across full-attention layers, rounded up to whole bytes per token (~325 B/tok for 10 full layers).
-            let pool_bytes = q4.indexer_kv_heads.to_u64() * (q4.indexer_head_dim.to_u64() + 2u64)
-            let cr = q4.indexer_compress_ratio.to_u64()
-            index_bytes_per_token = (full_layers * pool_bytes + cr - 1u64) / cr
         }
     }
 
@@ -214,9 +200,6 @@ priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
 
     ArchSpec {
         default_model_id: if has_hybrid { "qwen4-35b-a3b" } else if has_vision { "qwen3-vl" } else { "qwen3" },
-        selector_kind,
-        select_granularity,
-        index_bytes_per_token,
         state_mode,
         tail_context_tokens,
         supports_int4_kv,

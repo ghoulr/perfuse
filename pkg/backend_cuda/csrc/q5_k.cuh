@@ -29,13 +29,14 @@
 //   accumulation (falling back to kExactF32 on targets compiled below SM 8.0).
 //
 // Concurrency and aliasing contract:
-//   - All async operations (Matrix::upload, project, dequantize_rows) follow
-//     standard CUDA stream ordering. Cross-stream reads/writes to the same
-//     Matrix or Workspace require caller-managed CUDA events or stream sync.
+//   - All async operations (project, dequantize_rows) follow standard CUDA
+//     stream ordering. Cross-stream reads/writes to the same weight or
+//     workspace buffers require caller-managed CUDA events or stream sync.
 //   - X, Y, bias, and workspace buffers must not overlap (add_residual reads
 //     and updates Y in place).
-//   - Reallocating Matrix or Workspace invalidates prior MatrixView /
-//     WorkspaceView handles and any captured CUDA Graph references to them.
+//   - Reallocating underlying weight or workspace buffers invalidates prior
+//     MatrixView / WorkspaceView handles and any captured CUDA Graph
+//     references to them.
 namespace q5_k {
 
 constexpr uint32_t kGgmlTypeQ5K = 13u;
@@ -84,101 +85,6 @@ struct MatrixView {
     size_t bytes() const noexcept { return valid_shape(inputs, outputs) ? matrix_bytes(inputs, outputs) : 0; }
 };
 
-// Owning RAII wrapper for a GPU-resident compressed Q5_K weight matrix.
-struct Matrix {
-    Block* blocks = nullptr;
-    int inputs = 0;
-    int outputs = 0;
-    size_t capacity_bytes = 0;
-
-    Matrix() = default;
-    ~Matrix() { reset(); }
-    Matrix(const Matrix&) = delete;
-    Matrix& operator=(const Matrix&) = delete;
-
-    Matrix(Matrix&& other) noexcept
-        : blocks(other.blocks),
-          inputs(other.inputs),
-          outputs(other.outputs),
-          capacity_bytes(other.capacity_bytes) {
-        other.blocks = nullptr;
-        other.inputs = 0;
-        other.outputs = 0;
-        other.capacity_bytes = 0;
-    }
-
-    Matrix& operator=(Matrix&& other) noexcept {
-        if (this != &other) {
-            reset();
-            blocks = other.blocks;
-            inputs = other.inputs;
-            outputs = other.outputs;
-            capacity_bytes = other.capacity_bytes;
-            other.blocks = nullptr;
-            other.inputs = 0;
-            other.outputs = 0;
-            other.capacity_bytes = 0;
-        }
-        return *this;
-    }
-
-    void reset() noexcept {
-        if (blocks != nullptr) {
-            cudaFree(blocks);
-            blocks = nullptr;
-        }
-        inputs = 0;
-        outputs = 0;
-        capacity_bytes = 0;
-    }
-
-    // Uploads raw compressed Q5_K bytes from host memory into GPU memory.
-    // Reuses the existing allocation when capacity is sufficient.
-    // Caller must keep `host_blocks` alive until `stream` completes the copy,
-    // synchronize any prior readers before overwriting or reallocating, and
-    // treat reallocation as invalidating prior views and CUDA Graphs.
-    cudaError_t upload(
-        cudaStream_t stream,
-        const void* host_blocks,
-        size_t byte_len,
-        int in_features,
-        int out_features) noexcept {
-        if (host_blocks == nullptr || !valid_shape(in_features, out_features)) {
-            return cudaErrorInvalidValue;
-        }
-        const size_t need = matrix_bytes(in_features, out_features);
-        if (byte_len != need) {
-            return cudaErrorInvalidValue;
-        }
-        if (need > capacity_bytes) {
-            Block* next = nullptr;
-            cudaError_t err = cudaMalloc(&next, need);
-            if (err != cudaSuccess) {
-                return err;
-            }
-            if (blocks != nullptr) {
-                cudaFree(blocks);
-            }
-            blocks = next;
-            capacity_bytes = need;
-            inputs = 0;
-            outputs = 0;
-        }
-        cudaError_t err = cudaMemcpyAsync(blocks, host_blocks, need, cudaMemcpyHostToDevice, stream);
-        if (err != cudaSuccess) {
-            inputs = 0;
-            outputs = 0;
-            return err;
-        }
-        inputs = in_features;
-        outputs = out_features;
-        return cudaSuccess;
-    }
-
-    MatrixView view() const noexcept { return MatrixView{blocks, inputs, outputs}; }
-    size_t bytes() const noexcept { return view().bytes(); }
-};
-
 // Non-owning view of an optional bounded FP32 scratch workspace used only for
 // split-K partial sums on medium-row projections. Zero workspace is always valid.
 // A WorkspaceView must be used exclusively by one in-flight projection at a time
@@ -186,62 +92,6 @@ struct Matrix {
 struct WorkspaceView {
     void* ptr = nullptr;
     size_t bytes = 0;
-};
-
-// Owning RAII bounded scratch workspace.
-struct Workspace {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-
-    Workspace() = default;
-    ~Workspace() { reset(); }
-    Workspace(const Workspace&) = delete;
-    Workspace& operator=(const Workspace&) = delete;
-
-    Workspace(Workspace&& other) noexcept : ptr(other.ptr), bytes(other.bytes) {
-        other.ptr = nullptr;
-        other.bytes = 0;
-    }
-
-    Workspace& operator=(Workspace&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr = other.ptr;
-            bytes = other.bytes;
-            other.ptr = nullptr;
-            other.bytes = 0;
-        }
-        return *this;
-    }
-
-    void reset() noexcept {
-        if (ptr != nullptr) {
-            cudaFree(ptr);
-            ptr = nullptr;
-        }
-        bytes = 0;
-    }
-
-    // Ensures at least `need_bytes` of device scratch memory. Reallocation
-    // invalidates prior WorkspaceView pointers and captured CUDA Graphs.
-    cudaError_t ensure(size_t need_bytes) noexcept {
-        if (need_bytes <= bytes) {
-            return cudaSuccess;
-        }
-        void* next = nullptr;
-        cudaError_t err = cudaMalloc(&next, need_bytes);
-        if (err != cudaSuccess) {
-            return err;
-        }
-        if (ptr != nullptr) {
-            cudaFree(ptr);
-        }
-        ptr = next;
-        bytes = need_bytes;
-        return cudaSuccess;
-    }
-
-    WorkspaceView view() const noexcept { return WorkspaceView{ptr, bytes}; }
 };
 
 enum class ComputeMode : uint8_t {
@@ -1400,17 +1250,6 @@ cudaError_t project(
     return cudaSuccess;
 }
 
-template <typename InT, typename OutT = InT>
-cudaError_t project(
-    cudaStream_t stream,
-    const Matrix& weight,
-    int rows,
-    const InT* x,
-    OutT* y,
-    const ProjectionOptions& opts = {}) noexcept {
-    return project<InT, OutT>(stream, weight.view(), rows, x, y, opts);
-}
-
 // Dequantizes a contiguous slice of rows [row_offset, row_offset + num_rows)
 // without expanding the entire matrix. Useful for verification and row gathers.
 template <typename OutT = float>
@@ -1449,17 +1288,6 @@ cudaError_t dequantize_rows(
     detail::q5k_dequantize_rows_kernel<OutT><<<static_cast<unsigned int>(grid_x), 128, 0, stream>>>(
         weight.blocks, nb, row_offset, num_rows, out, stride);
     return cudaGetLastError();
-}
-
-template <typename OutT = float>
-cudaError_t dequantize_rows(
-    cudaStream_t stream,
-    const Matrix& weight,
-    int row_offset,
-    int num_rows,
-    OutT* out,
-    int out_stride = 0) noexcept {
-    return dequantize_rows<OutT>(stream, weight.view(), row_offset, num_rows, out, out_stride);
 }
 
 } // namespace q5_k

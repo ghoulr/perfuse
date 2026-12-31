@@ -286,17 +286,6 @@ struct Engine {
     }
 };
 
-template<class F>
-int32_t call(F fn) {
-    clear_error();
-    try {
-        return fn();
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-}
-
 inline Engine& engine(uint64_t handle) {
     if (!handle) throw std::invalid_argument("invalid ASR handle");
     return *reinterpret_cast<Engine*>(static_cast<uintptr_t>(handle));

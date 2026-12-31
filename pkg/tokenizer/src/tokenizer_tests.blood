@@ -359,28 +359,28 @@ test "heap BPE matches reference strictly on non-topological rank tables and Tok
     assert ids_nt != ids_other
 }
 
-test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact prefix_hints" {
+test "Qwen3 cached and uncached prompts emit exact prefix hints" {
     let tok = make_bpe_test_tokenizer()?
     let cache = TokenCache.new(16u64, 16384u64)
     defer cache.release()
 
     // 1. No system message -> empty prefix_hints, exact token match.
-    let no_sys: Vec<ChatMessage> = [
-        ChatMessage { role: "user", content: "hello aaaaabaa" },
+    let no_sys: Vec<PartMessage> = [
+        PartMessage { role: "user", parts: [.Text { text: "he" }, .Text { text: "llo aaaaabaa" }] },
     ]
     let plain = Qwen3EncodeOptions {}
-    let enc_no_sys = encode_chat_qwen3_with_hints(tok, no_sys.view_of(), plain)
-    assert enc_no_sys.token_ids == tok.encode(format_chat_qwen3(no_sys.view_of(), plain))
+    let enc_no_sys = provide { Encoding.Bpe(tok) } { format_qwen3(no_sys.view_of(), plain) }
+    assert enc_no_sys.token_ids == tok.encode("<|im_start|>user\nhello aaaaabaa<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert enc_no_sys.prefix_hints.is_empty()
 
     // 2. System-only preamble -> 1 hint at exact end of leading system turn.
     let sys_text = "You are a careful assistant answering questions about hello and aaaaabaa."
-    let with_sys: Vec<ChatMessage> = [
-        ChatMessage { role: "system", content: sys_text.clone() },
-        ChatMessage { role: "user", content: "hello" },
+    let with_sys: Vec<PartMessage> = [
+        PartMessage { role: "system", parts: [.Text { text: sys_text.clone() }] },
+        PartMessage { role: "user", parts: [.Text { text: "hello" }] },
     ]
-    let enc_sys = encode_chat_qwen3_cached_with_hints(cache, tok, with_sys.view_of(), plain)
-    assert enc_sys.token_ids == tok.encode(format_chat_qwen3(with_sys.view_of(), plain))
+    let enc_sys = provide { Encoding.CachedBpe(tok, cache) } { format_qwen3(with_sys.view_of(), plain) }
+    assert enc_sys.token_ids == tok.encode("<|im_start|>system\n${sys_text}<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert enc_sys.prefix_hints.len() == 1u64
     let h0 = enc_sys.prefix_hints[0]
     assert h0 > 0u64 && h0 < enc_sys.token_ids.len()
@@ -388,16 +388,15 @@ test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact pre
         == "<|im_start|>system\n${sys_text}<|im_end|>\n"
 
     // 3. Multi-turn conversation -> records leading system boundary + completed assistant turn boundary.
-    let multi: Vec<ChatMessage> = [
-        ChatMessage { role: "system", content: sys_text.clone() },
-        ChatMessage { role: "user", content: "hello first turn" },
-        ChatMessage { role: "assistant", content: "hello answer one" },
-        ChatMessage { role: "user", content: "second turn" },
+    let multi: Vec<PartMessage> = [
+        PartMessage { role: "system", parts: [.Text { text: sys_text.clone() }] },
+        PartMessage { role: "user", parts: [.Text { text: "hello first turn" }] },
+        PartMessage { role: "assistant", parts: [.Text { text: "hello answer one" }] },
+        PartMessage { role: "user", parts: [.Text { text: "second turn" }] },
     ]
     let vision = Qwen3EncodeOptions { enable_thinking: true, vl: true }
-    let enc_multi = encode_chat_qwen3_cached_with_hints(cache, tok, multi.view_of(), vision)
-    let enc_multi_uncached = encode_chat_qwen3_with_hints(tok, multi.view_of(), vision)
-    assert enc_multi.token_ids == tok.encode(format_chat_qwen3(multi.view_of(), vision))
+    let enc_multi = provide { Encoding.CachedBpe(tok, cache) } { format_qwen3(multi.view_of(), vision) }
+    let enc_multi_uncached = provide { Encoding.Bpe(tok) } { format_qwen3(multi.view_of(), vision) }
     assert enc_multi.token_ids == enc_multi_uncached.token_ids
     assert enc_multi.prefix_hints == enc_multi_uncached.prefix_hints
     assert enc_multi.prefix_hints.len() == 2u64

@@ -31,41 +31,6 @@ priv fn push_tensor_info(mut b: std.bytes.Bytes, name: str, dims: [u64], dtype_i
     b.push_u64_le(offset)
 }
 
-priv fn make_q5_k_test_block() -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    // d = 0.5 (f16 bits 0x3800), dmin = 0.25 (f16 bits 0x3400)
-    b.push_u16_le(0x3800u16)
-    b.push_u16_le(0x3400u16)
-    // 12-byte packed scales/mins covering all 8 sub-blocks (j < 4 and j >= 4):
-    // j=0..3: sc = [1, 2, 3, 4], m = [5, 6, 7, 8]
-    // j=4..7: sc = [17 (lo=1, hi=1), 34 (lo=2, hi=2), 51 (lo=3, hi=3), 20 (lo=4, hi=1)]
-    //         m  = [18 (lo=2, hi=1), 35 (lo=3, hi=2), 52 (lo=4, hi=3), 21 (lo=5, hi=1)]
-    let sc_hi: [u8; 4] = [1u8, 2u8, 3u8, 1u8]
-    let mn_hi: [u8; 4] = [1u8, 2u8, 3u8, 1u8]
-    b.push_byte(1u8 | (sc_hi[0] << 6u8))
-    b.push_byte(2u8 | (sc_hi[1] << 6u8))
-    b.push_byte(3u8 | (sc_hi[2] << 6u8))
-    b.push_byte(4u8 | (sc_hi[3] << 6u8))
-    b.push_byte(5u8 | (mn_hi[0] << 6u8))
-    b.push_byte(6u8 | (mn_hi[1] << 6u8))
-    b.push_byte(7u8 | (mn_hi[2] << 6u8))
-    b.push_byte(8u8 | (mn_hi[3] << 6u8))
-    b.push_byte(1u8 | (2u8 << 4u8))
-    b.push_byte(2u8 | (3u8 << 4u8))
-    b.push_byte(3u8 | (4u8 << 4u8))
-    b.push_byte(4u8 | (5u8 << 4u8))
-
-    // qh[32]: set bit pattern cycling across lanes to exercise all 8 high-bit masks (1,2,4,8,16,32,64,128).
-    for l in 0u64..32u64 {
-        b.push_byte(((l * 37u64 + 0xA5u64) & 255u64).to_u8())
-    }
-    // qs[128]: low/high nibbles vary per chunk and lane.
-    for i in 0u64..128u64 {
-        b.push_byte(((i * 13u64 + 7u64) & 255u64).to_u8())
-    }
-    std.bytes.Bytes.into_vec(move b)
-}
-
 test "quantization layouts, byte sizes, and shape/overflow validation" {
     assert QuantType.from_ggml_id(0u32)? == .F32
     assert QuantType.from_ggml_id(1u32)? == .F16
@@ -99,67 +64,6 @@ test "quantization layouts, byte sizes, and shape/overflow validation" {
     assert (try tensor_num_elements([1u64 << 40u64, 1u64 << 30u64])).is_err()
     assert (try tensor_byte_size(.F32, [std.u64.MAX / 2u64, 1u64])).is_err()
     assert (try tensor_byte_size(.Q5K, [std.u64.MAX - 255u64, 2u64])).is_err()
-}
-
-test "Q5_K, F16, and F32 reference dequantization matches exact formulas" {
-    let blk = make_q5_k_test_block()
-    assert blk.len() == 176u64
-    let out = dequantize_to_f32(.Q5K, blk.view_of(), [256u64])?
-    assert out.len() == 256u64
-
-    let exp_sc: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 17u8, 34u8, 51u8, 20u8]
-    let exp_mn: [u8; 8] = [5u8, 6u8, 7u8, 8u8, 18u8, 35u8, 52u8, 21u8]
-    let d = 0.5f32
-    let dmin = 0.25f32
-    let u1: u8 = 1u8
-    let u2: u8 = 2u8
-    for chunk in 0u64..4u64 {
-        let d1 = d * exp_sc[chunk * 2u64].to_f32()
-        let m1 = dmin * exp_mn[chunk * 2u64].to_f32()
-        let d2 = d * exp_sc[chunk * 2u64 + 1u64].to_f32()
-        let m2 = dmin * exp_mn[chunk * 2u64 + 1u64].to_f32()
-        for l in 0u64..32u64 {
-            let ql = blk[48u64 + chunk * 32u64 + l]
-            let qh = blk[16u64 + l]
-            let q1 = (ql & 15u8) + (if (qh & u1) != 0u8 { 16u8 } else { 0u8 })
-            let q2 = (ql >> 4u8) + (if (qh & u2) != 0u8 { 16u8 } else { 0u8 })
-            let v1 = d1 * q1.to_f32() - m1
-            let v2 = d2 * q2.to_f32() - m2
-            assert out[chunk * 64u64 + l] == v1
-            assert out[chunk * 64u64 + 32u64 + l] == v2
-        }
-        if chunk < 3u64 {
-            u1 = u1 << 2u8
-            u2 = u2 << 2u8
-        }
-    }
-
-    // F16 decoding: +1.0 (0x3C00), -2.5 (0xC100), smallest subnormal (0x0001), -0.0 (0x8000).
-    let f16_bytes = std.bytes.Bytes.new()
-    f16_bytes.push_u16_le(0x3C00u16)
-    f16_bytes.push_u16_le(0xC100u16)
-    f16_bytes.push_u16_le(0x0001u16)
-    f16_bytes.push_u16_le(0x8000u16)
-    let f16_out = dequantize_to_f32(.F16, f16_bytes.view_of(), [4u64])?
-    assert f16_out[0] == 1.0f32
-    assert f16_out[1] == -2.5f32
-    assert std.f32.to_bits(f16_out[2]) == 0x33800000u32
-    assert std.f32.to_bits(f16_out[3]) == 0x80000000u32
-
-    // F32 decoding and wrong-length buffer rejection.
-    let f32_bytes = std.bytes.Bytes.new()
-    f32_bytes.push_u32_le(std.f32.to_bits(3.25f32))
-    f32_bytes.push_u32_le(std.f32.to_bits(-7.5f32))
-    let f32_out = dequantize_to_f32(.F32, f32_bytes.view_of(), [2u64])?
-    assert f32_out[0] == 3.25f32 && f32_out[1] == -7.5f32
-    assert (try dequantize_to_f32(.F32, f32_bytes.view_of(), [3u64])).is_err()
-    let dst = Vec.filled(1, 0.0f32)
-    let short = try dequantize_into(.F32, f32_bytes.view_of(), [2], mut dst.view_of_mut())
-    assert short is .Err(QuantError.InvalidBufferLength { expected: 2, actual: 1 })
-    assert dst[0] == 0.0f32
-    dst.push(0.0f32)
-    dequantize_into(.F32, f32_bytes.view_of(), [2], mut dst.view_of_mut())?
-    assert dst == f32_out
 }
 
 test "GGUF v3 parses all 13 metadata types, nested arrays, vocab, and F32/F16/Q5_K tensors" {
@@ -292,8 +196,11 @@ test "GGUF v3 parses all 13 metadata types, nested arrays, vocab, and F32/F16/Q5
     b.push_u16_le(0x0000u16)
     pad_to_align(mut b, 64u64)
 
-    // offset 128: Q5_K block (176B)
-    let q5k_blk = make_q5_k_test_block()
+    // offset 128: Q5_K block payload (176B)
+    let q5k_blk: Vec<u8> = Vec.with_capacity(Q5_K_BLOCK_BYTES)
+    for i in 0u64..Q5_K_BLOCK_BYTES {
+        q5k_blk.push(((i * 37u64 + 11u64) & 255u64).to_u8())
+    }
     b.push_bytes(q5k_blk.view_of())
 
     let file = File.from_bytes(std.bytes.Bytes.into_vec(move b))?
@@ -318,13 +225,11 @@ test "GGUF v3 parses all 13 metadata types, nested arrays, vocab, and F32/F16/Q5
     assert file.meta_i64("k.i64")? == -9000000000i64
     assert file.meta_f64("k.f64")? == 1.25
 
-    // Type mismatch and missing key errors.
+    // Type mismatch and missing key errors, including nested array parsed during indexing.
+    assert file.has_meta("k.nested")
+    assert (try file.meta_u32("k.nested")) is .Err(.MetadataTypeMismatch { .. })
     assert (try file.meta_u32("k.str")).is_err()
     assert (try file.meta_u32("does.not.exist")) == .Err(Error.MissingMetadata { key: "does.not.exist" })
-
-    // Nested array via generic meta_value.
-    let nested = file.meta_value("k.nested")?
-    assert nested is .Array { elem_type: .Array, .. }
 
     let vocab = file.read_vocab()?
     assert vocab.model == "gpt2"
@@ -338,13 +243,19 @@ test "GGUF v3 parses all 13 metadata types, nested arrays, vocab, and F32/F16/Q5
     // Tensor metadata, zero-copy bytes, and read_tensor_into.
     let tf32 = file.tensor("t_f32")?
     assert tf32.dtype == .F32 && tf32.offset == 0u64 && tf32.file_offset == data_start && tf32.byte_size == 16u64
-    let f32_vals = dequantize_to_f32(tf32.dtype, file.tensor_bytes(tf32)?, tf32.dims.view_of())?
-    assert f32_vals[0] == 1.0f32 && f32_vals[3] == 4.0f32
+    let f32_raw = file.tensor_bytes(tf32)?
+    assert f32_raw.len() == 16u64
+    assert std.bytes.load_u32_le(f32_raw, 0u64) == std.f32.to_bits(1.0f32)
+    assert std.bytes.load_u32_le(f32_raw, 12u64) == std.f32.to_bits(4.0f32)
 
     let tf16 = file.tensor("t_f16")?
     assert tf16.dtype == .F16 && tf16.file_offset == data_start + 64u64 && tf16.byte_size == 8u64
-    let f16_vals = dequantize_to_f32(tf16.dtype, file.tensor_bytes_by_name("t_f16")?, tf16.dims.view_of())?
-    assert f16_vals[0] == 1.0f32 && f16_vals[1] == -2.0f32 && f16_vals[2] == 0.5f32 && f16_vals[3] == 0.0f32
+    let f16_raw = file.tensor_bytes_by_name("t_f16")?
+    assert f16_raw.len() == 8u64
+    assert std.bytes.load_u16_le(f16_raw, 0u64) == 0x3C00u16
+    assert std.bytes.load_u16_le(f16_raw, 2u64) == 0xC000u16
+    assert std.bytes.load_u16_le(f16_raw, 4u64) == 0x3800u16
+    assert std.bytes.load_u16_le(f16_raw, 6u64) == 0x0000u16
 
     let tq5 = file.tensor("t_q5k")?
     assert tq5.dtype == .Q5K && tq5.file_offset == data_start + 128u64 && tq5.byte_size == 176u64
@@ -615,8 +526,10 @@ test "GGUF v3 opens real file via mmap and rejects malformed inputs" {
         let opened = File.open(path)?
         defer File.close(move opened)
         assert opened.meta_str("general.name")? == "mini"
-        let vals = dequantize_to_f32(.F32, opened.tensor_bytes_by_name("bias")?, [2u64])?
-        assert vals[0] == 1.5f32 && vals[1] == -2.25f32
+        let raw = opened.tensor_bytes_by_name("bias")?
+        assert raw.len() == 8u64
+        assert std.bytes.load_u32_le(raw, 0u64) == std.f32.to_bits(1.5f32)
+        assert std.bytes.load_u32_le(raw, 4u64) == std.f32.to_bits(-2.25f32)
 
         assert expect_open_err(dir.join("missing.gguf")?) is .Io { .. }
     }

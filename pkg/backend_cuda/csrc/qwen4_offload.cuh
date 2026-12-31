@@ -59,20 +59,6 @@ struct OffloadPool {
         for (auto ev : ready) if (ev) cudaEventDestroy(ev);
     }
 
-    // The copy stream fills the alternate buffer while the current layer runs.
-    // Waits bind to the most recent event record at enqueue time. Each slot
-    // alternates between a release on the compute stream and a copy completion.
-    void prefetch(size_t layer, cudaStream_t compute, cudaStream_t copy) const {
-        if (layer >= layers.size()) return;
-        const auto& l = layers[layer];
-        auto event = ready[layer % 2];
-        check_cuda(cudaEventRecord(event, compute), "release expert staging buffer");
-        check_cuda(cudaStreamWaitEvent(copy, event, 0), "wait for expert staging buffer");
-        check_cuda(cudaMemcpyAsync(l.staged, l.base.host, l.bytes, cudaMemcpyHostToDevice, copy),
-                   "prefetch Qwen4 experts");
-        check_cuda(cudaEventRecord(event, copy), "record expert prefetch");
-        standard_prefetch_h2d_bytes += l.bytes;
-    }
 
     static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* msg) {
         if (a != 0 && b > UINT64_MAX / a) throw std::runtime_error(msg);

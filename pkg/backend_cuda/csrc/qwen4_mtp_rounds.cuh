@@ -197,6 +197,16 @@ __global__ void prepare_round_kernel(
     }
 }
 
+#if CUDART_VERSION >= 12080
+// Zeroes draft_sampling temperatures on a suffix-hit branch so Stage-1 SKIP_GREEDY
+// skips reading unwritten d_single_draft_logits without extra verifier flags.
+__global__ void zero_draft_sampling_temp_kernel(
+    GpuSamplingParams* __restrict__ draft_sampling, uint32_t count
+) {
+    if (threadIdx.x < count) draft_sampling[threadIdx.x].temperature = 0.0f;
+}
+#endif
+
 struct RoundPleWorkItem {
     const qwen4::NgramTable* ngram = nullptr;
     const std::vector<std::vector<int64_t>>* ple_hists = nullptr;
@@ -272,7 +282,6 @@ struct RoundsEngine {
     // Token history uses the same physical slots as KV.
     int ngram_size = 24;
     int ngram_window = 32768;
-    DeviceBuf d_history;      // [total_kv_slots] uint32
 #endif
 
     // Dedicated PLE staging for B == 1 speculative rounds (isolated from submit_step double buffers).
@@ -511,11 +520,7 @@ struct RoundsEngine {
         }
         progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
 #if CUDART_VERSION >= 12080
-        if (ngram_size > 0) {
-            const size_t hist_bytes = static_cast<size_t>(st.total_kv_slots) * sizeof(uint32_t);
-            d_history.ensure(hist_bytes);
-            check_cuda(cudaMemsetAsync(d_history.ptr, 0, hist_bytes, st.stream), "zero qwen4 ngram history");
-        }
+        if (ngram_size > 0) st.enable_token_history();
 #endif
         captured_q4_gen = q4.graph_gen;
         captured_mtp_gen = mtp.buf_gen;
@@ -677,7 +682,7 @@ struct RoundsEngine {
             if (ngram_size > 0) {
                 qwen4_ngram::record_step_history_kernel<<<(q_len + 255) / 256, 256, 0, st.stream>>>(
                     target.tokens + qs, target.slots + qs, static_cast<int>(q_len),
-                    d_history.as<uint32_t>(), prev_tokens_dev,
+                    st.token_history.template as<uint32_t>(), prev_tokens_dev,
                     skip_mask_dev ? (skip_mask_dev + qs) : nullptr);
                 check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel");
             }
@@ -955,7 +960,7 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
             auto propose = [&](cudaGraphConditionalHandle handle) {
                 qwen4_ngram::propose_kernel<<<1, wide ? 32 : 512, 0, st.stream>>>(
-                    handle, d_history.as<uint32_t>(), d_bt, d_pod->verify_slots, d_pod->verify_tokens,
+                    handle, st.token_history.template as<uint32_t>(), d_bt, d_pod->verify_slots, d_pod->verify_tokens,
                     &d_pod->kv_position, mtp.d_draft_tokens.as<uint32_t>(),
                     static_cast<int>(st.block_size), static_cast<int>(drafts), ngram_size, ngram_window,
                     wide ? &d_pod->period : nullptr, d_pod->used_suffix);
@@ -966,6 +971,10 @@ struct RoundsEngine {
                 mtp.run_layer_forward_explicit(
                     st, q4, dm0, d_pod->seq_slot, 1, 1, st.graph_max_blocks, false, 1,
                     nullptr, d_pod->draft_hidden_src, nullptr, nullptr, 0, nullptr);
+                if (use_logits_draft && !wide) {
+                    zero_draft_sampling_temp_kernel<<<1, drafts, 0, st.stream>>>(d_pod->draft_sampling, drafts);
+                    check_cuda(cudaGetLastError(), "zero_draft_sampling_temp_kernel");
+                }
             };
             if (wide) {
                 dgraph = GraphEntry::capture(st.stream, [&] {
@@ -1114,7 +1123,7 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
                 if (ngram_size > 0) {
                     qwen4_ngram::commit_kernel<<<1, wide_suffix ? 512 : 32, 0, st.stream>>>(
-                        d_history.as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>(),
+                        st.token_history.template as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>(),
                         d_bt, &d_pod->kv_position, static_cast<int>(st.block_size),
                         wide_suffix ? ngram_size : 0, ngram_window, K,
                         wide_suffix ? static_cast<int>(MAX_ROUND_VERIFY - 1) : 0);
@@ -1582,7 +1591,7 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
             if (ngram_size > 0) {
                 qwen4_spec::SuffixProposer::propose_batch(
-                    st.stream, d_history.as<uint32_t>(), ws, d_uv, dv,
+                    st.stream, st.token_history.template as<uint32_t>(), ws, d_uv, dv,
                     static_cast<int>(B), static_cast<int>(st.block_size),
                     ngram_size, ngram_window);
             } else
@@ -1695,7 +1704,7 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
             if (ngram_size > 0) {
                 qwen4_spec::SuffixProposer::commit_batch(
-                    st.stream, d_history.as<uint32_t>(), ws, d_uv, dv,
+                    st.stream, st.token_history.template as<uint32_t>(), ws, d_uv, dv,
                     static_cast<int>(B), static_cast<int>(st.block_size),
                     ngram_size, ngram_window, wide_suffix, static_cast<int>(MAX_ROUND_VERIFY - 1));
             } else

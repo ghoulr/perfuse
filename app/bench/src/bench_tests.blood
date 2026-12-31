@@ -57,3 +57,51 @@ test "passkey recall requires standalone text" {
     assert !recalled("AA-PK-ABCD-1234 or PK-ABCD-12345", "PK-ABCD-1234")
     assert recalled("PK-ABCD-1234X, PK-ABCD-1234.", "PK-ABCD-1234")
 }
+
+test "sampled extra-body honors max_completion_tokens precedence like the server" {
+    let turns: Vec<Turn> = [Turn { role: "user", content: "hi" }]
+    let cfg = Config { extra: r#"{"max_completion_tokens":32}"# }
+    assert sampled(cfg, turns, 128, "")?.limit == 32
+    cfg.extra = r#"{"max_completion_tokens":32,"max_tokens":null}"#
+    assert sampled(cfg, turns, 128, "")?.limit == 32
+    cfg.extra = r#"{"max_completion_tokens":null}"#
+    assert sampled(cfg, turns, 128, "")?.limit == 128
+    cfg.extra = r#"{"max_completion_tokens":0}"#
+    let zero: Option<Job> = try sampled(cfg, turns, 128, "")
+    assert zero.is_none()
+    cfg.extra = r#"{"max_completion_tokens":4294967296}"#
+    let overflow: Option<Job> = try sampled(cfg, turns, 128, "")
+    assert overflow.is_none()
+    cfg.extra = r#"{"max_tokens":null}"#
+    let missing: Option<Job> = try sampled(cfg, turns, 128, "")
+    assert missing.is_none()
+    cfg.extra = r#"{"response_format":{"type":"json_schema","json_schema":{"name":"d","schema":{"type":"object"}}}}"#
+    assert sampled(cfg, turns, 1, "")?.schema.is_empty()
+    cfg.endpoint = "completions"
+    cfg.extra = r#"{"max_completion_tokens":16}"#
+    let cmpl = sampled(cfg, turns, 128, "")?
+    assert cmpl.limit == 16 && cmpl.completions
+}
+
+test "batch json_schema validation asserts string formats" {
+    let raw = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"date"}],"response_format":{"type":"json_schema","json_schema":{"name":"d","schema":{"type":"object","properties":{"day":{"type":"string","format":"date"}},"required":["day"]}}}}"#
+    let job = batch_job(std.json.Cursor.new(raw), "stop")?
+    let bad = Reply { prompt: 5, generated: 4, chunks: 1, first: 10, finish: "stop", content: r#"{"day":"not-a-date"}"# }
+    assert (try completed(bad, job, 0, 5, 20)).is_err()
+    let good = Reply { prompt: 5, generated: 4, chunks: 1, first: 10, finish: "stop", content: r#"{"day":"2026-12-31"}"# }
+    assert (try completed(good, job, 0, 5, 20)).is_ok()
+}
+
+test "output digest preserves reasoning and content boundaries" {
+    let job = Job { body: "", limit: 8, allow_reasoning: true }
+    let a = completed(Reply { prompt: 5, generated: 2, chunks: 1, first: 10, finish: "stop", reasoning: "ab", content: "c" }, job, 0, 5, 20)?
+    let b = completed(Reply { prompt: 5, generated: 2, chunks: 1, first: 10, finish: "stop", reasoning: "a", content: "bc" }, job, 0, 5, 20)?
+    let c = completed(Reply { prompt: 5, generated: 2, chunks: 1, first: 10, finish: "stop", reasoning: "", content: "abc" }, job, 0, 5, 20)?
+    let d = completed(Reply { prompt: 5, generated: 2, chunks: 1, first: 10, finish: "stop", reasoning: "abc", content: "" }, job, 0, 5, 20)?
+    assert a.output_sha256 != b.output_sha256
+    assert a.output_sha256 != c.output_sha256
+    assert a.output_sha256 != d.output_sha256
+    assert b.output_sha256 != c.output_sha256
+    assert b.output_sha256 != d.output_sha256
+    assert c.output_sha256 != d.output_sha256
+}

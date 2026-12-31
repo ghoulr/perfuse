@@ -255,7 +255,7 @@ float compare_fp16_to_ref(const std::vector<fp16>& got, const std::vector<float>
     double sq_ref = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
         float g = __half2float(got[i]);
-        require(std::isfinite(g), "non-finite GPU output");
+        require(std::isfinite(g) && std::isfinite(ref[i]), "non-finite output or ref");
         float e = std::fabs(g - ref[i]);
         if (e > max_abs) max_abs = e;
         sq_err += static_cast<double>(e) * e;
@@ -2897,8 +2897,10 @@ void test_1m_tiered_kv_and_bench() {
                     for (int h = 0; h < IDX_H; ++h) {
                         float dot = 0.0f;
                         for (int d = 0; d < IDX_DK; ++d) {
+                            const __half_raw hr = __nv_cvt_fp8_to_halfraw(
+                                static_cast<__nv_fp8_storage_t>(h_k_data[pool_slot * IDX_DK + d]), __NV_E4M3);
                             dot += __half2float(h_qsa_q[(static_cast<size_t>(check_t) * IDX_H + h) * IDX_DK + d]) *
-                                   static_cast<float>(h_k_data[pool_slot * IDX_DK + d]);
+                                   __half2float(__half(hr));
                         }
                         tot += std::max(dot, 0.0f);
                     }
@@ -3831,7 +3833,10 @@ void test_fusion_point1_and_point2() {
                 require(a.size() == b.size(), tag + ": size mismatch");
                 float max_d = 0.0f;
                 for (size_t i = 0; i < a.size(); ++i) {
-                    max_d = std::max(max_d, std::fabs(__half2float(a[i]) - __half2float(b[i])));
+                    const float fa = __half2float(a[i]);
+                    const float fb = __half2float(b[i]);
+                    require(std::isfinite(fa) && std::isfinite(fb), tag + ": non-finite FP16 value");
+                    max_d = std::max(max_d, std::fabs(fa - fb));
                 }
                 require(max_d <= 1e-4f, tag + ": parity diff vs non-tiered = " + std::to_string(max_d));
             };
@@ -4004,7 +4009,31 @@ void test_fusion_point1_and_point2() {
         cnt_b_hw.alloc(static_cast<size_t>(T) * sizeof(int32_t));
         cnt_b_gen.alloc(static_cast<size_t>(T) * sizeof(int32_t));
 
+        constexpr uint8_t SENT_BASE = 0x11u, SENT_MMA = 0x22u, SENT_HW = 0x33u, SENT_GEN = 0x44u;
+        auto fill_sentinel = [&](DevBuf& buf, uint8_t pat) {
+            check_cuda(cudaMemsetAsync(buf.ptr, pat, sc_elems * sizeof(uint32_t), stream), "memset score sentinel");
+        };
+        auto scores_equal_valid = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+            for (int t = 0; t < T; ++t) {
+                const int nb_q = (NUM_POOLS * CR - (T - 1 - t)) / CR;
+                const size_t row = static_cast<size_t>(t) * NUM_POOLS;
+                if (!std::equal(a.begin() + row, a.begin() + row + nb_q, b.begin() + row)) return false;
+            }
+            return true;
+        };
+        auto verify_unwritten_tail = [&](const std::vector<uint32_t>& v, uint8_t pat, const char* tag) {
+            const uint32_t word = static_cast<uint32_t>(pat) * 0x01010101u;
+            for (int t = 0; t < T; ++t) {
+                const int nb_q = (NUM_POOLS * CR - (T - 1 - t)) / CR;
+                const size_t row = static_cast<size_t>(t) * NUM_POOLS;
+                for (int b = nb_q; b < NUM_POOLS; ++b) {
+                    require(v[row + b] == word, std::string(tag) + ": clobbered unwritten score tail");
+                }
+            }
+        };
+
         // Baseline WithCacheBonus = false
+        fill_sentinel(sc_base, SENT_BASE);
         sparse_index::QsaIndexedSelector::select(
             stream, d_q.as<fp16>(), store.view(),
             d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
@@ -4012,6 +4041,7 @@ void test_fusion_point1_and_point2() {
             T, 1, NUM_BLOCKS, NUM_POOLS, BLOCK, CR, IDX_H, IDX_DK, TOPK, T, false);
         check_cuda(cudaStreamSynchronize(stream), "sync f2 base");
         auto h_sc_base = sc_base.download<uint32_t>(sc_elems, stream);
+        verify_unwritten_tail(h_sc_base, SENT_BASE, "f2 base");
         auto h_sb_base = sb_base.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
         // Without bonus, pools 0..15 must be Top-16.
         for (int k = 0; k < TOPK; ++k) require(h_sb_base[k] == k, "base Top-16 must be pools 0..15");
@@ -4035,6 +4065,9 @@ void test_fusion_point1_and_point2() {
             d_bonus.alloc(sizeof(float));
 
             auto run_all_bonus_kernels = [&](float bonus_val) {
+                fill_sentinel(sc_b_mma, SENT_MMA);
+                fill_sentinel(sc_b_hw, SENT_HW);
+                fill_sentinel(sc_b_gen, SENT_GEN);
                 check_cuda(cudaMemcpyAsync(d_bonus.ptr, &bonus_val, sizeof(float), cudaMemcpyHostToDevice, stream), "set bonus");
                 sparse_index::QsaIndexedSelector::select_with_bonus(
                     stream, d_q.as<fp16>(), store.view(),
@@ -4063,7 +4096,11 @@ void test_fusion_point1_and_point2() {
             auto m0 = sc_b_mma.download<uint32_t>(sc_elems, stream);
             auto h0 = sc_b_hw.download<uint32_t>(sc_elems, stream);
             auto g0 = sc_b_gen.download<uint32_t>(sc_elems, stream);
-            require(m0 == h_sc_base && h0 == h_sc_base && g0 == h_sc_base,
+            verify_unwritten_tail(m0, SENT_MMA, "f2 mma bonus=0");
+            verify_unwritten_tail(h0, SENT_HW, "f2 hw bonus=0");
+            verify_unwritten_tail(g0, SENT_GEN, "f2 gen bonus=0");
+            require(scores_equal_valid(m0, h_sc_base) && scores_equal_valid(h0, h_sc_base) &&
+                    scores_equal_valid(g0, h_sc_base),
                     "WithCacheBonus=true with bonus=0 must be bit-exact to WithCacheBonus=false");
 
             // 2. bonus == 2.0f: exact +2.0f boost ONLY on GPU-hot pools across all 3 kernels!
@@ -4072,10 +4109,14 @@ void test_fusion_point1_and_point2() {
             auto mb = sc_b_mma.download<uint32_t>(sc_elems, stream);
             auto hb = sc_b_hw.download<uint32_t>(sc_elems, stream);
             auto gb = sc_b_gen.download<uint32_t>(sc_elems, stream);
+            verify_unwritten_tail(mb, SENT_MMA, "f2 mma bonus=2");
+            verify_unwritten_tail(hb, SENT_HW, "f2 hw bonus=2");
+            verify_unwritten_tail(gb, SENT_GEN, "f2 gen bonus=2");
             auto sbm = sb_b_mma.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
             auto sbh = sb_b_hw.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
             auto sbg = sb_b_gen.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
-            require(mb == hb && gb == hb, "3-kernel WithCacheBonus scores must match bit-for-bit");
+            require(scores_equal_valid(mb, hb) && scores_equal_valid(gb, hb),
+                    "3-kernel WithCacheBonus scores must match bit-for-bit");
             require(sbm == sbh && sbg == sbh, "3-kernel WithCacheBonus sel_blocks must match bit-for-bit");
 
             for (int t = 0; t < T; ++t) {
@@ -5103,11 +5144,11 @@ void test_adaptive_grouped_prefill() {
                 "t11 512K 34GiB must pick K=1 FP32");
 
         const auto p_512k_fp16 = grouped_prefill::GroupedPrefillPlanner::plan(
-            topo_hybrid, true, true, 0u, 524288u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 20ULL * GIB);
+            topo_hybrid, true, true, 0u, 524288u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 32ULL * GIB + 1024);
         require(p_512k_fp16.eligible &&
                 p_512k_fp16.staging_mode == grouped_prefill::ResidualStagingMode::Fp16 &&
-                p_512k_fp16.staging_bytes == 8ULL * GIB,
-                "t11 512K 20GiB must pick FP16");
+                p_512k_fp16.staging_bytes == 8ULL * GIB + 3ULL * 512 * 16384,
+                "t11 pinned chunks must push FP32 past the budget");
 
         const auto p_512k_oom = grouped_prefill::GroupedPrefillPlanner::plan(
             topo_hybrid, true, true, 0u, 524288u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 10ULL * GIB);
@@ -5470,7 +5511,7 @@ void test_adaptive_grouped_prefill() {
         ) {
             const uint64_t avail_ram = (force_mode == grouped_prefill::ResidualStagingMode::Fp32)
                 ? (64ULL * 1024ULL * 1024ULL * 1024ULL)
-                : ((static_cast<uint64_t>(total_tokens) * RES_DIM * sizeof(float) * 100ULL) / 60ULL);
+                : (((total_tokens + 3ULL * chunk_size) * RES_DIM * sizeof(float) * 100ULL) / 60ULL);
             const auto plan = grouped_prefill::GroupedPrefillPlanner::plan(
                 *topo_ptr, true, true, start_ctx, total_tokens, chunk_size,
                 kv_pool.single_layer_gpu_slots, static_cast<int>(SLOT_TOKENS), avail_ram);
@@ -5567,7 +5608,8 @@ void test_adaptive_grouped_prefill() {
 
         float max_logit_err = 0.0f;
         for (int v = 0; v < VOCAB_SIZE; ++v) {
-            require(std::isfinite(grp_logits[v]), std::string(label) + " non-finite grouped logit");
+            require(std::isfinite(ref_logits[v]) && std::isfinite(grp_logits[v]),
+                    std::string(label) + " non-finite logit");
             max_logit_err = std::max(max_logit_err, std::fabs(ref_logits[v] - grp_logits[v]));
         }
         require(max_logit_err < logit_tol,
@@ -5581,6 +5623,8 @@ void test_adaptive_grouped_prefill() {
             auto g_st = grp_m.gdn_states[g].download<float>(RES_DIM, stream);
             float max_gdn_err = 0.0f;
             for (int d = 0; d < RES_DIM; ++d) {
+                require(std::isfinite(r_st[d]) && std::isfinite(g_st[d]),
+                        std::string(label) + " GDN layer " + std::to_string(g) + " non-finite state");
                 max_gdn_err = std::max(max_gdn_err, std::fabs(r_st[d] - g_st[d]));
             }
             require(max_gdn_err < gdn_tol,
@@ -5620,6 +5664,8 @@ void test_adaptive_grouped_prefill() {
             const auto g_dec = grp_m.run_standard_span(stream, tokens, h_bt, dec_start + step, 1u, 1u);
             float max_dec_err = 0.0f;
             for (int v = 0; v < VOCAB_SIZE; ++v) {
+                require(std::isfinite(r_dec[v]) && std::isfinite(g_dec[v]),
+                        std::string(label) + " post-prefill decode step " + std::to_string(step) + " non-finite logit");
                 max_dec_err = std::max(max_dec_err, std::fabs(r_dec[v] - g_dec[v]));
             }
             require(max_dec_err < logit_tol,

@@ -380,6 +380,14 @@ __global__ void mtp_head_update_select_blocks_kernel(
 }
 
 struct DraftHeadState {
+    template <typename Visit>
+    void checkpoint_segments(Visit visit) {
+        if (!enabled) return;
+        visit(seq_prompt_mask, mask_words * sizeof(uint32_t));
+        visit(seq_scores, n128 * sizeof(float));
+        visit(seq_active_blocks, active_blocks * sizeof(uint16_t));
+    }
+
     bool enabled = false;
     int vocab_size = 0;
     int n128 = 0;

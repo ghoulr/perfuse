@@ -117,3 +117,66 @@ test "applicator truth and annotation membership for every three-branch outcome"
     assert space.states_len() == 64
     assert space.generated_edges() == 256
 }
+
+priv fn check_compiled_vs_registry(
+    vocab: std.sync.Shared<VocabIndex>, eos: u32, schema: str, instances: [str], static_only: bool,
+) needs { std.r#test.Asserts } fails { Error } {
+    let registry = SchemaRegistry.parse(schema)?
+    let compiled = try compile_json_schema(schema)
+    let any_valid = false
+    for instance in instances {
+        let expected = registry.validate(instance, .{ assert_formats: true })?
+        any_valid = any_valid || expected
+        if compiled is .Ok(g) {
+            let m = Matcher.new(vocab.share(), g.clone())
+            defer Matcher.close(move m)
+            let actual = verify_sequence(mut m, bytes_to_single_byte_tokens(instance), eos, true)
+            std.r#test.assert_eq("$schema on $instance", actual, expected)
+        }
+    }
+    if compiled is .Ok(g) {
+        if static_only { std.r#test.assert_eq(schema, any_valid && g.schema.is_none(), true) }
+    } else {
+        std.r#test.assert_eq(schema, any_valid, false)
+    }
+}
+
+test "static numeric and nullable compilation agrees with SchemaRegistry across all bound combinations" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let instances: Vec<str> = ["null", "-2", "-1.5", "-1", "0", "0.5", "1", "1.5", "2", "\"a\"", "true"]
+    for kind in ["", r#""type":"integer""#, r#""type":"number""#, r#""type":["integer","null"]"#, r#""type":["number","null"]"#] {
+        for lo in ["", r#""minimum":1.1"#, r#""exclusiveMinimum":0"#, r#""minimum":-1.9"#] {
+            for hi in ["", r#""maximum":1.9"#, r#""exclusiveMaximum":1"#, r#""maximum":-1.1"#] {
+                let parts: Vec<str> = []
+                if !kind.is_empty() { parts.push(kind.clone()) }
+                if !lo.is_empty() { parts.push(lo.clone()) }
+                if !hi.is_empty() { parts.push(hi.clone()) }
+                let schema = "{${std.text.join(parts, ",")}}"
+                check_compiled_vs_registry(vocab, eos, schema, instances.view_of(), true)?
+            }
+        }
+    }
+}
+
+test "static $ref compilation and degradation agree with SchemaRegistry across escaped and nested targets" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let instances: Vec<str> = ["1", "2", "3", "4", "null", "true", "\"sub\"", "\"other\""]
+    let defs = r#""$defs":{"x/properties/v":{"const":1},"x":{"properties":{"v":{"const":2}}},"anchored":{"$anchor":"anchor_v","type":"integer","minimum":3,"maximum":4},"sub":{"$id":"https://example.org/sub","$defs":{"leaf":{"const":"sub"}}},"empty_int":{"type":["integer","null"],"minimum":1.1,"maximum":1.9},"dead_int":{"type":"integer","minimum":1.1,"maximum":1.9}}"#
+    for ptr in [
+        r"#/$defs/x/properties/v", r"#/$defs/x~1properties~1v", r"#/$defs/x%2Fproperties%2Fv",
+        r"#anchor_v", r"https://example.org/sub#/$defs/leaf", r"#/$defs/empty_int", r"#/$defs/dead_int",
+    ] {
+        let ref = "\"$$ref\":\"$ptr\""
+        for (body, static_only) in [
+            (ref.clone(), true), ("$ref,\"not\":{\"const\":2}", false),
+            ("$ref,\"type\":[\"integer\",\"string\"]", false),
+            ("\"anyOf\":[{$ref},{\"const\":true}]", true),
+        ] {
+            check_compiled_vs_registry(vocab, eos, "{$defs,$body}", instances.view_of(), static_only)?
+        }
+    }
+}

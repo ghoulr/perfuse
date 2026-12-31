@@ -14,7 +14,7 @@ Build & run:
 
 #include "kv_transfer.cuh"
 #include "perfuse_cuda_ops.h"
-#include "cuda_test_common.cuh"
+#include "cuda_safetensors.cuh"
 #include "qwen4_kv.cuh"
 #include "state_cache.cuh"
 #include "tiered_slot_cache.cuh"
@@ -196,18 +196,15 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
 
 void test_checkpoint_pool_roundtrip() {
     state_io::CheckpointLayout lay{};
-    lay.num_gdn_layers = 4;
-    lay.gdn_rec_bytes = 512ULL * 1024;                     // 512 KiB * 4 = 2 MiB
-    lay.gdn_conv_bytes = 8192ULL * 3 * sizeof(__half);     // 48 KiB * 4 = 192 KiB
-    lay.ple_conv_bytes = 8192ULL * 3 * sizeof(__half);     // 48 KiB
-    lay.num_full_layers = 2;
-    lay.qsa_raw_k_bytes = 64ULL * 128 * sizeof(__half);    // 16 KiB * 2 = 32 KiB
-    lay.mtp_carry_bytes = 8192ULL * sizeof(__half);        // 16 KiB
-    lay.mtp_qsa_raw_k_bytes = 64ULL * 128 * sizeof(__half);// 16 KiB
-    lay.draft_mask_bytes = 256;
-    lay.draft_scores_bytes = 1940 * sizeof(float);
-    lay.draft_active_bytes = 192 * sizeof(uint16_t);
-    lay.finalize();
+    for (int g = 0; g < 4; ++g) {
+        lay.append(512 * 1024);
+        lay.append(48 * 1024);
+    }
+    lay.append(48 * 1024);
+    for (int i = 0; i < 4; ++i) lay.append(16 * 1024);
+    lay.append(256);
+    lay.append(1940 * sizeof(float));
+    lay.append(192 * sizeof(uint16_t));
 
     const size_t ckpt_bytes = lay.total_bytes;
     require(ckpt_bytes > 2ULL * 1024 * 1024 && ckpt_bytes < 4ULL * 1024 * 1024,
@@ -294,9 +291,7 @@ void test_checkpoint_pool_roundtrip() {
 
 void test_checkpoint_cross_stream_zero_and_rollback() {
     state_io::CheckpointLayout lay{};
-    lay.num_gdn_layers = 1;
-    lay.gdn_rec_bytes = 256 * 1024; // 256 KiB
-    lay.finalize();
+    lay.append(256 * 1024);
 
     state_io::CheckpointPool pool;
     pool.init(lay);
@@ -660,66 +655,6 @@ void test_subblock_tiered_strata_and_cow() {
 // Minimal Safetensors Loader for Real 3.0 bpw Qwen4-35B-A3B End-to-End Test
 // ============================================================================
 
-struct JsonScanner {
-    const char* s;
-    size_t len;
-    size_t i = 0;
-
-    void skip_ws() {
-        while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
-    }
-    std::string parse_str() {
-        skip_ws();
-        require(i < len && s[i] == '"', "expected json string");
-        ++i;
-        std::string out;
-        while (i < len && s[i] != '"') {
-            if (s[i] == '\\' && i + 1 < len) { ++i; out.push_back(s[i++]); }
-            else out.push_back(s[i++]);
-        }
-        require(i < len && s[i] == '"', "unterminated json string");
-        ++i;
-        return out;
-    }
-    int64_t parse_i64() {
-        skip_ws();
-        bool neg = false;
-        if (i < len && s[i] == '-') { neg = true; ++i; }
-        int64_t v = 0;
-        while (i < len && s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i++] - '0'); }
-        return neg ? -v : v;
-    }
-    void skip_val() {
-        skip_ws();
-        require(i < len, "unexpected json eof");
-        if (s[i] == '"') { (void)parse_str(); return; }
-        if (s[i] == '{') {
-            ++i; skip_ws();
-            if (i < len && s[i] == '}') { ++i; return; }
-            while (i < len) {
-                (void)parse_str(); skip_ws();
-                if (i < len && s[i] == ':') ++i;
-                skip_val(); skip_ws();
-                if (i < len && s[i] == ',') { ++i; continue; }
-                if (i < len && s[i] == '}') { ++i; return; }
-                require(false, "bad json object");
-            }
-        }
-        if (s[i] == '[') {
-            ++i; skip_ws();
-            if (i < len && s[i] == ']') { ++i; return; }
-            while (i < len) {
-                skip_val(); skip_ws();
-                if (i < len && s[i] == ',') { ++i; continue; }
-                if (i < len && s[i] == ']') { ++i; return; }
-                require(false, "bad json array");
-            }
-        }
-        while (i < len && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
-               s[i] != ' ' && s[i] != '\n' && s[i] != '\r' && s[i] != '\t') ++i;
-    }
-};
-
 uint32_t dtype_from_str(const std::string& d) {
     if (d == "BF16") return 0;
     if (d == "F16") return 1;
@@ -747,71 +682,18 @@ void load_safetensors_shard(uint64_t handle, const std::string& path) {
     require(p != MAP_FAILED, "mmap shard failed");
     const uint8_t* mapped = static_cast<const uint8_t*>(p);
 
-    uint64_t hlen = 0;
-    std::memcpy(&hlen, mapped, sizeof(hlen));
-    const size_t data_off = 8 + static_cast<size_t>(hlen);
-    JsonScanner js{reinterpret_cast<const char*>(mapped + 8), static_cast<size_t>(hlen), 0};
-    js.skip_ws();
-    require(js.s[js.i] == '{', "shard header must start with {");
-    ++js.i;
-
+    uint64_t data_off;
     const std::string lm_prefix = "model.language_model.";
-    while (js.i < js.len) {
-        js.skip_ws();
-        if (js.s[js.i] == '}') break;
-        std::string key = js.parse_str();
-        js.skip_ws();
-        require(js.s[js.i++] == ':', "expected :");
-        if (key == "__metadata__") {
-            js.skip_val();
-        } else {
-            js.skip_ws();
-            require(js.s[js.i++] == '{', "expected tensor obj");
-            std::string dtype;
-            std::vector<int64_t> shape;
-            size_t start = 0, end = 0;
-            while (js.i < js.len) {
-                js.skip_ws();
-                if (js.s[js.i] == '}') { ++js.i; break; }
-                std::string f = js.parse_str();
-                js.skip_ws();
-                require(js.s[js.i++] == ':', "expected :");
-                if (f == "dtype") {
-                    dtype = js.parse_str();
-                } else if (f == "shape") {
-                    js.skip_ws(); require(js.s[js.i++] == '[', "expected [");
-                    while (js.i < js.len) {
-                        js.skip_ws();
-                        if (js.s[js.i] == ']') { ++js.i; break; }
-                        shape.push_back(js.parse_i64());
-                        js.skip_ws();
-                        if (js.s[js.i] == ',') ++js.i;
-                    }
-                } else if (f == "data_offsets") {
-                    js.skip_ws(); require(js.s[js.i++] == '[', "expected [");
-                    start = static_cast<size_t>(js.parse_i64());
-                    js.skip_ws(); if (js.s[js.i] == ',') ++js.i;
-                    end = static_cast<size_t>(js.parse_i64());
-                    js.skip_ws(); require(js.s[js.i++] == ']', "expected ]");
-                } else {
-                    js.skip_val();
-                }
-                js.skip_ws();
-                if (js.s[js.i] == ',') ++js.i;
-            }
-            if (key.rfind(lm_prefix, 0) == 0) {
-                key = "model." + key.substr(lm_prefix.size());
-            }
-            require_api(perfuse_cuda_load_weight(
-                handle,
-                reinterpret_cast<const uint8_t*>(key.data()), key.size(),
-                dtype_from_str(dtype),
-                shape.data(), shape.size(),
-                mapped + data_off + start, end - start
-            ), ("load_weight " + key).c_str());
-        }
-        js.skip_ws();
-        if (js.i < js.len && js.s[js.i] == ',') ++js.i;
+    for (auto& entry : perfuse_test::parse_safetensors_header(path, data_off)) {
+        auto& key = entry.name;
+        if (key.rfind(lm_prefix, 0) == 0) key = "model." + key.substr(lm_prefix.size());
+        require(data_off <= fsize && entry.off_begin <= entry.off_end &&
+                entry.off_end <= fsize - data_off, "invalid tensor range: " + key);
+        require_api(perfuse_cuda_load_weight(
+            handle, reinterpret_cast<const uint8_t*>(key.data()), key.size(),
+            dtype_from_str(entry.dtype), entry.shape.data(), entry.shape.size(),
+            mapped + data_off + entry.off_begin, entry.off_end - entry.off_begin
+        ), ("load_weight " + key).c_str());
     }
 
     munmap(p, fsize);
@@ -1136,14 +1018,13 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
         uint32_t pos = 192;
         uint32_t cur_anchor = anchor;
         for (int r = 0; r < 4; ++r) {
-            uint32_t rslot = 0;
-            require_api(perfuse_cuda_submit_mtp_round(handle, sid, cur_anchor, pos, bt.data(), bt.size(), 4u, &rslot),
-                        "submit_mtp_round");
-            uint32_t toks[8] = {};
-            uint32_t cnt = 0;
-            uint32_t sready = 0;
-            require_api(perfuse_cuda_collect_mtp_round_info(handle, rslot, toks, 5, &cnt, &sready),
-                        "collect_mtp_round_info");
+            const PerfuseCudaSpecSeq seq{sid, cur_anchor, pos, pos, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                0, static_cast<uint32_t>(bt.size()), 0, {0.f, 1.f, 0, 0, 0.f, 0.f, 1.f}};
+            uint32_t rslot = 0, toks[5] = {}, cnt = 0;
+            require_api(perfuse_cuda_submit_speculative_round(
+                handle, &seq, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "submit migrated round");
+            require_api(perfuse_cuda_collect_speculative_round(
+                handle, rslot, toks, 5, &cnt, 1, nullptr, 0), "collect migrated round");
             require(cnt >= 1 && cnt <= 5, "valid MTP accepted count");
             out_counts.push_back(cnt);
             for (uint32_t k = 0; k < cnt; ++k) emitted.push_back(toks[k]);

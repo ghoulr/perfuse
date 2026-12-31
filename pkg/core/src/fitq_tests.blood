@@ -485,7 +485,7 @@ test "FITQ2 validation rejects malformed manifest, integrity, index, padding, pa
         let _ = load_fitq_plan(dir.path(), qcfg, "qwen4_moe")?
 
         // Tampered signature, bad weights_sha256, partial, trim, required_features, forbidden stats,
-        // non-128 a8_block_size, legacy t4 code, unsupported packedrow, broken sign_in pairing.
+        // non-128 a8_block_size, legacy t4 code, unsupported packedrow.
         let bad_manifests: Vec<str> = [
             valid_manifest.replace(r#""effort":"1x""#, r#""effort":"2x""#),
             sign_manifest_json(valid_manifest.replace(r#""effort":"1x""#, r#""effort":"2x""#))?,
@@ -496,8 +496,12 @@ test "FITQ2 validation rejects malformed manifest, integrity, index, padding, pa
             sign_manifest_json(valid_manifest.replace(r#""a8_block_size":128"#, r#""a8_block_size":64"#))?,
             sign_manifest_json(valid_manifest.replace(r#""code":"fq3""#, r#""code":"t4""#))?,
             sign_manifest_json(valid_manifest.replace(r#""kind":"int8row""#, r#""kind":"packedrow""#))?,
-            sign_manifest_json(valid_manifest.replace(r#""sign_in":"MTP.in.fc""#, r#""sign_in":"L0.missing""#))?,
         ]
+        // Pairing must fail before the stale weights digest could mask the missing reference.
+        let unpaired = sign_manifest_json(valid_manifest.replace(r#""sign_in":"MTP.in.fc""#, r#""sign_in":"L0.missing""#))?
+        std.sys.write_text(dir.join("fitq_manifest.json")?, unpaired)?
+        assert (try load_fitq_plan(dir.path(), qcfg, "qwen4_moe")) is .Err(.InvalidWeights { msg }) &&
+            msg.contains("references missing sign_in L0.missing")
         for bad in bad_manifests {
             std.sys.write_text(dir.join("fitq_manifest.json")?, bad)?
             assert (try load_fitq_plan(dir.path(), qcfg, "qwen4_moe")).is_err()

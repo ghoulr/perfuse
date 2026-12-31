@@ -37,7 +37,7 @@ priv fn materialize(item: std.json.Cursor) -> Vec<Turn> fails { std.json.Bad } {
     turns
 }
 
-priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Job fails { std.json.Bad } {
+priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Job fails { std.json.Bad, Invalid } {
     let fields = Map.new<str, std.json.Value>()
     fields.insert("model", .Str { value: cfg.model.clone() })
     fields.insert("max_tokens", std.json.Value.from_u64(limit))
@@ -60,11 +60,7 @@ priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Jo
     if cfg.cache != "omit" { fields.insert("cache_prompt", .Bool { value: cfg.cache == "true" }) }
     let extra = std.json.decode<Map<str, std.json.Value>>(cfg.extra)?
     extra.for_each { key, value => fields.insert(key.clone(), value.clone()) }
-    fields.insert("stream", .Bool { value: true })
-    fields.insert("stream_options", std.json.Value.parse(r#"{"include_usage":true}"#)?)
-    let body = std.json.encode(fields)
-    let tokens = std.json.Cursor.new(body).field("max_tokens")?.as_u64()?
-    Job { body, limit: tokens, needle: needle.clone(), completions, allow_reasoning: true }
+    job_from_fields(mut fields, "either", needle, completions)?
 }
 
 @derive(std.Json)

@@ -19,12 +19,12 @@ Verification & benchmark suite for Native CUDA DFlash2 Backbone Engine (qwen4_df
     finite checks for B=1 and B=4, and RTX 4090 latency benchmark (eager & CUDA Graph)
 
 Build & run:
-  cmake --build pkg/backend_cuda/csrc/build --target test_cuda_dflash2 -j
+  cmake --build pkg/backend_cuda/csrc/build --target check_dflash2 -j
   flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_dflash2
 */
 
 #include "qwen4_dflash2.cuh"
-
+#include "cuda_safetensors.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -46,9 +46,7 @@ namespace {
 
 using namespace qwen4_dflash2;
 
-void require(bool cond, const std::string& msg) {
-    if (!cond) throw std::runtime_error("FAILED: " + msg);
-}
+using perfuse_test::require;
 
 inline uint16_t f32_to_bf16(float f) { return host_f32_to_bf16_bits(f); }
 inline float bf16_to_f32(uint16_t b) {
@@ -80,7 +78,8 @@ ErrorStats compare_f32(const std::vector<float>& got, const std::vector<float>& 
     ErrorStats st{};
     double dot = 0.0, ng = 0.0, nr = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        require(std::isfinite(got[i]), "non-finite GPU output at index " + std::to_string(i));
+        require(std::isfinite(got[i]) && std::isfinite(ref[i]),
+                "non-finite value in compare_f32 at index " + std::to_string(i));
         float diff = std::fabs(got[i] - ref[i]);
         if (diff > st.max_abs) st.max_abs = diff;
         dot += static_cast<double>(got[i]) * static_cast<double>(ref[i]);
@@ -648,6 +647,8 @@ void test_selector_score_and_walk(cudaStream_t stream) {
             for (int p = 0; p < num_p; ++p) {
                 for (int c = 0; c < K; ++c) {
                     size_t idx = (be * K + p) * K + c;
+                    require(std::isfinite(got_scores[idx]) && std::isfinite(ref_scores[idx]),
+                            "non-finite selector lattice score at idx=" + std::to_string(idx));
                     max_score_err = std::max(max_score_err, std::fabs(got_scores[idx] - ref_scores[idx]));
                 }
             }
@@ -763,6 +764,7 @@ void test_selector_score_and_walk(cudaStream_t stream) {
     auto q0 = download_vec<float>(d_tq, K);
     float max_dist_err = 0.0f;
     for (int c = 0; c < K; ++c) {
+        require(std::isfinite(q0[c]), "non-finite Philox q0 prob at c=" + std::to_string(c));
         float emp = static_cast<float>(counts[c]) / static_cast<float>(N_TRIALS);
         max_dist_err = std::max(max_dist_err, std::fabs(emp - q0[c]));
     }
@@ -1500,162 +1502,13 @@ void test_weight_alias_rejection(cudaStream_t stream, cublasLtHandle_t lt) {
     std::printf("[PASS] Test 2C weight alias & duplicate rejection (B12)\n");
 }
 
-// ============================================================================
-// Minimal Safetensors Reader & Test 3 (Real Qwen4-35B-A3B-DFlash2 Checkpoint)
-// ============================================================================
-
-struct SafetensorEntry {
-    std::string name;
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t off_begin = 0;
-    uint64_t off_end = 0;
-};
-
-struct JsonCursor {
-    const std::string& s;
-    size_t i = 0;
-
-    void skip_ws() {
-        while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
-    }
-
-    char peek() {
-        skip_ws();
-        require(i < s.size(), "unexpected EOF in safetensors JSON header");
-        return s[i];
-    }
-
-    void expect(char c) {
-        skip_ws();
-        require(i < s.size() && s[i] == c, std::string("expected '") + c + "' in JSON header");
-        ++i;
-    }
-
-    std::string parse_string() {
-        expect('"');
-        std::string out;
-        while (i < s.size() && s[i] != '"') {
-            if (s[i] == '\\') {
-                ++i;
-                require(i < s.size(), "unterminated escape in JSON");
-            }
-            out.push_back(s[i++]);
-        }
-        expect('"');
-        return out;
-    }
-
-    int64_t parse_int() {
-        skip_ws();
-        size_t start = i;
-        if (i < s.size() && s[i] == '-') ++i;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
-        require(i > start, "expected integer in JSON");
-        return std::stoll(s.substr(start, i - start));
-    }
-
-    void skip_value() {
-        char c = peek();
-        if (c == '"') {
-            parse_string();
-        } else if (c == '{') {
-            expect('{');
-            if (peek() == '}') { expect('}'); return; }
-            while (true) {
-                parse_string();
-                expect(':');
-                skip_value();
-                if (peek() == ',') { expect(','); continue; }
-                expect('}');
-                break;
-            }
-        } else if (c == '[') {
-            expect('[');
-            if (peek() == ']') { expect(']'); return; }
-            while (true) {
-                skip_value();
-                if (peek() == ',') { expect(','); continue; }
-                expect(']');
-                break;
-            }
-        } else {
-            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
-                   s[i] != ' ' && s[i] != '\n' && s[i] != '\r' && s[i] != '\t') {
-                ++i;
-            }
-        }
-    }
-};
-
-std::vector<SafetensorEntry> parse_safetensors_header(const std::string& path, uint64_t& data_start_offset) {
-    std::ifstream f(path, std::ios::binary);
-    require(f.good(), "failed to open safetensors: " + path);
-    uint64_t header_len = 0;
-    f.read(reinterpret_cast<char*>(&header_len), 8);
-    require(f.good() && header_len > 0 && header_len < (64ULL << 20), "invalid safetensors header_len");
-    std::string hdr(static_cast<size_t>(header_len), '\0');
-    f.read(hdr.data(), static_cast<std::streamsize>(header_len));
-    require(f.good(), "failed to read safetensors header");
-    data_start_offset = 8ULL + header_len;
-
-    JsonCursor cur{hdr, 0};
-    cur.expect('{');
-    std::vector<SafetensorEntry> entries;
-    if (cur.peek() == '}') return entries;
-    while (true) {
-        std::string key = cur.parse_string();
-        cur.expect(':');
-        if (key == "__metadata__") {
-            cur.skip_value();
-        } else {
-            SafetensorEntry e;
-            e.name = key;
-            cur.expect('{');
-            while (true) {
-                std::string field = cur.parse_string();
-                cur.expect(':');
-                if (field == "dtype") {
-                    e.dtype = cur.parse_string();
-                } else if (field == "shape") {
-                    cur.expect('[');
-                    if (cur.peek() != ']') {
-                        while (true) {
-                            e.shape.push_back(cur.parse_int());
-                            if (cur.peek() == ',') { cur.expect(','); continue; }
-                            break;
-                        }
-                    }
-                    cur.expect(']');
-                } else if (field == "data_offsets") {
-                    cur.expect('[');
-                    e.off_begin = static_cast<uint64_t>(cur.parse_int());
-                    cur.expect(',');
-                    e.off_end = static_cast<uint64_t>(cur.parse_int());
-                    cur.expect(']');
-                } else {
-                    cur.skip_value();
-                }
-                if (cur.peek() == ',') { cur.expect(','); continue; }
-                cur.expect('}');
-                break;
-            }
-            entries.push_back(std::move(e));
-        }
-        if (cur.peek() == ',') { cur.expect(','); continue; }
-        cur.expect('}');
-        break;
-    }
-    return entries;
-}
-
 void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::string& model_dir, bool run_bench) {
     const std::string ckpt_path = model_dir + "/model.safetensors";
     size_t free_start = 0, total_vram = 0;
     check_cuda(cudaMemGetInfo(&free_start, &total_vram), "cudaMemGetInfo start");
 
     uint64_t data_base = 0;
-    auto entries = parse_safetensors_header(ckpt_path, data_base);
+    auto entries = perfuse_test::parse_safetensors_header(ckpt_path, data_base);
     require(entries.size() == 81, "expected 81 tensors in real checkpoint, got " + std::to_string(entries.size()));
 
     DFlash2Config cfg{};

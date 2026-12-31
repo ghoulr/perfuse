@@ -84,23 +84,6 @@ pub struct MetadataEntry {
     pub data_end: u64
 }
 
-@derive(Eq, Show)
-pub enum MetadataValue {
-    UInt8(u8)
-    Int8(i8)
-    UInt16(u16)
-    Int16(i16)
-    UInt32(u32)
-    Int32(i32)
-    Float32(f32)
-    Bool(bool)
-    String(str)
-    UInt64(u64)
-    Int64(i64)
-    Float64(f64)
-    Array { elem_type: ValueType, items: Vec<MetadataValue> }
-}
-
 pub struct TokenizerVocab {
     pub model: str
     pub tokens: Vec<str>
@@ -687,60 +670,6 @@ pub fn File.meta_i32_array(f: File, key: str) -> Vec<i32> fails { Error } {
     let out: Vec<i32> = Vec.with_capacity(len)
     for i in 0u64..len { out.push(std.bytes.load_i32_le(raw, start + i * 4u64)) }
     out
-}
-
-priv fn decode_value(mut r: std.bytes.Reader, vt: ValueType, depth: u64) -> MetadataValue fails { Error } {
-    match vt {
-        .UInt8 => .UInt8(read_u8(mut r, "u8 value")?)
-        .Int8 => {
-            let .Some(v) = r.i8() else { fail Error.Truncated { msg: "i8 value" } }
-            .Int8(v)
-        }
-        .UInt16 => {
-            let .Some(v) = r.u16_le() else { fail Error.Truncated { msg: "u16 value" } }
-            .UInt16(v)
-        }
-        .Int16 => {
-            let .Some(v) = r.i16_le() else { fail Error.Truncated { msg: "i16 value" } }
-            .Int16(v)
-        }
-        .UInt32 => .UInt32(read_u32(mut r, "u32 value")?)
-        .Int32 => {
-            let .Some(v) = r.i32_le() else { fail Error.Truncated { msg: "i32 value" } }
-            .Int32(v)
-        }
-        .Float32 => .Float32(std.f32.from_bits(read_u32(mut r, "f32 value")?))
-        .Bool => .Bool(read_bool_byte(mut r, "bool value")?)
-        .String => .String(read_utf8_string(mut r, "string value")?)
-        .UInt64 => .UInt64(read_u64(mut r, "u64 value")?)
-        .Int64 => {
-            let .Some(v) = r.i64_le() else { fail Error.Truncated { msg: "i64 value" } }
-            .Int64(v)
-        }
-        .Float64 => .Float64(std.f64.from_bits(read_u64(mut r, "f64 value")?))
-        .Array => {
-            if depth >= MAX_ARRAY_DEPTH {
-                fail Error.ArrayNestingTooDeep { depth }
-            }
-            let elem_type = ValueType.from_u32(read_u32(mut r, "array elem type")?)?
-            let len = read_u64(mut r, "array len")?
-            let items: Vec<MetadataValue> = Vec.with_capacity(len)
-            for _ in 0u64..len {
-                items.push(decode_value(mut r, elem_type, depth + 1u64)?)
-            }
-            .Array { elem_type, items }
-        }
-    }
-}
-
-/// Decodes any metadata value dynamically (including nested arrays).
-pub fn File.meta_value(f: File, key: str) -> MetadataValue fails { Error } {
-    let .Some(idx) = find_meta_idx(f, key) else {
-        fail Error.MissingMetadata { key: key.clone() }
-    }
-    let e = f.metadata[idx]
-    let r = std.bytes.Reader.new(f.map.view_of()[e.data_start..e.data_end])
-    decode_value(mut r, e.value_type, 0u64)?
 }
 
 priv fn optional_token_id(f: File, key: str, vocab_len: u64) -> Option<u32> fails { Error } {

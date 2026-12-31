@@ -48,15 +48,16 @@ priv fn assert_valid_partition(segs: [(u64, u64)], total_samples: u64, min_seg: 
 }
 
 test "next_segment_end preserves single segment up to 35s and balances +1, 57.08s, >2MiB, silence, and tails" {
-    // 1. Exact 35 s stays a single segment (uniform energy -> zeroed buffer).
-    let pcm_35s = std.Vec.zeroed_u8(COHERE_MAX_AUDIO_SAMPLES * 2u64)
-    let segs_35s = collect_cuts(pcm_35s.view_of())?
+    // Reuse one zeroed 75 s buffer across uniform-energy length boundaries.
+    let silence = std.Vec.zeroed_u8(1200000u64 * 2u64)
+
+    // 1. Exact 35 s stays a single segment.
+    let segs_35s = collect_cuts(silence.view_of()[..COHERE_MAX_AUDIO_SAMPLES * 2u64])?
     assert segs_35s.len() == 1u64
     assert segs_35s[0].0 == 0u64 && segs_35s[0].1 == COHERE_MAX_AUDIO_SAMPLES
 
     // 2. 35 s + 1 sample balances into 2 healthy segments (no tiny tail).
-    let pcm_plus1 = std.Vec.zeroed_u8((COHERE_MAX_AUDIO_SAMPLES + 1u64) * 2u64)
-    let segs_plus1 = collect_cuts(pcm_plus1.view_of())?
+    let segs_plus1 = collect_cuts(silence.view_of()[..(COHERE_MAX_AUDIO_SAMPLES + 1u64) * 2u64])?
     assert segs_plus1.len() == 2u64
     assert_valid_partition(segs_plus1.view_of(), COHERE_MAX_AUDIO_SAMPLES + 1u64, MIN_BALANCED_SEG_SAMPLES)
     assert segs_plus1[0].1 == 280000u64
@@ -94,17 +95,15 @@ test "next_segment_end preserves single segment up to 35s and balances +1, 57.08
     assert segs_edge[0].1 >= 559040u64 && segs_edge[0].1 <= 560000u64
 
     // 5c. Exact 70 s (2 * 560000) and 70 s - 1 sample stay at 2 valid segments.
-    let pcm_70s = std.Vec.zeroed_u8(1120000u64 * 2u64)
-    let segs_70s = collect_cuts(pcm_70s.view_of())?
+    let segs_70s = collect_cuts(silence.view_of()[..1120000u64 * 2u64])?
     assert segs_70s.len() == 2u64
     assert segs_70s[0].1 == 560000u64 && segs_70s[1].1 == 1120000u64
-    let segs_70s_m1 = collect_cuts(pcm_70s.view_of()[0u64..1119999u64 * 2u64])?
+    let segs_70s_m1 = collect_cuts(silence.view_of()[..1119999u64 * 2u64])?
     assert segs_70s_m1.len() == 2u64
     assert_valid_partition(segs_70s_m1.view_of(), 1119999u64, MIN_BALANCED_SEG_SAMPLES)
 
     // 6. > 2 MiB continuous recording (75 s = 1200000 samples = 2.4 MB PCM) splits into 3 valid segments.
-    let pcm_75s = std.Vec.zeroed_u8(1200000u64 * 2u64)
-    let segs_75s = collect_cuts(pcm_75s.view_of())?
+    let segs_75s = collect_cuts(silence.view_of())?
     assert segs_75s.len() == 3u64
     assert_valid_partition(segs_75s.view_of(), 1200000u64, MIN_BALANCED_SEG_SAMPLES)
 }
@@ -126,8 +125,6 @@ priv struct MockSegState {
     cancel_after_call: u64 = 0u64
     cancelled: bool = false
     raw_short_reply: str = ""
-    seen_langs: Vec<str> = []
-    seen_modes: Vec<str> = []
 }
 
 priv layer MockSegBackend(st: std.sync.Shared<std.sync.Mutex<MockSegState>>): Backend {
@@ -136,8 +133,6 @@ priv layer MockSegBackend(st: std.sync.Shared<std.sync.Mutex<MockSegState>>): Ba
         let res: Result<str, Error> = std.sync.Shared.with_mutex(st, { mut s =>
             s.calls += 1u64
             let n = s.calls
-            s.seen_langs.push(language.clone())
-            s.seen_modes.push(mode.clone())
             if s.cancel_after_call == n {
                 s.cancelled = true
             }
@@ -172,12 +167,7 @@ test "transcribe_pcm16 preserves short clips, sequences long clips, and handles 
         transcribe_pcm16(pcm_long.view_of(), "zh", "verbatim", { => false })?
     }
     assert out_long == "seg1:zh:verbatim:280000 seg2:zh:verbatim:280001"
-    let ok_long = std.sync.Shared.with_mutex(st_long, { s =>
-        s.calls == 2u64 && s.seen_langs.len() == 2u64 && s.seen_modes.len() == 2u64 &&
-            s.seen_langs[0] == "zh" && s.seen_langs[1] == "zh" &&
-            s.seen_modes[0] == "verbatim" && s.seen_modes[1] == "verbatim"
-    })
-    assert ok_long
+    assert std.sync.Shared.with_mutex(st_long, { s => s.calls }) == 2u64
 
     // 3. Cancellation between segments stops before invoking segment 2.
     let st_cancel = std.sync.Shared.new_mutex(MockSegState { cancel_after_call: 1u64 })

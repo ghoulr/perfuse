@@ -286,6 +286,14 @@ priv fn cpu_weights(engine: std.sync.Shared<std.sync.Mutex<SpeechEngine>>) -> st
     weights ?? fail asr.Error.Unavailable { msg: "CPU speech model unavailable" }
 }
 
+priv fn inc_active(active: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(active, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+}
+
+priv fn dec_active(active: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(active, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+}
+
 priv fn transcribe_speech(
     speech: SpeechEngine,
     healthy: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -300,8 +308,8 @@ priv fn transcribe_speech(
     }
     asr.validate_segment_pcm16(pcm)?
     if cancelled() { fail asr.Error.Unavailable { msg: "ASR request cancelled" } }
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(active, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
-    defer std.sync.Shared.with<std.sync.Atomic<u64>, ()>(active, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+    inc_active(active)
+    defer dec_active(active)
     match speech {
         .Cpu { .. } => fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" }
         .Cohere { handle, model } => transcribe_cohere(handle, model, healthy, pcm, language, mode, cancelled)?
@@ -314,6 +322,26 @@ priv fn transcribe_speech(
             stream_xasr(model, healthy, mut state, padding.view_of(), cancelled)?
         }
     }
+}
+
+priv fn preview_speech(
+    speech: SpeechEngine,
+    healthy: std.sync.Shared<std.sync.Atomic<bool>>,
+    active: std.sync.Shared<std.sync.Atomic<u64>>,
+    mut state: asr.PreviewState,
+    pcm: [u8],
+    cancelled: () -> bool,
+) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+    if !speech_flag(healthy) {
+        fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" }
+    }
+    let .Xasr { model, streaming: true } = speech else {
+        fail asr.Error.Unavailable { msg: "streaming preview is unavailable" }
+    }
+    if cancelled() { fail asr.Error.Unavailable { msg: "ASR request cancelled" } }
+    inc_active(active)
+    defer dec_active(active)
+    stream_xasr(model, healthy, mut state, pcm, cancelled)?
 }
 
 priv fn cpu_transcribe(
@@ -359,10 +387,7 @@ pub layer SpeechBackend(native: SpeechState): asr.Backend needs { CudaFfi, std.s
         if !speech_flag(native.healthy) { fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" } }
         if native.live_cpu { return cpu_transcribe(native.live, mut state, pcm, cancelled, true)? }
         let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native.live, { speech =>
-            match speech {
-                .Xasr { model, streaming: true } => try stream_xasr(model, native.healthy, mut state, pcm, cancelled)
-                _ => .Err(.Unavailable { msg: "streaming preview is unavailable" })
-            }
+            try preview_speech(speech, native.healthy, native.active, mut state, pcm, cancelled)
         })
         res?
     }

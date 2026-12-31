@@ -233,12 +233,6 @@ pub enum KvCodecKind {
 }
 
 @derive(Copy, Eq, Show)
-pub enum BlockSelectorKind {
-    Dense
-    QsaSparse
-}
-
-@derive(Copy, Eq, Show)
 pub enum ChatProtocolKind {
     Qwen3ChatML
     Qwen4XmlTools
@@ -255,9 +249,6 @@ pub enum SpeculativeKind {
 pub struct ArchSpec {
     pub default_model_id: str
     pub kv_codec: KvCodecKind = .Fp16
-    pub selector_kind: BlockSelectorKind = .Dense
-    pub select_granularity: u32 = 0u32
-    pub index_bytes_per_token: u64 = 0u64
     pub state_mode: PrefixStateMode = .PureKv
     pub tail_context_tokens: u64 = 0u64
     pub supports_int4_kv: bool = false
@@ -496,13 +487,6 @@ pub fn ModelMeta.resolve_gpu_kv_blocks(m: ModelMeta, num_kv_blocks: u32) -> u32 
         return TIERED_KV_AUTO_GPU_BLOCKS
     }
     0u32
-}
-
-/// Returns whether pure KV-only prefix reuse is safe without recurrent state checkpoints.
-/// Online FP8 scales depend on the full activation batch, while models with
-/// `capabilities().requires_recurrent_state` require checkpointed state cache policies.
-pub fn ModelMeta.can_reuse_prefix(m: ModelMeta) -> bool {
-    m.config.use_fp8 == 0u8 && !m.capabilities().requires_recurrent_state
 }
 
 pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {

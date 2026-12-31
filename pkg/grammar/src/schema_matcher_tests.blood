@@ -113,3 +113,92 @@ test "schema generation respects false alternatives and escaped reference target
     defer Matcher.close(move matcher)
     assert verify_sequence(mut matcher, bytes_to_single_byte_tokens("true"), eos, true)
 }
+
+test "static compilation resolves colliding $defs pointers, nullable empty ranges, and non-default dialects" {
+    let eos = 301u32
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    // Unescaped pointer traverses x -> properties -> v (2), while ~1 targets the colliding key (1).
+    let colliding = r##"{"$defs":{"x/properties/v":{"const":1},"x":{"properties":{"v":{"const":2}}}},"$ref":"#/$defs/x/properties/v"}"##
+    let g_col = compile_json_schema(colliding)?
+    assert g_col.schema.is_none()
+    let m_col = Matcher.new(vocab.share(), move g_col)
+    defer Matcher.close(move m_col)
+    assert verify_sequence(mut m_col, bytes_to_single_byte_tokens("2").view_of(), eos, true)
+    assert !schema_accepts(vocab, eos, colliding, "1")?
+
+    let escaped = r##"{"$defs":{"x/properties/v":{"const":1},"x":{"properties":{"v":{"const":2}}}},"$ref":"#/$defs/x~1properties~1v"}"##
+    assert schema_accepts(vocab, eos, escaped, "1")?
+    assert !schema_accepts(vocab, eos, escaped, "2")?
+
+    // Nullable integer/string/array/object with an empty typed branch still permits null.
+    for schema in [
+        r#"{"type":["integer","null"],"minimum":1.1,"maximum":1.9}"#,
+        r#"{"type":["string","null"],"minLength":5,"maxLength":2}"#,
+        r#"{"type":["array","null"],"items":false,"minItems":1}"#,
+        r#"{"type":["object","null"],"minProperties":1,"additionalProperties":false}"#,
+    ] {
+        let g = compile_json_schema(schema)?
+        assert g.schema.is_none()
+        let m = Matcher.new(vocab.share(), move g)
+        defer Matcher.close(move m)
+        assert verify_sequence(mut m, bytes_to_single_byte_tokens("null").view_of(), eos, true)
+        assert !schema_accepts(vocab, eos, schema, "1")?
+        assert !schema_accepts(vocab, eos, schema, "{}")?
+    }
+
+    // Draft-07 ignores sibling keywords next to $ref; static compilation must degrade cleanly.
+    let draft7 = r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"n":{"type":"integer"}},"type":"string","$ref":"#/definitions/n"}"##
+    assert schema_accepts(vocab, eos, draft7, "7")?
+    assert !schema_accepts(vocab, eos, draft7, r#""hi""#)?
+
+    // Unsatisfiable root $ref, single-branch allOf, required property, and all-dead anyOf must fail fast,
+    // while an optional unsatisfiable property is cleanly excluded statically.
+    for unsatisfiable in [
+        r##"{"$defs":{"Empty":{"type":"integer","minimum":1.1,"maximum":1.9}},"$ref":"#/$defs/Empty"}"##,
+        r#"{"allOf":[{"type":"integer","minimum":1.1,"maximum":1.9}]}"#,
+        r#"{"type":"object","properties":{"a":{"type":"integer","minimum":1.1,"maximum":1.9}},"required":["a"]}"#,
+        r#"{"anyOf":[{"type":"integer","minimum":1.1,"maximum":1.9},false]}"#,
+        r##"{"$defs":{"A":{"type":"array","minItems":2,"maxItems":1,"items":{"$ref":"#/$defs/B"}},"B":{"$ref":"#/$defs/A"}},"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}"##,
+    ] {
+        assert (try compile_json_schema(unsatisfiable)).is_err()
+    }
+    let opt_dead = r#"{"type":"object","properties":{"a":{"type":"integer","minimum":1.1,"maximum":1.9}}}"#
+    let g_opt_dead = compile_json_schema(opt_dead)?
+    assert g_opt_dead.schema.is_none()
+    assert schema_accepts(vocab, eos, opt_dead, "{}")?
+    assert schema_accepts(vocab, eos, opt_dead, r#"{"b":1}"#)?
+    assert !schema_accepts(vocab, eos, opt_dead, r#"{"a":1}"#)?
+    assert !schema_accepts(vocab, eos, opt_dead, r#"{"a":null}"#)?
+
+    // Qwen4 tool parameter resolution reuses Registry semantics for colliding $defs keys,
+    // merges Draft 2020-12 root $ref sibling properties, and preserves Draft-07 / Draft 2019-09 types.
+    let tool_params = r##"{"$defs":{"x/properties/v":{"type":"integer"},"x":{"properties":{"v":{"type":"string"}}}},"type":"object","properties":{"p":{"$ref":"#/$defs/x/properties/v"}},"required":["p"],"additionalProperties":false}"##
+    let (masks, _) = infer_qwen4_tool_param_masks(tool_params)?
+    assert masks.len() == 1u64 && masks[0].0 == "p" && masks[0].1 == TYPE_STRING
+    let root_ref_sibling = r##"{"$defs":{"base":{"$anchor":"base","type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"string"}}},"$ref":"#base","properties":{"p":{"type":["string","null"]}}}"##
+    let (sib_masks, sib_add) = infer_qwen4_tool_param_masks(root_ref_sibling)?
+    assert sib_masks.len() == 2u64 && sib_masks[0].0 == "a" && sib_masks[0].1 == TYPE_INT
+    assert sib_masks[1].0 == "p" && sib_masks[1].1 == TYPE_STRING && sib_add == TYPE_STRING
+    let draft7_tool = r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"s":{"type":"string"},"base":{"type":"object","properties":{"a":{"type":"string"}}}},"$ref":"#/definitions/base","properties":{"ignored":{"type":"integer"}}}"##
+    let (d7_masks, _) = infer_qwen4_tool_param_masks(draft7_tool)?
+    assert d7_masks.len() == 1u64 && d7_masks[0].0 == "a" && d7_masks[0].1 == TYPE_STRING
+    let draft7_prop_ref = r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"s":{"type":"string"}},"type":"object","properties":{"a":{"type":"string"},"b":{"$ref":"#/definitions/s","type":"integer"}}}"##
+    let (d7p_masks, _) = infer_qwen4_tool_param_masks(draft7_prop_ref)?
+    assert d7p_masks.len() == 2u64 && d7p_masks[0].1 == TYPE_STRING && d7p_masks[1].1 == TYPE_STRING
+    let draft2019_tool = r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$defs":{"s":{"type":"string"}},"type":"object","properties":{"a":{"$ref":"#/$defs/s"}}}"##
+    let (d19_masks, _) = infer_qwen4_tool_param_masks(draft2019_tool)?
+    assert d19_masks.len() == 1u64 && d19_masks[0].1 == TYPE_STRING
+    let tools: Vec<ToolDef> = [ToolDef { name: "f", parameters_json: tool_params }]
+    let m_tool = Matcher.new(vocab.share(), compile_qwen4_tool_call(tools.view_of(), .Some("f"), ctrl, false)?)
+    defer Matcher.close(move m_tool)
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=f>\n<parameter=p>\nhello\n</parameter>\n</function>\n") {
+        seq.push(tid)
+    }
+    seq.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_tool, seq.view_of(), eos, true)
+}

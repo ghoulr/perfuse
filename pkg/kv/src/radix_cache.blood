@@ -239,7 +239,6 @@ pub struct EvictedResources {
     pub freed_gpu_blocks: Vec<u32> = []
     pub freed_host_slots: Vec<(u32, u64)> = []
     pub dropped_checkpoints: Vec<u64> = []
-    pub kv_offloads: Vec<OffloadOp> = []
 }
 
 /// Configuration for the unified L1/L2 Radix State Cache.
@@ -470,6 +469,34 @@ priv fn RadixStateCache.remove_from_evict_queues(mut c: RadixStateCache, node_id
     let _ = c.host_prot_leaves.remove(node_id)
 }
 
+priv fn rebalance_protected(
+    mut nodes: Map<u64, RadixNode>,
+    mut prot: std.OrderedMap<u64, bool>,
+    mut prob: std.OrderedMap<u64, bool>,
+    cap: u64,
+) {
+    while prot.len() > cap {
+        let victim = prot.key_at(0u64) ?? break
+        let _ = prot.remove(victim)
+        if nodes.modify(victim, { mut n => n.in_protected = false }) {
+            prob.insert(victim, true)
+        }
+    }
+}
+
+priv fn first_slru_leaf(
+    prob: std.OrderedMap<u64, bool>,
+    prot: std.OrderedMap<u64, bool>,
+) -> Option<u64> {
+    if !prob.is_empty() {
+        (try prob.key_at(0u64)).ok()
+    } else if !prot.is_empty() {
+        (try prot.key_at(0u64)).ok()
+    } else {
+        .None
+    }
+}
+
 priv fn RadixStateCache.refresh_evict_eligibility(mut c: RadixStateCache, node_id: u64) {
     c.remove_from_evict_queues(node_id)
     let .Some(node) = c.nodes.get_view(node_id) else { return }
@@ -479,7 +506,7 @@ priv fn RadixStateCache.refresh_evict_eligibility(mut c: RadixStateCache, node_i
             if node.gpu_children == 0u32 {
                 if node.in_protected {
                     c.gpu_prot_leaves.insert(node_id, true)
-                    c.rebalance_gpu_protected()
+                    rebalance_protected(mut c.nodes, mut c.gpu_prot_leaves, mut c.gpu_prob_leaves, c.protected_gpu_cap)
                 } else {
                     c.gpu_prob_leaves.insert(node_id, true)
                 }
@@ -489,31 +516,11 @@ priv fn RadixStateCache.refresh_evict_eligibility(mut c: RadixStateCache, node_i
             if node.children.is_empty() {
                 if node.in_protected {
                     c.host_prot_leaves.insert(node_id, true)
-                    c.rebalance_host_protected()
+                    rebalance_protected(mut c.nodes, mut c.host_prot_leaves, mut c.host_prob_leaves, c.protected_host_cap)
                 } else {
                     c.host_prob_leaves.insert(node_id, true)
                 }
             }
-        }
-    }
-}
-
-priv fn RadixStateCache.rebalance_gpu_protected(mut c: RadixStateCache) {
-    while c.gpu_prot_leaves.len() > c.protected_gpu_cap {
-        let victim = c.gpu_prot_leaves.key_at(0u64) ?? break
-        let _ = c.gpu_prot_leaves.remove(victim)
-        if c.nodes.modify(victim, { mut n => n.in_protected = false }) {
-            c.gpu_prob_leaves.insert(victim, true)
-        }
-    }
-}
-
-priv fn RadixStateCache.rebalance_host_protected(mut c: RadixStateCache) {
-    while c.host_prot_leaves.len() > c.protected_host_cap {
-        let victim = c.host_prot_leaves.key_at(0u64) ?? break
-        let _ = c.host_prot_leaves.remove(victim)
-        if c.nodes.modify(victim, { mut n => n.in_protected = false }) {
-            c.host_prob_leaves.insert(victim, true)
         }
     }
 }
@@ -532,22 +539,62 @@ priv fn RadixStateCache.inc_parent_gpu_children(mut c: RadixStateCache, parent_i
     }
 }
 
-priv fn RadixStateCache.detach_child_from_parent(mut c: RadixStateCache, parent_id: u64, child_id: u64) {
-    if parent_id == 0u64 {
-        c.root_children.retain { id => id != child_id }
-        return
+priv fn RadixNode.dead_leaf(n: RadixNode) -> bool {
+    n.invalidated && n.refs == 0u32 && n.children.is_empty() && !n.offload_pending
+}
+
+priv fn RadixStateCache.recycle_gpu_block(mut c: RadixStateCache, block: u32, mut fx: EvictedResources) {
+    c.free_gpu_blocks.push(block)
+    fx.freed_gpu_blocks.push(block)
+}
+
+priv fn RadixStateCache.reclaim_removed_node(
+    mut c: RadixStateCache,
+    node_id: u64,
+    node: RadixNode,
+    mut side_effects: EvictedResources,
+) {
+    c.remove_index_if_owner(node.key, node_id)
+    if node.kv_residency == .Gpu {
+        c.dec_parent_gpu_children(node.parent)
+        if node.gpu_block is .Some(b) {
+            c.recycle_gpu_block(b, mut side_effects)
+        }
+    } else if node.host_slot is .Some(hs) {
+        c.free_host_slots.push(hs)
+        side_effects.freed_host_slots.push((hs, node.host_gen))
     }
-    let .Some(p) = c.nodes.lookup(parent_id) else { return }
-    p.children.retain { id => id != child_id }
-    let p_invalid = p.invalidated
-    let p_idle_leaf = p.refs == 0u32 && p.children.is_empty() && !p.offload_pending
-    c.nodes.insert(parent_id, p)
-    if p_invalid && p_idle_leaf {
-        let fx = EvictedResources {}
-        c.reclaim_dead_node(parent_id, mut fx)
-        c.append_deferred(fx)
-    } else {
-        c.refresh_evict_eligibility(parent_id)
+    c.release_node_resources(node_id, node.checkpoint, mut side_effects)
+}
+
+/// Detaches `child_id` from `parent_id` and iteratively reclaims any invalidated
+/// ancestors that become idle leaves, avoiding O(depth) recursion on deep chains.
+priv fn RadixStateCache.detach_child_from_parent(
+    mut c: RadixStateCache,
+    parent_id: u64,
+    child_id: u64,
+    mut side_effects: EvictedResources,
+) {
+    let cur_parent = parent_id
+    let cur_child = child_id
+    while true {
+        if cur_parent == 0u64 {
+            c.root_children.retain { id => id != cur_child }
+            break
+        }
+        let .Some(p) = c.nodes.lookup(cur_parent) else { break }
+        p.children.retain { id => id != cur_child }
+        if !p.dead_leaf() {
+            c.nodes.insert(cur_parent, p)
+            c.refresh_evict_eligibility(cur_parent)
+            break
+        }
+        let next_parent = p.parent
+        c.remove_from_evict_queues(cur_parent)
+        let _ = c.nodes.remove(cur_parent)
+        c.reclaim_removed_node(cur_parent, p, mut side_effects)
+        cur_child = cur_parent
+        cur_parent = next_parent
     }
 }
 
@@ -555,7 +602,6 @@ priv fn RadixStateCache.append_deferred(mut c: RadixStateCache, src: EvictedReso
     for b in src.freed_gpu_blocks { c.deferred_evictions.freed_gpu_blocks.push(b) }
     for h in src.freed_host_slots { c.deferred_evictions.freed_host_slots.push(h) }
     for ck in src.dropped_checkpoints { c.deferred_evictions.dropped_checkpoints.push(ck) }
-    for op in src.kv_offloads { c.deferred_evictions.kv_offloads.push(op) }
 }
 
 priv fn RadixStateCache.remove_checkpoint_count(mut c: RadixStateCache, tier: Residency) {
@@ -597,34 +643,18 @@ priv fn RadixStateCache.reclaim_dead_node(
 ) {
     c.remove_from_evict_queues(node_id)
     let .Some(node) = c.nodes.remove(node_id) else { return }
-    c.remove_index_if_owner(node.key, node_id)
-    if node.kv_residency == .Gpu {
-        c.dec_parent_gpu_children(node.parent)
-        if node.gpu_block is .Some(b) {
-            c.free_gpu_blocks.push(b)
-            side_effects.freed_gpu_blocks.push(b)
-        }
-    } else if node.host_slot is .Some(hs) {
-        c.free_host_slots.push(hs)
-        side_effects.freed_host_slots.push((hs, node.host_gen))
-    }
-    c.release_node_resources(node_id, node.checkpoint, mut side_effects)
-    c.detach_child_from_parent(node.parent, node_id)
+    let parent_id = node.parent
+    c.reclaim_removed_node(node_id, node, mut side_effects)
+    c.detach_child_from_parent(parent_id, node_id, mut side_effects)
 }
 
 priv fn RadixStateCache.evict_one_host_leaf(mut c: RadixStateCache, mut side_effects: EvictedResources) -> Option<u32> {
-    let victim_id = if !c.host_prob_leaves.is_empty() {
-        c.host_prob_leaves.key_at(0u64) ?? return .None
-    } else if !c.host_prot_leaves.is_empty() {
-        c.host_prot_leaves.key_at(0u64) ?? return .None
-    } else {
-        return .None
-    }
+    let victim_id = first_slru_leaf(c.host_prob_leaves, c.host_prot_leaves) ?? return .None
     c.remove_from_evict_queues(victim_id)
     let .Some(node) = c.nodes.remove(victim_id) else { return .None }
     c.remove_index_if_owner(node.key, victim_id)
     c.release_node_resources(victim_id, node.checkpoint, mut side_effects)
-    c.detach_child_from_parent(node.parent, victim_id)
+    c.detach_child_from_parent(node.parent, victim_id, mut side_effects)
     node.host_slot
 }
 
@@ -638,25 +668,36 @@ priv fn RadixStateCache.alloc_host_slot(mut c: RadixStateCache, mut side_effects
     c.evict_one_host_leaf(mut side_effects)
 }
 
+priv fn RadixStateCache.core_bounds_ok(c: RadixStateCache) -> bool {
+    c.free_gpu_blocks.len() <= c.config.total_gpu_blocks.to_u64() &&
+    c.free_host_slots.len() <= c.config.total_host_slots.to_u64() &&
+    c.gpu_prot_leaves.len() <= c.protected_gpu_cap &&
+    c.host_prot_leaves.len() <= c.protected_host_cap &&
+    c.gpu_prob_leaves.len() + c.gpu_prot_leaves.len() <= c.nodes.len() &&
+    c.host_prob_leaves.len() + c.host_prot_leaves.len() <= c.nodes.len() &&
+    c.pending_kv_offloads.len() <= c.nodes.len() &&
+    c.checkpoint_nodes.len() <= c.nodes.len()
+}
+
 /// Plans up to `count` asynchronous GPU L1 -> Host L2 KV offloads from evictable GPU
 /// frontier leaves (`refs == 0 && gpu_children == 0 && !offload_pending && !tail_writer`).
 pub fn RadixStateCache.plan_gpu_offloads(
     mut c: RadixStateCache,
     count: u64,
     mut side_effects: EvictedResources,
-) -> Vec<OffloadOp> {
+) -> Vec<OffloadOp>
+    ensures { ops =>
+        ops.len() <= count &&
+        (c.config.total_host_slots > 0u32 || ops.is_empty()) &&
+        c.core_bounds_ok()
+    }
+{
     let ops: Vec<OffloadOp> = []
     if c.config.total_host_slots == 0u32 || count == 0u64 {
         return ops
     }
     while ops.len() < count {
-        let victim_id = if !c.gpu_prob_leaves.is_empty() {
-            c.gpu_prob_leaves.key_at(0u64) ?? break
-        } else if !c.gpu_prot_leaves.is_empty() {
-            c.gpu_prot_leaves.key_at(0u64) ?? break
-        } else {
-            break
-        }
+        let victim_id = first_slru_leaf(c.gpu_prob_leaves, c.gpu_prot_leaves) ?? break
         c.remove_from_evict_queues(victim_id)
 
         let .Some(node) = c.nodes.lookup(victim_id) else {
@@ -687,7 +728,6 @@ pub fn RadixStateCache.plan_gpu_offloads(
 
         let op = OffloadOp { node_id: victim_id, gpu_block: gpu_blk, host_slot }
         c.pending_kv_offloads.insert(victim_id, op)
-        side_effects.kv_offloads.push(op)
         ops.push(op)
     }
     ops
@@ -700,17 +740,19 @@ pub fn RadixStateCache.complete_kv_offload(
     node_id: u64,
     ok: bool,
     host_gen: u64 = 0u64,
-) -> Option<u32> {
+) -> Option<u32>
+    ensures { _ => c.core_bounds_ok() }
+{
     let .Some(op) = c.pending_kv_offloads.remove(node_id) else { return .None }
     let .Some(node) = c.nodes.lookup(node_id) else {
         c.free_host_slots.push(op.host_slot)
         return .None
     }
 
+    node.offload_pending = false
     if node.invalidated {
         c.free_host_slots.push(op.host_slot)
-        node.offload_pending = false
-        let can_reclaim = node.refs == 0u32 && node.children.is_empty()
+        let can_reclaim = node.dead_leaf()
         c.nodes.insert(node_id, node)
         if can_reclaim {
             let fx = EvictedResources {}
@@ -723,13 +765,11 @@ pub fn RadixStateCache.complete_kv_offload(
 
     if !ok || node.refs > 0u32 || node.gpu_children > 0u32 || node.tail_writer {
         c.free_host_slots.push(op.host_slot)
-        node.offload_pending = false
         c.nodes.insert(node_id, node)
         c.refresh_evict_eligibility(node_id)
         return .None
     }
 
-    node.offload_pending = false
     node.kv_residency = .Host
     node.gpu_block = .None
     node.host_slot = .Some(op.host_slot)
@@ -772,6 +812,35 @@ priv fn RadixStateCache.evict_idle_host_descendants(
     true
 }
 
+priv fn RadixStateCache.find_droppable_gpu_leaf(
+    mut c: RadixStateCache,
+    from_prot: bool,
+    pure_only: bool,
+    mut side_effects: EvictedResources,
+) -> u64 {
+    let q_len = if from_prot { c.gpu_prot_leaves.len() } else { c.gpu_prob_leaves.len() }
+    for i in 0u64..q_len {
+        let nid = if from_prot {
+            c.gpu_prot_leaves.key_at(i) ?? break
+        } else {
+            c.gpu_prob_leaves.key_at(i) ?? break
+        }
+        let eligible = match c.nodes.get_view(nid) {
+            .Some(n) => {
+                let shape_ok = if pure_only { n.children.is_empty() } else { n.gpu_children == 0u32 }
+                n.refs == 0u32 && shape_ok && !n.offload_pending &&
+                    !n.tail_writer && n.kv_residency == .Gpu && n.gpu_block.is_some()
+            }
+            .None => false
+        }
+        if !eligible { continue }
+        if pure_only || c.evict_idle_host_descendants(nid, mut side_effects) {
+            return nid
+        }
+    }
+    0u64
+}
+
 /// Directly drops one evictable GPU frontier node to reclaim its GPU physical block.
 /// Prefers pure leaves (`children.is_empty()`). If every GPU frontier still has idle
 /// Host descendants (e.g. after a Host write-back/alloc failure), evicts those idle Host
@@ -779,64 +848,13 @@ priv fn RadixStateCache.evict_idle_host_descendants(
 pub fn RadixStateCache.drop_evictable_gpu_leaf(
     mut c: RadixStateCache,
     mut side_effects: EvictedResources,
-) -> Option<u32> {
-    // Pass 1: pure GPU leaves (zero impact on already-offloaded Host subtrees).
-    let found_id = 0u64
-    let prob_len = c.gpu_prob_leaves.len()
-    for i in 0u64..prob_len {
-        let nid = c.gpu_prob_leaves.key_at(i) ?? break
-        if c.nodes.lookup(nid) is .Some(n) {
-            if n.refs == 0u32 && n.children.is_empty() && !n.offload_pending &&
-                !n.tail_writer && n.kv_residency == .Gpu && n.gpu_block.is_some() {
-                found_id = nid
-                break
-            }
-        }
-    }
-    if found_id == 0u64 {
-        let prot_len = c.gpu_prot_leaves.len()
-        for i in 0u64..prot_len {
-            let nid = c.gpu_prot_leaves.key_at(i) ?? break
-            if c.nodes.lookup(nid) is .Some(n) {
-                if n.refs == 0u32 && n.children.is_empty() && !n.offload_pending &&
-                    !n.tail_writer && n.kv_residency == .Gpu && n.gpu_block.is_some() {
-                    found_id = nid
-                    break
-                }
-            }
-        }
-    }
-    // Pass 2: GPU frontier with idle Host descendants -> prune Host subtree Leaf-First, then drop GPU node.
-    if found_id == 0u64 {
-        let p_len = c.gpu_prob_leaves.len()
-        for i in 0u64..p_len {
-            let nid = c.gpu_prob_leaves.key_at(i) ?? break
-            if c.nodes.lookup(nid) is .Some(n) {
-                if n.refs == 0u32 && n.gpu_children == 0u32 && !n.offload_pending &&
-                    !n.tail_writer && n.kv_residency == .Gpu && n.gpu_block.is_some() {
-                    if c.evict_idle_host_descendants(nid, mut side_effects) {
-                        found_id = nid
-                        break
-                    }
-                }
-            }
-        }
-    }
-    if found_id == 0u64 {
-        let pr_len = c.gpu_prot_leaves.len()
-        for i in 0u64..pr_len {
-            let nid = c.gpu_prot_leaves.key_at(i) ?? break
-            if c.nodes.lookup(nid) is .Some(n) {
-                if n.refs == 0u32 && n.gpu_children == 0u32 && !n.offload_pending &&
-                    !n.tail_writer && n.kv_residency == .Gpu && n.gpu_block.is_some() {
-                    if c.evict_idle_host_descendants(nid, mut side_effects) {
-                        found_id = nid
-                        break
-                    }
-                }
-            }
-        }
-    }
+) -> Option<u32>
+    ensures { _ => c.core_bounds_ok() }
+{
+    let found_id = c.find_droppable_gpu_leaf(false, true, mut side_effects)
+    if found_id == 0u64 { found_id = c.find_droppable_gpu_leaf(true, true, mut side_effects) }
+    if found_id == 0u64 { found_id = c.find_droppable_gpu_leaf(false, false, mut side_effects) }
+    if found_id == 0u64 { found_id = c.find_droppable_gpu_leaf(true, false, mut side_effects) }
     if found_id == 0u64 { return .None }
 
     let .Some(node) = c.nodes.lookup(found_id) else { return .None }
@@ -846,7 +864,7 @@ pub fn RadixStateCache.drop_evictable_gpu_leaf(
     c.remove_index_if_owner(node.key, found_id)
     c.dec_parent_gpu_children(node.parent)
     c.release_node_resources(found_id, node.checkpoint, mut side_effects)
-    c.detach_child_from_parent(node.parent, found_id)
+    c.detach_child_from_parent(node.parent, found_id, mut side_effects)
     .Some(gpu_blk)
 }
 
@@ -860,7 +878,9 @@ pub fn RadixStateCache.drop_evictable_gpu_leaf(
 /// - DeepInfer forward-progress guarantee: if Host L2 is completely full of pinned nodes
 ///   (neither free host slots nor evictable host leaves exist), falls back to dropping an idle
 ///   GPU tree leaf so online inference can never deadlock on L2 pressure.
-pub fn RadixStateCache.alloc_gpu_block(mut c: RadixStateCache, mut side_effects: EvictedResources) -> Option<u32> {
+pub fn RadixStateCache.alloc_gpu_block(mut c: RadixStateCache, mut side_effects: EvictedResources) -> Option<u32>
+    ensures { _ => c.core_bounds_ok() }
+{
     if !c.free_gpu_blocks.is_empty() {
         return try { Option<u32>.Some(c.free_gpu_blocks.pop()?) } catch { NotFound => Option<u32>.None }
     }
@@ -882,7 +902,12 @@ pub fn RadixStateCache.alloc_gpu_blocks(
     mut c: RadixStateCache,
     count: u64,
     mut side_effects: EvictedResources,
-) -> Option<Vec<u32>> {
+) -> Option<Vec<u32>>
+    ensures { r =>
+        (match r { .Some(v) => v.len() == count, .None => true }) &&
+        c.core_bounds_ok()
+    }
+{
     let out: Vec<u32> = Vec.with_capacity(count)
     for _ in 0u64..count {
         match c.alloc_gpu_block(mut side_effects) {
@@ -896,7 +921,10 @@ pub fn RadixStateCache.alloc_gpu_blocks(
     .Some(out)
 }
 
-pub fn RadixStateCache.return_free_gpu_block(mut c: RadixStateCache, block_id: u32) {
+pub fn RadixStateCache.return_free_gpu_block(mut c: RadixStateCache, block_id: u32)
+    requires c.free_gpu_blocks.len() < c.config.total_gpu_blocks.to_u64()
+    ensures { _ => c.core_bounds_ok() }
+{
     c.free_gpu_blocks.push(block_id)
 }
 
@@ -1284,20 +1312,6 @@ pub fn RadixStateCache.has_exact_checkpoint_at_units(
     ready
 }
 
-/// Returns true iff full-block-aligned `units` already exist in the Radix Tree and the tip
-/// node already carries a non-invalidated checkpoint (GPU or Host).
-pub fn RadixStateCache.has_checkpoint_at_units(
-    c: RadixStateCache,
-    units: [CacheUnit],
-) -> bool {
-    let bs = c.config.block_size.to_u64()
-    if bs == 0u64 || units.is_empty() || (units.len() % bs) != 0u64 {
-        return false
-    }
-    let (ready, pending) = c.probe_exact_checkpoint_at_units(units)
-    ready || pending.is_some()
-}
-
 /// Matches the longest cached prefix in the unified Radix Tree and acquires a linear `PrefixLease`.
 ///
 /// Concurrency & safety invariants:
@@ -1315,7 +1329,19 @@ pub fn RadixStateCache.match_prefix(
     units: [CacheUnit],
     need_checkpoint: bool,
     end: PrefixEnd = .ExactAllowed,
-) -> PrefixLease {
+) -> PrefixLease
+    ensures { r =>
+        r.matched_tokens <= units.len() &&
+        r.kv_lcp_tokens <= units.len() &&
+        r.matched_tokens <= r.kv_lcp_tokens &&
+        (!r.owns_tail_writer || !r.cow_tail) &&
+        r.page_gpu_blocks.len() == r.nodes.len() &&
+        r.host_kv_nodes.len() == r.host_kv_page_indices.len() &&
+        r.gpu_blocks.len() + r.host_kv_nodes.len() == r.page_gpu_blocks.len() &&
+        (!need_checkpoint || r.matched_tokens == 0u64 || r.checkpoint_id.is_some()) &&
+        c.core_bounds_ok()
+    }
+{
     c.tick += 1u64
     let now = c.tick
     let bs = c.config.block_size.to_u64()
@@ -1443,7 +1469,9 @@ pub fn RadixStateCache.promote_kv_to_gpu(
     node_id: u64,
     gpu_block: u32,
     mut side_effects: EvictedResources,
-) -> bool {
+) -> bool
+    ensures { _ => c.core_bounds_ok() }
+{
     let .Some(node) = c.nodes.lookup(node_id) else { return false }
     if node.kv_residency != .Host || node.invalidated { return false }
     if node.host_slot is .Some(hs) {
@@ -1473,36 +1501,24 @@ pub fn RadixStateCache.invalidate_host_subtree(
     mut c: RadixStateCache,
     node_id: u64,
     mut side_effects: EvictedResources,
-) {
-    if !c.nodes.contains(node_id) { return }
+)
+    ensures { _ => c.core_bounds_ok() }
+{
     let stack: Vec<u64> = [node_id]
-    let order: Vec<u64> = []
-    while !stack.is_empty() {
-        let cur = try { stack.pop()? } catch { NotFound => break }
-        order.push(cur)
-        if c.nodes.get_view(cur) is .Some(cn) {
-            for ch in cn.children {
-                stack.push(ch)
-            }
-        }
-    }
-    for cur in order {
+    while (try stack.pop()) is .Ok(cur) {
+        let .Some(node) = c.nodes.lookup(cur) else { continue }
         c.remove_from_evict_queues(cur)
-        if c.nodes.lookup(cur) is .Some(cn) {
-            c.remove_index_if_owner(cn.key, cur)
-            cn.invalidated = true
-            c.nodes.insert(cur, cn)
+        c.remove_index_if_owner(node.key, cur)
+        node.invalidated = true
+        // The last detached child reclaims its invalidated ancestors.
+        let i = node.children.len()
+        while i > 0u64 {
+            i -= 1u64
+            stack.push(node.children[i])
         }
-    }
-    let idx = order.len()
-    while idx > 0u64 {
-        idx -= 1u64
-        let cur = order[idx]
-        if c.nodes.get_view(cur) is .Some(cn) {
-            if cn.refs == 0u32 && cn.children.is_empty() && !cn.offload_pending {
-                c.reclaim_dead_node(cur, mut side_effects)
-            }
-        }
+        let dead = node.dead_leaf()
+        c.nodes.insert(cur, node)
+        if dead { c.reclaim_dead_node(cur, mut side_effects) }
     }
 }
 
@@ -1517,7 +1533,7 @@ priv fn RadixStateCache.release_single_node_ref(
         node.refs -= 1
         if release_tail_writer { node.tail_writer = false }
         refs_zero = node.refs == 0
-        dead_leaf = refs_zero && node.invalidated && node.children.is_empty() && !node.offload_pending
+        dead_leaf = node.dead_leaf()
     })
     if !refs_zero { return }
     let fx = EvictedResources {}
@@ -1533,7 +1549,9 @@ priv fn RadixStateCache.release_single_node_ref(
 
 /// Releases an active `PrefixLease`, releasing any `tail_writer` lock, flushing retired
 /// checkpoints/host slots, and reclaiming deferred-invalidated nodes once `refs == 0`.
-pub fn RadixStateCache.release_lease(mut c: RadixStateCache, move lease: PrefixLease) {
+pub fn RadixStateCache.release_lease(mut c: RadixStateCache, move lease: PrefixLease)
+    ensures { _ => c.core_bounds_ok() }
+{
     let PrefixLease { nodes, leaf_node, owns_tail_writer, .. } = move lease
     let i = nodes.len()
     while i > 0u64 {
@@ -1546,33 +1564,29 @@ pub fn RadixStateCache.release_lease(mut c: RadixStateCache, move lease: PrefixL
 /// Detaches a CoW-copied partial leaf from `lease` after the caller has copied its KV page
 /// into a private owned block and restored any attached checkpoint. Drops the lease's ref on
 /// the old partial leaf immediately so it is never held pinned unnecessarily under tight VRAM.
-pub fn RadixStateCache.detach_cow_tail(mut c: RadixStateCache, mut lease: PrefixLease) {
+pub fn RadixStateCache.detach_cow_tail(mut c: RadixStateCache, mut lease: PrefixLease)
+    ensures { _ =>
+        (!lease.cow_tail || lease.owns_tail_writer || c.config.block_size == 0u32 ||
+            (lease.matched_tokens % c.config.block_size.to_u64()) == 0u64) &&
+        lease.page_gpu_blocks.len() == lease.nodes.len() &&
+        lease.host_kv_nodes.len() == lease.host_kv_page_indices.len() &&
+        lease.gpu_blocks.len() + lease.host_kv_nodes.len() == lease.page_gpu_blocks.len() &&
+        c.core_bounds_ok()
+    }
+{
     let bs = c.config.block_size.to_u64()
     if bs == 0u64 || !lease.cow_tail || lease.owns_tail_writer || (lease.matched_tokens % bs) == 0u64 {
         return
     }
-    let old_opt: Option<u64> = try {
-        Option<u64>.Some(lease.nodes.pop()?)
-    } catch {
-        NotFound => Option<u64>.None
-    }
-    let .Some(old_leaf) = old_opt else { return }
+    let .Ok(old_leaf) = try lease.nodes.pop() else { return }
     c.release_single_node_ref(old_leaf, false)
-
-    let page_opt: Option<Option<u32>> = try {
-        Option<Option<u32>>.Some(lease.page_gpu_blocks.pop()?)
-    } catch {
-        NotFound => Option<Option<u32>>.None
-    }
-    match page_opt {
-        .Some(.Some(_)) => {
-            let _ = try { lease.gpu_blocks.pop()? } catch { NotFound => 0u32 }
-        }
-        .Some(.None) => {
+    match try lease.page_gpu_blocks.pop() {
+        .Ok(.Some(_)) => { let _ = try { lease.gpu_blocks.pop()? } catch { NotFound => 0u32 } }
+        .Ok(.None) => {
             let _ = try { lease.host_kv_nodes.pop()? } catch { NotFound => (0u64, 0u32, 0u64) }
             let _ = try { lease.host_kv_page_indices.pop()? } catch { NotFound => 0u64 }
         }
-        .None => {}
+        .Err(_) => {}
     }
     lease.matched_tokens = lease.matched_tokens - (lease.matched_tokens % bs)
     lease.leaf_node = if lease.nodes.is_empty() { 0u64 } else { lease.nodes[lease.nodes.len() - 1u64] }
@@ -1686,6 +1700,28 @@ priv fn RadixStateCache.dedup_page(c: RadixStateCache, key: RadixBlockKey) -> Op
     c.index.lookup(key)
 }
 
+priv fn RadixStateCache.pin_existing_node(mut c: RadixStateCache, node_id: u64) {
+    c.remove_from_evict_queues(node_id)
+    let _ = c.nodes.modify(node_id, { mut n =>
+        n.refs += 1u32
+        n.hit_count += 1u32
+        if n.hit_count >= 2u32 { n.in_protected = true }
+    })
+}
+
+priv fn RadixStateCache.clear_tail_checkpoint_for_extend(
+    mut c: RadixStateCache,
+    node_id: u64,
+    mut leaf: RadixNode,
+    mut side_effects: EvictedResources,
+) {
+    if leaf.checkpoint is .Some(old_ck) {
+        c.retire_or_drop_checkpoint(node_id, leaf.refs, true, old_ck, mut side_effects)
+        leaf.checkpoint = .None
+        let _ = c.checkpoint_nodes.remove(node_id)
+    }
+}
+
 /// Publishes completed full blocks (`units.len() % block_size == 0`) and an optional immutable
 /// full-block anchor checkpoint into the Radix Tree while a sequence is still active, returning
 /// a refreshed `PrefixLease` pinned with `refs += 1` across `0..units.len()`.
@@ -1704,7 +1740,19 @@ pub fn RadixStateCache.publish_full_blocks(
     checkpoint_id: Option<u64>,
     mark_anchor: bool = true,
     waiter: u64 = 0u64,
-) -> (PrefixLease, EvictedResources, bool) {
+) -> (PrefixLease, EvictedResources, bool)
+    ensures { r =>
+        (!r.2 || (
+            r.0.matched_tokens == units.len() &&
+            !r.0.cow_tail &&
+            !r.0.owns_tail_writer &&
+            r.0.host_kv_nodes.is_empty() &&
+            r.0.page_gpu_blocks.len() == r.0.nodes.len() &&
+            r.0.gpu_blocks.len() == r.0.page_gpu_blocks.len()
+        )) &&
+        c.core_bounds_ok()
+    }
+{
     let bs = c.config.block_size.to_u64()
     let side_effects = EvictedResources {}
     let offset = lease.matched_tokens
@@ -1829,28 +1877,22 @@ pub fn RadixStateCache.publish_full_blocks(
                 let ext_units = units[block_start..(block_start + bs)].to_vec()
                 let new_key = RadixBlockKey { parent_node: leaf.parent, units: ext_units }
                 if c.dedup_page(new_key) is .Some(existing_id) {
-                    if c.nodes.lookup(existing_id) is .Some(en) {
-                        if en.gpu_block is .Some(eb) {
-                            c.remove_from_evict_queues(existing_id)
-                            en.refs += 1u32
-                            en.hit_count += 1u32
-                            if en.hit_count >= 2u32 { en.in_protected = true }
-                            c.nodes.insert(existing_id, en)
-                            out_nodes.push(existing_id)
-                            out_gpu_blocks.push(eb)
-                            parent = existing_id
-                            dropped_tail_node = old_leaf
-                            dropped_tail_tw = true
-                        }
+                    let existing_blk: Option<u32> = match c.nodes.get_view(existing_id) {
+                        .Some(en) => en.gpu_block
+                        .None => .None
+                    }
+                    if existing_blk is .Some(eb) {
+                        c.pin_existing_node(existing_id)
+                        out_nodes.push(existing_id)
+                        out_gpu_blocks.push(eb)
+                        parent = existing_id
+                        dropped_tail_node = old_leaf
+                        dropped_tail_tw = true
                     }
                 } else {
                     let old_key = leaf.key.clone()
                     c.remove_index_if_owner(old_key, old_leaf)
-                    if leaf.checkpoint is .Some(old_ck) {
-                        c.retire_or_drop_checkpoint(old_leaf, leaf.refs, true, old_ck, mut side_effects)
-                        leaf.checkpoint = .None
-                        let _ = c.checkpoint_nodes.remove(old_leaf)
-                    }
+                    c.clear_tail_checkpoint_for_extend(old_leaf, mut leaf, mut side_effects)
                     let lb = leaf.gpu_block
                     leaf.key = new_key.clone()
                     leaf.token_end = block_start + bs
@@ -1877,42 +1919,25 @@ pub fn RadixStateCache.publish_full_blocks(
         let gpu_blk = new_gpu_blocks[blk_cursor]
         blk_cursor += 1u64
 
-        let matched_existing = false
-        if c.dedup_page(key) is .Some(existing_id) {
-            if c.nodes.lookup(existing_id) is .Some(en) && !en.invalidated {
-                if en.kv_residency == .Gpu && en.gpu_block is .Some(eb) {
-                    c.free_gpu_blocks.push(gpu_blk)
-                    side_effects.freed_gpu_blocks.push(gpu_blk)
-                    c.remove_from_evict_queues(existing_id)
-                    en.refs += 1u32
-                    en.hit_count += 1u32
-                    if en.hit_count >= 2u32 { en.in_protected = true }
-                    c.nodes.insert(existing_id, en)
-                    out_nodes.push(existing_id)
-                    out_gpu_blocks.push(eb)
-                    parent = existing_id
-                    matched_existing = true
-                } else if en.kv_residency == .Host {
-                    // Increment refs before promoting so concurrent Host readers safely retire the slot.
-                    c.remove_from_evict_queues(existing_id)
-                    en.refs += 1u32
-                    en.hit_count += 1u32
-                    if en.hit_count >= 2u32 { en.in_protected = true }
-                    c.nodes.insert(existing_id, en)
-                    let _ = c.promote_kv_to_gpu(existing_id, gpu_blk, mut side_effects)
-                    out_nodes.push(existing_id)
-                    out_gpu_blocks.push(gpu_blk)
-                    parent = existing_id
-                    matched_existing = true
-                }
+        let existing = c.dedup_page(key)
+        if existing is .Some(id) && c.nodes.get_view(id) is .Some(n) && !n.invalidated &&
+            (n.kv_residency == .Host || n.gpu_block.is_some()) {
+            let resident = n.gpu_block
+            // Pin before promotion so concurrent host readers keep their slot.
+            c.pin_existing_node(id)
+            if resident is .Some(block) {
+                c.recycle_gpu_block(gpu_blk, mut side_effects)
+                out_gpu_blocks.push(block)
+            } else {
+                let _ = c.promote_kv_to_gpu(id, gpu_blk, mut side_effects)
+                out_gpu_blocks.push(gpu_blk)
             }
-        }
-        if !matched_existing {
-            let nid = c.insert_gpu_node(parent, move key, cur_offset + bs, gpu_blk, 1u32)
-            out_nodes.push(nid)
+            parent = id
+        } else {
+            parent = c.insert_gpu_node(parent, move key, cur_offset + bs, gpu_blk, 1u32)
             out_gpu_blocks.push(gpu_blk)
-            parent = nid
         }
+        out_nodes.push(parent)
         cur_offset += bs
     }
 
@@ -1981,7 +2006,9 @@ pub fn RadixStateCache.publish_partial_anchor(
     checkpoint_id: Option<u64>,
     mark_anchor: bool = true,
     waiter: u64 = 0u64,
-) -> (EvictedResources, bool) {
+) -> (EvictedResources, bool)
+    ensures { _ => c.core_bounds_ok() }
+{
     let bs = c.config.block_size.to_u64()
     let side_effects = EvictedResources {}
     let aligned = lease.matched_tokens
@@ -2001,8 +2028,7 @@ pub fn RadixStateCache.publish_partial_anchor(
         }
     }
     if !valid || (c.config.requires_checkpoint && c.has_exact_checkpoint_at_units(units)) {
-        c.free_gpu_blocks.push(partial_gpu_block)
-        side_effects.freed_gpu_blocks.push(partial_gpu_block)
+        c.recycle_gpu_block(partial_gpu_block, mut side_effects)
         if checkpoint_id is .Some(cid) {
             side_effects.dropped_checkpoints.push(cid)
         }
@@ -2021,16 +2047,14 @@ pub fn RadixStateCache.publish_partial_anchor(
     if c.dedup_page(key) is .Some(existing_id) {
         if c.nodes.lookup(existing_id) is .Some(en) && !en.invalidated {
             if en.tail_writer {
-                c.free_gpu_blocks.push(partial_gpu_block)
-                side_effects.freed_gpu_blocks.push(partial_gpu_block)
+                c.recycle_gpu_block(partial_gpu_block, mut side_effects)
                 if checkpoint_id is .Some(cid) {
                     side_effects.dropped_checkpoints.push(cid)
                 }
                 return (side_effects, false)
             }
             if en.kv_residency == .Gpu && en.gpu_block.is_some() {
-                c.free_gpu_blocks.push(partial_gpu_block)
-                side_effects.freed_gpu_blocks.push(partial_gpu_block)
+                c.recycle_gpu_block(partial_gpu_block, mut side_effects)
                 target_nid = existing_id
             } else if en.kv_residency == .Host {
                 // Temporarily pin `existing_id` across promotion so concurrent Host readers
@@ -2041,8 +2065,7 @@ pub fn RadixStateCache.publish_partial_anchor(
                 let promoted = c.promote_kv_to_gpu(existing_id, partial_gpu_block, mut side_effects)
                 c.release_single_node_ref(existing_id, false)
                 if !promoted {
-                    c.free_gpu_blocks.push(partial_gpu_block)
-                    side_effects.freed_gpu_blocks.push(partial_gpu_block)
+                    c.recycle_gpu_block(partial_gpu_block, mut side_effects)
                 }
                 target_nid = existing_id
             }
@@ -2160,7 +2183,12 @@ pub fn RadixStateCache.commit_exact_end(
     units: [CacheUnit],
     new_gpu_blocks: [u32],
     checkpoint_id: Option<u64>,
-) -> (u64, EvictedResources) {
+) -> (u64, EvictedResources)
+    ensures { r =>
+        (r.0 == 0u64 || c.nodes.len() > 0u64) &&
+        c.core_bounds_ok()
+    }
+{
     c.tick += 1u64
     let now = c.tick
     let bs = c.config.block_size.to_u64()
@@ -2204,8 +2232,7 @@ pub fn RadixStateCache.commit_exact_end(
     }
     if reject_commit {
         for b in new_gpu_blocks {
-            c.free_gpu_blocks.push(b)
-            side_effects.freed_gpu_blocks.push(b)
+            c.recycle_gpu_block(b, mut side_effects)
         }
         if checkpoint_id is .Some(cid) {
             side_effects.dropped_checkpoints.push(cid)
@@ -2232,11 +2259,7 @@ pub fn RadixStateCache.commit_exact_end(
                     parent = existing_id
                 } else {
                     c.remove_index_if_owner(old_key, parent)
-                    if leaf.checkpoint is .Some(old_ck) {
-                        c.retire_or_drop_checkpoint(parent, leaf.refs, true, old_ck, mut side_effects)
-                        leaf.checkpoint = .None
-                        let _ = c.checkpoint_nodes.remove(parent)
-                    }
+                    c.clear_tail_checkpoint_for_extend(parent, mut leaf, mut side_effects)
                     leaf.key = new_key.clone()
                     leaf.token_end = offset + fill
                     c.insert_index(new_key, parent)
@@ -2256,8 +2279,7 @@ pub fn RadixStateCache.commit_exact_end(
                 let gpu_blk = new_gpu_blocks[blk_cursor]
                 blk_cursor += 1u64
                 if c.dedup_page(cow_key) is .Some(existing_id) {
-                    c.free_gpu_blocks.push(gpu_blk)
-                    side_effects.freed_gpu_blocks.push(gpu_blk)
+                    c.recycle_gpu_block(gpu_blk, mut side_effects)
                     parent = existing_id
                 } else {
                     parent = c.insert_gpu_node(leaf.parent, move cow_key, block_start + cow_len, gpu_blk, 0u32)
@@ -2276,8 +2298,7 @@ pub fn RadixStateCache.commit_exact_end(
         blk_cursor += 1u64
 
         if c.dedup_page(key) is .Some(existing_id) {
-            c.free_gpu_blocks.push(gpu_blk)
-            side_effects.freed_gpu_blocks.push(gpu_blk)
+            c.recycle_gpu_block(gpu_blk, mut side_effects)
             parent = existing_id
             offset += step
             continue
@@ -2289,8 +2310,7 @@ pub fn RadixStateCache.commit_exact_end(
 
     while blk_cursor < new_gpu_blocks.len() {
         let extra = new_gpu_blocks[blk_cursor]
-        c.free_gpu_blocks.push(extra)
-        side_effects.freed_gpu_blocks.push(extra)
+        c.recycle_gpu_block(extra, mut side_effects)
         blk_cursor += 1u64
     }
 
@@ -2580,50 +2600,6 @@ pub fn RadixStateCache.drop_node_checkpoint(mut c: RadixStateCache, node_id: u64
     c.nodes.insert(node_id, node)
     let _ = c.checkpoint_nodes.remove(node_id)
     .Some(ck.ckpt_id)
-}
-
-/// Attaches a GPU checkpoint captured at an ancestor chunk boundary (`target_len`) along
-/// the path ending at `leaf_node_id`. Returns `.Some(ckpt_id)` if the ancestor already has
-/// a checkpoint or could not be found (so the caller can free the unused checkpoint).
-pub fn RadixStateCache.attach_checkpoint_at_len(
-    mut c: RadixStateCache,
-    leaf_node_id: u64,
-    target_len: u64,
-    ckpt_id: u64,
-    mark_anchor: bool = false,
-) -> Option<u64> {
-    let bs = c.config.block_size.to_u64()
-    let cur = leaf_node_id
-    while cur != 0u64 {
-        let .Some(node) = c.nodes.lookup(cur) else { break }
-        if node.token_end == target_len {
-            if node.invalidated || node.checkpoint.is_some() {
-                return .Some(ckpt_id)
-            }
-            c.tick += 1u64
-            let is_full = bs > 0u64 && (node.token_end % bs) == 0u64
-            let is_anchor = is_full && (mark_anchor || (c.config.anchor_interval_tokens > 0u64
-                && node.token_end % c.config.anchor_interval_tokens == 0u64))
-            node.checkpoint = .Some(CheckpointMeta {
-                ckpt_id,
-                residency: .Gpu,
-                exact_len: node.token_end.to_u32(),
-                superseded: false,
-                is_anchor,
-                offload_pending: false,
-                last_touch: c.tick,
-            })
-            c.nodes.insert(cur, node)
-            let _ = c.checkpoint_nodes.insert(cur)
-            c.gpu_checkpoint_count += 1u32
-            return .None
-        }
-        if node.token_end < target_len {
-            break
-        }
-        cur = node.parent
-    }
-    .Some(ckpt_id)
 }
 
 // ============================================================================

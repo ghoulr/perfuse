@@ -441,64 +441,6 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
 );
 
 /*
- * Solo greedy Qwen4 MTP speculative rounds API (opt-in via perfuse_cuda_configure_qwen4_mtp_rounds).
- *
- * In rounds mode:
- *   - Regular submit_step calls must provide explicit token_ids (prev_sample_slots empty or all -1)
- *     with at most one ticket in flight. CUDA primes MTP KV and carry state for text sequences.
- *     Sequences containing images use regular steps and cannot submit speculative rounds.
- *   - submit_mtp_round drafts `drafts` (1..7) tokens from (anchor, position), verifies [anchor, d_0..d_{W-1}]
- *     with the target model, rolls back/commits GDN, conv, PLE, QSA, and MTP state to position + A,
- *     and returns a single ticket slot.
- *   - collect_mtp_round waits for the round, writes the A confirmed target-verified tokens (1..drafts+1)
- *     into `tokens` (tokens_len >= drafts + 1), and sets *count = A.
- *   - With wide suffixes enabled, collect_mtp_round_info also sets *suffix_ready. When nonzero,
- *     the next round for this sequence may submit 31 drafts at the new position using the
- *     final returned token as its anchor. An ordinary step invalidates that match.
- */
-int32_t perfuse_cuda_submit_mtp_round(
-    uint64_t handle,
-    uint64_t seq_id,
-    uint32_t anchor,
-    uint32_t position,
-    const int32_t* blocks,
-    size_t blocks_len,
-    uint32_t drafts,
-    uint32_t* slot
-);
-
-int32_t perfuse_cuda_collect_mtp_round(
-    uint64_t handle,
-    uint32_t slot,
-    uint32_t* tokens,
-    size_t tokens_len,
-    uint32_t* count
-);
-
-int32_t perfuse_cuda_collect_mtp_round_info(
-    uint64_t handle,
-    uint32_t slot,
-    uint32_t* tokens,
-    size_t tokens_len,
-    uint32_t* count,
-    uint32_t* suffix_ready
-);
-
-/*
- * Multi-layer target hidden state export hook (e.g. for DFlash2 parallel block drafters).
- * Bit i of layer_mask exports post-layer-i pre-collapse stream states [T, HC * H] fp16.
- * When layer_mask == 0 (default), incurs zero extra VRAM and zero extra kernel launches.
- */
-int32_t perfuse_cuda_configure_qwen4_hidden_export(uint64_t handle, uint64_t layer_mask);
-int32_t perfuse_cuda_qwen4_copy_exported_hidden(
-    uint64_t handle,
-    uint32_t layer_idx,
-    uint16_t* dst,
-    size_t dst_elems,
-    uint32_t* out_rows
-);
-
-/*
  * General speculative decoding round API (B >= 1 sequences, greedy T <= 0 and GPU-resident
  * lossless rejection sampling T > 0, post-vision pure-text decode via explicit rope_position,
  * and caller-supplied parallel block proposals for DFlash2).
@@ -570,36 +512,6 @@ int32_t perfuse_cuda_collect_speculative_round_masked(
     uint32_t* out_suffix_ready,
     size_t out_suffix_ready_len
 );
-
-/*
- * Single reusable Qwen4 text prefix snapshot API (for Solo single-stream text reuse).
- *
- * - save_prefix_snapshot copies the active text sequence's non-paged recurrent state
- *   (GDN rec/conv, PLE conv/history, MTP carry, prompt mask and committed length) into
- *   a lazily allocated GPU snapshot slot on the compute stream. Only save at a pure
- *   prefill boundary aligned to both KV pages and QSA pools. The caller must retain
- *   the same unchanged physical pages for the entire prefix, including MTP history.
- *   Returns 1 if saved, 0 if skipped due to tight VRAM headroom (without disturbing any
- *   existing snapshot), or -1 on validation/CUDA error.
- * - restore_prefix_snapshot allocates a recurrent slot for a new `seq_id` and restores
- *   the saved state via D2D copy on the compute stream. Requires no in-flight step or round.
- * - clear_prefix_snapshot invalidates the saved snapshot and releases its GPU buffers.
- */
-int32_t perfuse_cuda_qwen4_save_prefix_snapshot(
-    uint64_t handle,
-    uint64_t seq_id,
-    uint32_t prefix_len,
-    const uint32_t* tail_tokens_ptr,
-    size_t tail_tokens_len
-);
-
-int32_t perfuse_cuda_qwen4_restore_prefix_snapshot(
-    uint64_t handle,
-    uint64_t seq_id,
-    uint32_t prefix_len
-);
-
-void perfuse_cuda_qwen4_clear_prefix_snapshot(uint64_t handle);
 
 /*
  * Unified L1 (GPU) + L2 (Host Pinned) State Cache & Strata GPU-Assisted KV I/O API.

@@ -213,7 +213,7 @@ inline Engine& engine(uint64_t handle) {
 } // namespace xasr
 
 extern "C" int32_t perfuse_cuda_xasr_load_cuda(const uint8_t* path, size_t len, uint64_t* out) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         if (!path || !len || !out) throw std::invalid_argument("invalid X-ASR model path");
         auto engine = std::make_unique<xasr::Engine>();
         engine->load(std::string(reinterpret_cast<const char*>(path), len));
@@ -227,25 +227,25 @@ extern "C" void perfuse_cuda_xasr_destroy_cuda(uint64_t handle) {
 }
 
 extern "C" int32_t perfuse_cuda_xasr_submit(uint64_t handle, const uint8_t* pcm, size_t bytes) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         xasr::engine(handle).submit(pcm, bytes);
         return 0;
     });
 }
 
 extern "C" int32_t perfuse_cuda_xasr_chunk(uint64_t handle, const uint8_t* pcm, size_t bytes, uint64_t slot, uint32_t first) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         xasr::engine(handle).chunk(pcm, bytes, slot, first != 0);
         return 0;
     });
 }
 
 extern "C" int32_t perfuse_cuda_xasr_poll(uint64_t handle, uint8_t* text, size_t capacity, int32_t* written) {
-    return cohere::call([&] { return xasr::engine(handle).poll(text, capacity, written); });
+    return ffi_call([&] { return xasr::engine(handle).poll(text, capacity, written); });
 }
 
 extern "C" int32_t perfuse_cuda_xasr_cancel(uint64_t handle) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         auto& engine = xasr::engine(handle);
         check_cuda(cudaStreamSynchronize(engine.encoder.stream), "X-ASR cancel");
         engine.active = false;

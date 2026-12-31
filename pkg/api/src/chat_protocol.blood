@@ -2,18 +2,15 @@ namespace api
 
 pub bundle Language = { tokenizer.Encoding, PromptFormatter, OutputCodec }
 
-/// The formatter chooses the message representation before parsing the HTTP body.
 /// Use tokenizer.Encoding.append for each data or control segment.
 pub shareable service PromptFormatter {
-    fn messages() -> MessageTarget { .PartsOnly }
     fn supports_tools() -> bool { false }
     fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat fails { Error }
 }
 
 pub layer PromptFormatter.Qwen3(vl: bool): PromptFormatter needs { tokenizer.Encoding } {
-    fn messages() -> MessageTarget { .FlatOnly }
     fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat {
-        tokenizer.format_qwen3(request.messages.view_of(), .{ enable_thinking: request.enable_thinking, vl })
+        tokenizer.format_qwen3(request.part_messages.view_of(), .{ enable_thinking: request.enable_thinking, vl })
     }
 }
 

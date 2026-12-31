@@ -2514,32 +2514,6 @@ struct SeqRecurrentSlot {
     uint32_t committed_len = 0;
 };
 
-// Fully aligned prefixes keep paged KV and QSA in place. The snapshot stores
-// the recurrent state that cannot be recovered from those pages.
-struct PrefixSnapshot {
-    DeviceBuf state;
-    std::vector<int64_t> ple_hist;
-    uint32_t prefix_len = 0;
-
-    bool reserve(size_t bytes) {
-        if (state.bytes >= bytes) return true;
-        constexpr size_t headroom = 256ULL * 1024 * 1024;
-        size_t free_mem, total_mem;
-        check_cuda(cudaMemGetInfo(&free_mem, &total_mem), "query VRAM for prefix snapshot");
-        if (free_mem < bytes + headroom) return false;
-        DeviceBuf next;
-        const auto rc = cudaMalloc(&next.ptr, bytes);
-        if (rc == cudaErrorMemoryAllocation) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        check_cuda(rc, "allocate prefix snapshot");
-        next.bytes = bytes;
-        state = std::move(next);
-        return true;
-    }
-};
-
 struct PleWorkItem {
     const NgramTable* ngram = nullptr;
     std::vector<std::vector<int64_t>>* ple_hists = nullptr;
@@ -2628,6 +2602,32 @@ struct Engine {
             num_kv_blocks, model_cfg.num_key_value_heads, block_size, model_cfg.head_dim, use_int4_kv);
     }
 
+    void append_planes(KvLayout& layout, const std::vector<DeviceBuf>& keys,
+                       const std::vector<DeviceBuf>& values) const {
+        const auto page = kv_layer_bytes(1, layout.block_size);
+        if (tiered_kv_active()) {
+            for (const auto& layer : tiered_kv) layout.add_tiered(layer, page);
+        } else {
+            layout.add_attention(keys, values, page);
+        }
+        if (!qsa_active) return;
+        const auto pools = layout.block_size / cfg.indexer_compress_ratio;
+        for (const auto& index : qsa_pooled_k) index.append_planes(layout.planes, pools);
+        if (qsa_pos_cache.ptr) layout.add(qsa_pos_cache, pools * sizeof(QsaRopePos));
+    }
+
+    template <typename Visit>
+    void checkpoint_segments(Visit visit) {
+        for (int g = 0; g < num_gdn_layers; ++g) {
+            visit(gdn_rec_states[g], gdn_rec_slot_bytes());
+            visit(gdn_conv_states[g], gdn_conv_slot_bytes());
+        }
+        if (has_ple) visit(ple_conv_state, ple_conv_slot_bytes());
+        if (qsa_active) {
+            for (auto& pool : qsa_raw_k_hist) visit(pool, qsa_raw_k_slot_bytes());
+        }
+    }
+
     std::vector<Qwen4Layer> layers;
     GatedResidualWeights final_mixer;
     bool has_ple = false;
@@ -2658,7 +2658,6 @@ struct Engine {
     std::vector<DeviceBuf> gdn_conv_states; // [num_gdn_layers] each [cap, fdim_qkv, k-1] fp16
     std::vector<DeviceBuf> gdn_rec_states;  // [num_gdn_layers] each [cap, NV, DK, DV] fp32
     DeviceBuf ple_conv_state;               // [cap, HC * H, ple_conv_state_len] fp16
-    PrefixSnapshot prefix_snapshot;
 
     size_t gdn_conv_slot_bytes() const {
         return static_cast<size_t>(fdim_qkv) * (cfg.linear_conv_kernel_dim - 1) * sizeof(fp16);

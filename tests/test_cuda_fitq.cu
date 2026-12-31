@@ -1035,7 +1035,7 @@ uint64_t build_tiny_fitq_qwen4(bool int8row_embed, int spec_mode) {
     }
 
     require_api(perfuse_cuda_finalize(h, 8, 16), "fitq e2e finalize");
-    require_api(perfuse_cuda_configure_qwen4_hidden_export(h, 1ULL), "fitq e2e hidden export");
+    require_api(perfuse_cuda_qwen4_test_configure_hidden_export(h, 1ULL), "fitq e2e hidden export");
     return h;
 }
 
@@ -1047,7 +1047,7 @@ void test_qwen4_int8row_embedding_e2e() {
     auto read_hidden = [](uint64_t h, size_t expected_rows) {
         std::vector<uint16_t> buf(expected_rows * kRowElems);
         uint32_t rows = 0;
-        require_api(perfuse_cuda_qwen4_copy_exported_hidden(h, 0u, buf.data(), buf.size(), &rows),
+        require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(h, 0u, buf.data(), buf.size(), &rows),
                     "copy_exported_hidden");
         require(rows == expected_rows, "unexpected exported hidden row count");
         for (uint16_t bits : buf)
@@ -1097,10 +1097,11 @@ void test_qwen4_int8row_embedding_e2e() {
         for (int round = 0; round < 2; ++round) {
             uint32_t sq = 0, sf = 0, cq = 0, cf = 0;
             uint32_t oq[4] = {}, of[4] = {};
-            require_api(perfuse_cuda_submit_mtp_round(m_q.handle, 1ULL, anchor, pos, blocks, 2, 3u, &sq), "mtp sub q");
-            require_api(perfuse_cuda_collect_mtp_round(m_q.handle, sq, oq, 4, &cq), "mtp col q");
-            require_api(perfuse_cuda_submit_mtp_round(m_f.handle, 1ULL, anchor, pos, blocks, 2, 3u, &sf), "mtp sub f");
-            require_api(perfuse_cuda_collect_mtp_round(m_f.handle, sf, of, 4, &cf), "mtp col f");
+            const PerfuseCudaSpecSeq seq{1, anchor, pos, pos, 3, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, 2, 0, greedy};
+            require_api(perfuse_cuda_submit_speculative_round(m_q.handle, &seq, 1, blocks, 2, nullptr, 0, &sq), "mtp sub q");
+            require_api(perfuse_cuda_collect_speculative_round(m_q.handle, sq, oq, 4, &cq, 1, nullptr, 0), "mtp col q");
+            require_api(perfuse_cuda_submit_speculative_round(m_f.handle, &seq, 1, blocks, 2, nullptr, 0, &sf), "mtp sub f");
+            require_api(perfuse_cuda_collect_speculative_round(m_f.handle, sf, of, 4, &cf, 1, nullptr, 0), "mtp col f");
             require(cq == cf && cq >= 1u && cq <= 4u, "mtp round count mismatch");
             for (uint32_t i = 0; i < cq; ++i) require(oq[i] == of[i], "mtp round token mismatch");
             require(read_hidden(m_q.handle, 4) == read_hidden(m_f.handle, 4), "mtp verify hidden bit mismatch");

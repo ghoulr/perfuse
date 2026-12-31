@@ -59,6 +59,17 @@ thread_local std::string g_last_error;
 void set_error(const std::string& msg) { g_last_error = msg; }
 void clear_error() { g_last_error.clear(); }
 
+template<class F>
+int32_t ffi_call(F fn) {
+    clear_error();
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
 void check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
@@ -2015,6 +2026,36 @@ struct StepMetadata {
 #include "grouped_prefill.cuh"
 #include "qwen4_moe_cache.cuh"
 #include "qwen4_offload.cuh"
+// Only logical KV pages migrate. Private speculative scratch stays on device.
+struct KvLayout {
+    uint32_t blocks, block_size;
+    std::vector<sparse_index::KvPlaneSpec> planes;
+    std::vector<tiered_cache::TieredKvLayerView> tiered;
+    size_t gpu_bytes = 0, host_bytes = 0;
+
+    void add(const DeviceBuf& buf, size_t page) {
+        if (!page || page > UINT32_MAX || !buf.ptr || buf.bytes / page < blocks)
+            throw std::runtime_error("KV plane does not cover the logical block pool");
+        planes.push_back({buf.ptr, static_cast<uint32_t>(page), true});
+    }
+
+    void add_attention(const std::vector<DeviceBuf>& keys, const std::vector<DeviceBuf>& values, size_t page) {
+        for (const auto& k : keys) add(k, page);
+        for (const auto& v : values) add(v, page);
+    }
+
+    void add_tiered(const tiered_cache::TieredKvLayer& layer, size_t page) {
+        if (layer.num_virt_blocks != static_cast<int>(blocks) || layer.block_size != static_cast<int>(block_size) ||
+            layer.host_bytes != 2 * page * blocks)
+            throw std::runtime_error("tiered KV layer does not match the logical block pool");
+        planes.push_back({layer.host_k_dev, static_cast<uint32_t>(page), false});
+        planes.push_back({layer.host_v_dev, static_cast<uint32_t>(page), false});
+        tiered.push_back(layer.view());
+        gpu_bytes += layer.gpu_bytes;
+        host_bytes += layer.host_bytes;
+    }
+};
+
 #include "qwen4.cuh"
 #define PERFUSE_QWEN4_GROUPED_EXEC 1
 #include "qwen4_grouped_prefill.cuh"
@@ -2271,6 +2312,7 @@ struct Qwen3CudaState {
     std::vector<DeviceBuf> v_cache;
     tiered_cache::TieredKvInvalidator tiered_invalidator;
     size_t tiered_gpu_kv_total_bytes = 0;
+    DeviceBuf token_history;
     state_io::StrataKvPool kv_pool;
     state_io::CheckpointPool ckpt_pool;
     std::vector<int> spec_mutated_seq_slots;
@@ -3397,7 +3439,7 @@ struct Qwen3CudaState {
         StepMetadata chain(draft->metadata.ptr, length, length, 1);
 
         auto* tree = draft->tree.as<speculative::Tree>();
-        auto* history = draft->history.as<uint32_t>();
+        auto* history = token_history.as<uint32_t>();
         auto* relay = out_tokens_dev.as<uint32_t>();
         StepMetadata real(d_meta_packed.ptr, batch, batch, batch);
         StepMetadata check(draft->metadata.ptr, n, n, batch);
@@ -3669,7 +3711,10 @@ struct Qwen3CudaState {
             v_cache[i].ensure(layer_kv_bytes);
         }
 
-        if (draft) draft->init(total_kv_slots, graph_max_blocks, k_cache, v_cache);
+        if (draft) {
+            enable_token_history();
+            draft->init(graph_max_blocks, k_cache, v_cache);
+        }
         cublas_workspace.ensure(WORKSPACE_BYTES);
         int samples = draft ? speculative::sample_rows : GRAPH_MAX_BATCH;
         ensure_scratchpads(1024, samples, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
@@ -4051,7 +4096,7 @@ struct Qwen3CudaState {
                 }
                 speculative::remember<<<(T+255)/256, 256, 0, stream>>>(
                     StepMetadata(d_meta_packed.ptr, T, NS, num_seqs), T, out_tokens_dev.as<uint32_t>(),
-                    draft->history.as<uint32_t>());
+                    token_history.as<uint32_t>());
                 check_cuda(cudaGetLastError(), "record token history");
             }
             bool track = eagle ? prime || speculate : eligible;
@@ -4640,10 +4685,10 @@ struct Qwen3CudaState {
                         check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel(grouped)");
 #if CUDART_VERSION >= 12080
                         if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->wide_suffix &&
-                            qwen4_dflash2_rounds->d_history.ptr) {
+                            token_history.ptr) {
                             qwen4_ngram::record_step_history_kernel<<<(ct + 255u) / 256u, 256, 0, stream>>>(
                                 dmeta.tokens, dmeta.slots, static_cast<int>(ct),
-                                qwen4_dflash2_rounds->d_history.as<uint32_t>(), nullptr, nullptr);
+                                token_history.as<uint32_t>(), nullptr, nullptr);
                             check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel(grouped dflash2)");
                         }
 #endif
@@ -4829,195 +4874,6 @@ struct Qwen3CudaState {
         }
     }
 
-    // Save and restore use exactly the same device layout. The first QSA pool
-    // after this boundary starts from scratch, so no raw key history is live.
-    bool transfer_prefix_state(int slot, bool restore) {
-        const size_t rec_bytes = qwen4->gdn_rec_slot_bytes();
-        const size_t conv_bytes = qwen4->gdn_conv_slot_bytes();
-        const size_t ple_bytes = qwen4->ple_conv_slot_bytes();
-        const bool with_mtp = qwen4_mtp && qwen4_mtp->initialized;
-        const int flat_dim = static_cast<int>(qwen4->cfg.hc_count * cfg.hidden_size);
-        const size_t carry_bytes = with_mtp ? static_cast<size_t>(flat_dim) * sizeof(__half) : 0;
-        auto* head = qwen4_mtp_rounds && qwen4_mtp_rounds->initialized
-            ? &qwen4_mtp_rounds->draft_head : nullptr;
-        const size_t mask_bytes = head && head->enabled ? head->mask_words * sizeof(uint32_t) : 0;
-        const size_t pen_mask_bytes = static_cast<size_t>(penalty_state.mask_words) * sizeof(uint32_t);
-        const size_t bytes = qwen4->num_gdn_layers * (rec_bytes + conv_bytes)
-                           + ple_bytes + carry_bytes + mask_bytes + pen_mask_bytes;
-        auto& snap = qwen4->prefix_snapshot;
-        if (restore) {
-            if (snap.state.bytes != bytes) throw std::runtime_error("incompatible prefix snapshot layout");
-            if (with_mtp) qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, flat_dim, stream);
-            if (mask_bytes) {
-                head->ensure_capacity(qwen4->pool_capacity, stream);
-                // No verification round has run for a pure prefill. Clear scores
-                // from the prior slot owner and restore only the prompt bitset.
-                head->reset_slot_gpu(slot, stream);
-            }
-            if (pen_mask_bytes) {
-                penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
-                penalty_state.zero_gen_counts_slot_gpu(slot, stream);
-            }
-        } else {
-            if (!snap.reserve(bytes)) return false;
-            snap.prefix_len = 0;
-        }
-
-        auto* cursor = snap.state.as<uint8_t>();
-        auto transfer = [&](DeviceBuf& pool, size_t size) {
-            auto* live = pool.as<uint8_t>() + static_cast<size_t>(slot) * size;
-            check_cuda(cudaMemcpyAsync(restore ? live : cursor, restore ? cursor : live,
-                                       size, cudaMemcpyDeviceToDevice, stream), "copy Qwen4 prefix state");
-            cursor += size;
-        };
-        for (int g = 0; g < qwen4->num_gdn_layers; ++g) {
-            transfer(qwen4->gdn_rec_states[g], rec_bytes);
-            transfer(qwen4->gdn_conv_states[g], conv_bytes);
-        }
-        if (ple_bytes) transfer(qwen4->ple_conv_state, ple_bytes);
-        if (carry_bytes) transfer(qwen4_mtp->carry_hidden, carry_bytes);
-        if (mask_bytes) transfer(head->seq_prompt_mask, mask_bytes);
-        if (pen_mask_bytes) transfer(penalty_state.prompt_seen, pen_mask_bytes);
-        return true;
-    }
-
-    bool qwen4_save_prefix_snapshot(
-        uint64_t seq_id,
-        uint32_t prefix_len,
-        const uint32_t* tail_tokens_ptr,
-        size_t tail_tokens_len
-    ) {
-        if (!finalized || !qwen4) {
-            throw std::runtime_error("Qwen4 model is not finalized");
-        }
-        if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
-            throw std::runtime_error("cannot save prefix snapshot while a speculative round is pending");
-        }
-        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
-            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
-        }
-        if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
-            throw std::runtime_error("prefix_len out of range for prefix snapshot");
-        }
-        if (prefix_len % block_size != 0) {
-            throw std::runtime_error("prefix_len must be aligned to KV block_size");
-        }
-        if (qwen4->cfg.indexer_compress_ratio == 0 || (prefix_len % qwen4->cfg.indexer_compress_ratio) != 0) {
-            throw std::runtime_error("prefix_len must be aligned to QSA compress ratio");
-        }
-        if (qwen4->seq_has_vision(seq_id)) {
-            throw std::runtime_error("prefix snapshot is not supported for vision sequences");
-        }
-        const int slot = qwen4->find_seq_slot(seq_id);
-        if (slot < 0) {
-            throw std::runtime_error("save_prefix_snapshot unknown sequence id");
-        }
-        const bool with_mtp = (qwen4_mtp && qwen4_mtp->initialized);
-        if (with_mtp) {
-            if (static_cast<size_t>(slot) >= qwen4_mtp->carry_valid.size() || !qwen4_mtp->carry_valid[slot]) {
-                throw std::runtime_error("save_prefix_snapshot sequence lacks initialized MTP carry_hidden");
-            }
-        }
-        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
-            auto& head = qwen4_mtp_rounds->draft_head;
-            if (head.enabled && (slot >= head.capacity || head.seq_ready[slot])) {
-                throw std::runtime_error("prefix snapshot requires a pure MTP prefill");
-            }
-            if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->progress.size() ||
-                qwen4_mtp_rounds->progress[slot].length != prefix_len) {
-                throw std::runtime_error("save_prefix_snapshot prefix_len does not match MTP committed length");
-            }
-        }
-        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
-            if (static_cast<size_t>(slot) >= qwen4_dflash2_rounds->progress.size() ||
-                qwen4_dflash2_rounds->progress[slot].length != prefix_len) {
-                throw std::runtime_error("save_prefix_snapshot prefix_len does not match DFlash2 committed length");
-            }
-        }
-        size_t ple_ctx = 0;
-        if (qwen4->has_ple) {
-            ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
-            if (ple_ctx > 0 && (!tail_tokens_ptr || tail_tokens_len < ple_ctx)) {
-                throw std::runtime_error("save_prefix_snapshot requires at least ngram_size - 1 tail tokens");
-            }
-            for (size_t i = 0; i < tail_tokens_len; ++i) {
-                if (tail_tokens_ptr[i] >= cfg.vocab_size) {
-                    throw std::runtime_error("save_prefix_snapshot tail token id out of range");
-                }
-            }
-        }
-
-        if (!transfer_prefix_state(slot, false)) return false;
-        auto& snap = qwen4->prefix_snapshot;
-        if (ple_ctx) {
-            snap.ple_hist.assign(tail_tokens_ptr + tail_tokens_len - ple_ctx, tail_tokens_ptr + tail_tokens_len);
-        }
-        snap.prefix_len = prefix_len;
-        return true;
-    }
-
-    void qwen4_restore_prefix_snapshot(uint64_t seq_id, uint32_t prefix_len) {
-        if (!finalized || !qwen4) {
-            throw std::runtime_error("Qwen4 model is not finalized");
-        }
-        if (slots[0].pending || slots[1].pending ||
-            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
-            throw std::runtime_error("cannot restore prefix snapshot while a step or speculative round is pending");
-        }
-        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
-            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
-        }
-        const auto& snap = qwen4->prefix_snapshot;
-        if (!prefix_len || snap.prefix_len != prefix_len) {
-            throw std::runtime_error("no matching Qwen4 prefix snapshot available");
-        }
-        const bool with_mtp = (qwen4_mtp && qwen4_mtp->initialized);
-        if (qwen4->find_seq_slot(seq_id) >= 0) {
-            throw std::runtime_error("cannot restore prefix snapshot into an active sequence");
-        }
-        if (qwen4->ple_stream) {
-            check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple before restore prefix snapshot");
-        }
-
-        qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
-        rec.has_vision = false;
-        const int slot = rec.slot_idx;
-
-        try {
-            transfer_prefix_state(slot, true);
-            if (qwen4->has_ple) qwen4->ple_hist_pool[slot] = snap.ple_hist;
-            if (with_mtp) qwen4_mtp->carry_valid[slot] = 1;
-            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
-                if (qwen4_mtp_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
-                    qwen4_mtp_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
-                }
-                qwen4_mtp_rounds->progress[slot] = {prefix_len};
-            }
-            if (qwen4_dflash2 && qwen4_dflash2->finalized) {
-                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
-                qwen4_dflash2->reset_slot(slot, static_cast<int32_t>(prefix_len), stream);
-            }
-            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
-                if (qwen4_dflash2_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
-                    qwen4_dflash2_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
-                }
-                qwen4_dflash2_rounds->progress[slot] = {prefix_len, 0u, 0u};
-            }
-            rec.committed_len = prefix_len;
-        } catch (...) {
-            if (stream) cudaStreamSynchronize(stream);
-            if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
-            if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
-            if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot);
-            qwen4->release_seq(seq_id);
-            throw;
-        }
-    }
-
     void seed_penalty_state(
         uint64_t seq_id,
         const uint32_t* seen_tokens_ptr,
@@ -5086,143 +4942,56 @@ struct Qwen3CudaState {
         penalty_state.seq_seeded.insert(seq_id);
     }
 
-    void qwen4_clear_prefix_snapshot() {
-        if (qwen4) qwen4->prefix_snapshot = {};
+    void enable_token_history() {
+        const size_t bytes = static_cast<size_t>(total_kv_slots) * sizeof(uint32_t);
+        token_history.ensure(bytes);
+        check_cuda(cudaMemsetAsync(token_history.ptr, 0, bytes, stream), "zero paged token history");
     }
 
-    // ========================================================================
-    // Unified L1/L2 State Cache & Strata KV Transfer (Milestone J3)
-    // ========================================================================
+    // Revisit live buffers after pool growth; never retain device addresses in the checkpoint layout.
+    template <typename Visit>
+    void checkpoint_segments(Visit visit) {
+        if (!qwen4) return;
+        qwen4->checkpoint_segments(visit);
+        if (qwen4_mtp) {
+            qwen4_mtp->checkpoint_segments(qwen4->cfg.hc_count * cfg.hidden_size, visit);
+            if (qwen4_mtp_rounds) qwen4_mtp_rounds->draft_head.checkpoint_segments(visit);
+        }
+        if (penalty_state.mask_words) visit(penalty_state.prompt_seen, penalty_state.mask_words * sizeof(uint32_t));
+    }
 
     void init_state_pools() {
-        std::vector<sparse_index::KvPlaneSpec> plane_specs;
-        std::vector<tiered_cache::TieredKvLayerView> tiered_views;
-        tiered_gpu_kv_total_bytes = 0;
-        size_t tiered_host_kv_total_bytes = 0;
+        KvLayout layout{num_kv_blocks, block_size};
         if (qwen4) {
-            const uint32_t kv_page = static_cast<uint32_t>(
-                qwen4->kv_layer_bytes(1u, block_size));
-            const bool is_tiered = qwen4->tiered_kv_active();
-            if (is_tiered) {
-                for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4->tiered_kv[i].host_k_dev, kv_page, false});
-                    tiered_views.push_back(qwen4->tiered_kv[i].view());
-                    tiered_gpu_kv_total_bytes += qwen4->tiered_kv[i].gpu_bytes;
-                    tiered_host_kv_total_bytes += qwen4->tiered_kv[i].host_bytes;
-                }
-                for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4->tiered_kv[i].host_v_dev, kv_page, false});
-                }
-            } else {
-                for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{k_cache[i].ptr, kv_page, true});
-                }
-                for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{v_cache[i].ptr, kv_page, true});
-                }
-            }
-            if (qwen4->qsa_active) {
-                const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
-                for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    qwen4->qsa_pooled_k[i].append_planes(plane_specs, pools_per_blk);
-                }
-                if (qwen4->qsa_pos_cache.ptr) {
-                    const uint32_t pos_page = pools_per_blk * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4->qsa_pos_cache.ptr, pos_page, true});
-                }
-            }
-            if (qwen4_mtp && qwen4_mtp->initialized) {
-                if (is_tiered) {
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->tiered_kv.host_k_dev, kv_page, false});
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->tiered_kv.host_v_dev, kv_page, false});
-                    tiered_views.push_back(qwen4_mtp->tiered_kv.view());
-                    tiered_gpu_kv_total_bytes += qwen4_mtp->tiered_kv.gpu_bytes;
-                    tiered_host_kv_total_bytes += qwen4_mtp->tiered_kv.host_bytes;
-                } else {
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->k_cache.ptr, kv_page, true});
-                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->v_cache.ptr, kv_page, true});
-                }
-                if (qwen4->qsa_active && qwen4_mtp->qsa_pooled_k.valid()) {
-                    const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
-                    qwen4_mtp->qsa_pooled_k.append_planes(plane_specs, pools_per_blk);
-                }
-            }
-#if CUDART_VERSION >= 12080
-            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->d_history.ptr) {
-                const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
-                plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp_rounds->d_history.ptr, hist_page, true});
-            }
-            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized && qwen4_dflash2_rounds->d_history.ptr) {
-                const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
-                plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_dflash2_rounds->d_history.ptr, hist_page, true});
-            }
-#endif
-            if (is_tiered) {
-                size_t gpu_only_page_bytes = 0;
-                for (const auto& sp : plane_specs) {
-                    if (sp.gpu_resident) gpu_only_page_bytes += sp.page_bytes;
-                }
-                tiered_gpu_kv_total_bytes += gpu_only_page_bytes * static_cast<size_t>(num_kv_blocks);
-                constexpr size_t MIB = 1024ULL * 1024ULL;
-                std::fprintf(
-                    stderr,
-                    "perfuse: tiered_kv: virt_blocks=%u, gpu_hot_blocks=%u, slot_tokens=%u, tiered_kv_gpu_mib=%llu, tiered_kv_host_mib=%llu\n",
-                    num_kv_blocks,
-                    qwen4->tiered_kv_blocks,
-                    qwen4->tiered_slot_tokens(block_size),
-                    static_cast<unsigned long long>((tiered_gpu_kv_total_bytes + MIB - 1) / MIB),
-                    static_cast<unsigned long long>((tiered_host_kv_total_bytes + MIB - 1) / MIB));
-            }
+            qwen4->append_planes(layout, k_cache, v_cache);
+            if (qwen4_mtp) qwen4_mtp->append_planes(layout, *qwen4);
         } else {
-            const uint32_t kv_page = cfg.num_key_value_heads * block_size * cfg.head_dim * static_cast<uint32_t>(sizeof(__nv_bfloat16));
-            for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
-                plane_specs.push_back(sparse_index::KvPlaneSpec{k_cache[i].ptr, kv_page, true});
-            }
-            for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
-                plane_specs.push_back(sparse_index::KvPlaneSpec{v_cache[i].ptr, kv_page, true});
-            }
+            layout.add_attention(k_cache, v_cache, size_t(cfg.num_key_value_heads) * block_size *
+                                                    cfg.head_dim * sizeof(__nv_bfloat16));
         }
+        if (token_history.ptr) layout.add(token_history, block_size * sizeof(uint32_t));
+
         std::vector<std::pair<void*, uint32_t>> planes;
-        planes.reserve(plane_specs.size());
-        for (const auto& sp : plane_specs) {
+        for (const auto& sp : layout.planes) {
             planes.emplace_back(sp.base, sp.page_bytes);
+            if (sp.gpu_resident) layout.gpu_bytes += static_cast<size_t>(sp.page_bytes) * num_kv_blocks;
         }
-        if (!tiered_views.empty()) {
-            tiered_invalidator.init(tiered_views);
+        if (!layout.tiered.empty()) {
+            tiered_invalidator.init(layout.tiered);
+            tiered_gpu_kv_total_bytes = layout.gpu_bytes;
+            constexpr size_t MIB = 1024ULL * 1024ULL;
+            std::fprintf(stderr,
+                "perfuse: tiered_kv: virt_blocks=%u, gpu_hot_blocks=%u, slot_tokens=%u, tiered_kv_gpu_mib=%llu, tiered_kv_host_mib=%llu\n",
+                num_kv_blocks, qwen4->tiered_kv_blocks, qwen4->tiered_slot_tokens(block_size),
+                static_cast<unsigned long long>((layout.gpu_bytes + MIB - 1) / MIB),
+                static_cast<unsigned long long>((layout.host_bytes + MIB - 1) / MIB));
         } else {
             tiered_invalidator.destroy();
         }
         kv_pool.init_geometry(planes, num_kv_blocks, block_size);
-
-        state_io::CheckpointLayout lay{};
-        if (qwen4) {
-            lay.num_gdn_layers = qwen4->num_gdn_layers;
-            lay.gdn_rec_bytes = qwen4->gdn_rec_slot_bytes();
-            lay.gdn_conv_bytes = qwen4->gdn_conv_slot_bytes();
-            lay.ple_conv_bytes = qwen4->ple_conv_slot_bytes();
-            lay.num_full_layers = qwen4->num_full_layers;
-            if (qwen4->qsa_active) {
-                lay.qsa_raw_k_bytes = static_cast<size_t>(qwen4->qsa_hist_len) * qwen4->cfg.indexer_head_dim * sizeof(__half);
-            }
-            if (qwen4_mtp && qwen4_mtp->initialized) {
-                const size_t flat_dim = static_cast<size_t>(qwen4->cfg.hc_count) * cfg.hidden_size;
-                lay.mtp_carry_bytes = flat_dim * sizeof(__half);
-                if (qwen4->qsa_active && qwen4_mtp->qsa_hist_len > 0) {
-                    lay.mtp_qsa_raw_k_bytes = static_cast<size_t>(qwen4_mtp->qsa_hist_len) * qwen4_mtp->qsa_idx_dk * sizeof(__half);
-                }
-            }
-            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->draft_head.enabled) {
-                const auto& head = qwen4_mtp_rounds->draft_head;
-                lay.draft_mask_bytes = static_cast<size_t>(head.mask_words) * sizeof(uint32_t);
-                lay.draft_scores_bytes = static_cast<size_t>(head.n128) * sizeof(float);
-                lay.draft_active_bytes = static_cast<size_t>(head.active_blocks) * sizeof(uint16_t);
-            }
-            if (penalty_state.mask_words > 0) {
-                lay.penalty_prompt_seen_bytes = static_cast<size_t>(penalty_state.mask_words) * sizeof(uint32_t);
-            }
-            lay.finalize();
-        }
-        ckpt_pool.init(lay, kv_pool.io_stream);
+        state_io::CheckpointLayout checkpoint;
+        checkpoint_segments([&](DeviceBuf&, size_t bytes) { checkpoint.append(bytes); });
+        ckpt_pool.init(checkpoint, kv_pool.io_stream);
     }
 
     void state_pool_configure(uint64_t host_kv_tokens, uint32_t max_gpu_ckpts, uint32_t max_host_ckpts) {
@@ -5255,14 +5024,17 @@ struct Qwen3CudaState {
 
         if (with_mtp) qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, flat_dim, stream);
         if (head) head->ensure_capacity(qwen4->pool_capacity, stream);
-        if (lay.penalty_prompt_seen_bytes) {
+        if (penalty_state.mask_words) {
             penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
             if (restore) penalty_state.zero_gen_counts_slot_gpu(slot, stream);
         }
 
         auto* cursor = static_cast<uint8_t*>(ckpt_gpu_buf);
-        auto copy_seg = [&](DeviceBuf& pool, size_t size) {
-            if (size == 0) return;
+        auto* end = cursor + lay.total_bytes;
+        checkpoint_segments([&](DeviceBuf& pool, size_t size) {
+            if (!size || !pool.ptr || static_cast<size_t>(slot) >= pool.bytes / size ||
+                state_io::CheckpointLayout::align16(size) > static_cast<size_t>(end - cursor))
+                throw std::runtime_error("checkpoint segment does not cover the sequence slot");
             auto* live = pool.as<uint8_t>() + static_cast<size_t>(slot) * size;
             check_cuda(cudaMemcpyAsync(restore ? live : cursor, restore ? cursor : live,
                                        size, cudaMemcpyDeviceToDevice, stream),
@@ -5273,32 +5045,9 @@ struct Qwen3CudaState {
                            "zero checkpoint alignment padding");
             }
             cursor += aligned;
-        };
-
-        for (int g = 0; g < lay.num_gdn_layers; ++g) {
-            copy_seg(qwen4->gdn_rec_states[g], lay.gdn_rec_bytes);
-            copy_seg(qwen4->gdn_conv_states[g], lay.gdn_conv_bytes);
-        }
-        copy_seg(qwen4->ple_conv_state, lay.ple_conv_bytes);
-        if (lay.qsa_raw_k_bytes) {
-            for (int f = 0; f < lay.num_full_layers; ++f) {
-                copy_seg(qwen4->qsa_raw_k_hist[f], lay.qsa_raw_k_bytes);
-            }
-        }
-        if (lay.mtp_carry_bytes && with_mtp) {
-            copy_seg(qwen4_mtp->carry_hidden, lay.mtp_carry_bytes);
-        }
-        if (lay.mtp_qsa_raw_k_bytes && with_mtp) {
-            copy_seg(qwen4_mtp->qsa_raw_k_hist, lay.mtp_qsa_raw_k_bytes);
-        }
-        if (lay.draft_mask_bytes && head) {
-            copy_seg(head->seq_prompt_mask, lay.draft_mask_bytes);
-            copy_seg(head->seq_scores, lay.draft_scores_bytes);
-            copy_seg(head->seq_active_blocks, lay.draft_active_bytes);
-        }
-        if (lay.penalty_prompt_seen_bytes) {
-            copy_seg(penalty_state.prompt_seen, lay.penalty_prompt_seen_bytes);
-        }
+        });
+        if (cursor != end)
+            throw std::runtime_error("checkpoint payload size changed after finalization");
     }
 
     uint64_t checkpoint_save(
@@ -5391,7 +5140,7 @@ struct Qwen3CudaState {
                 entry.mtp_progress_len = pr.length;
                 entry.mtp_progress_anchor = pr.anchor;
 #if CUDART_VERSION >= 12080
-                entry.mtp_progress_period = qwen4_mtp_rounds->d_history.ptr ? pr.period : 0u;
+                entry.mtp_progress_period = token_history.ptr ? pr.period : 0u;
 #else
                 entry.mtp_progress_period = 0u;
 #endif
@@ -5403,7 +5152,7 @@ struct Qwen3CudaState {
                 entry.mtp_progress_len = pr.length;
                 entry.mtp_progress_anchor = pr.anchor;
 #if CUDART_VERSION >= 12080
-                entry.mtp_progress_period = qwen4_dflash2_rounds->d_history.ptr ? pr.period : 0u;
+                entry.mtp_progress_period = token_history.ptr ? pr.period : 0u;
 #else
                 entry.mtp_progress_period = 0u;
 #endif
@@ -5504,7 +5253,7 @@ struct Qwen3CudaState {
                     entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
                     entry.mtp_progress_anchor,
 #if CUDART_VERSION >= 12080
-                    qwen4_mtp_rounds->d_history.ptr ? entry.mtp_progress_period : 0u
+                    token_history.ptr ? entry.mtp_progress_period : 0u
 #else
                     0u
 #endif
@@ -5522,7 +5271,7 @@ struct Qwen3CudaState {
                     entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
                     entry.mtp_progress_anchor,
 #if CUDART_VERSION >= 12080
-                    qwen4_dflash2_rounds->d_history.ptr ? entry.mtp_progress_period : 0u
+                    token_history.ptr ? entry.mtp_progress_period : 0u
 #else
                     0u
 #endif
@@ -5629,7 +5378,7 @@ uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap) {
 }
 
 int32_t perfuse_cuda_asr_create(uint64_t* out) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         if (!out) throw std::invalid_argument("missing ASR handle output");
         *out = reinterpret_cast<uintptr_t>(new cohere::Engine());
         return 0;
@@ -5638,7 +5387,7 @@ int32_t perfuse_cuda_asr_create(uint64_t* out) {
 
 int32_t perfuse_cuda_asr_load(uint64_t handle, const uint8_t* name, size_t len, uint32_t type,
                               const uint64_t* dims, size_t rank, const uint8_t* data, size_t bytes) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         auto& asr = cohere::engine(handle);
         if (asr.stream || !name || !len) throw std::invalid_argument("invalid ASR weight upload");
         asr.weights.upload(std::string(reinterpret_cast<const char*>(name), len), type, dims, rank, data, bytes);
@@ -5647,14 +5396,14 @@ int32_t perfuse_cuda_asr_load(uint64_t handle, const uint8_t* name, size_t len, 
 }
 
 int32_t perfuse_cuda_asr_finalize(uint64_t handle, const uint32_t* prompt, size_t len, uint32_t eos) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         cohere::engine(handle).finalize(prompt, len, eos);
         return 0;
     });
 }
 
 int32_t perfuse_cuda_asr_submit(uint64_t handle, const uint8_t* audio, size_t bytes) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         auto& asr = cohere::engine(handle);
         asr.submit(audio, bytes, asr.default_prompt, cohere::Engine::prompt_len);
         return 0;
@@ -5663,18 +5412,18 @@ int32_t perfuse_cuda_asr_submit(uint64_t handle, const uint8_t* audio, size_t by
 
 int32_t perfuse_cuda_asr_submit_prompt(uint64_t handle, const uint8_t* audio, size_t bytes,
                                        const uint32_t* prompt, size_t len) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         cohere::engine(handle).submit(audio, bytes, prompt, len);
         return 0;
     });
 }
 
 int32_t perfuse_cuda_asr_poll(uint64_t handle, uint32_t* tokens, size_t capacity, uint32_t* count) {
-    return cohere::call([&] { return cohere::engine(handle).poll(tokens, capacity, count); });
+    return ffi_call([&] { return cohere::engine(handle).poll(tokens, capacity, count); });
 }
 
 int32_t perfuse_cuda_asr_cancel(uint64_t handle) {
-    return cohere::call([&] {
+    return ffi_call([&] {
         auto& asr = cohere::engine(handle);
         if (asr.busy) {
 #if CUDART_VERSION >= 12040
@@ -5693,10 +5442,9 @@ void perfuse_cuda_asr_destroy(uint64_t handle) {
 }
 
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle) {
-    clear_error();
-    if (!out_handle) { set_error("out_handle is null"); return -1; }
-    if (!validate_config(cfg)) return -1;
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!out_handle) { set_error("out_handle is null"); return -1; }
+        if (!validate_config(cfg)) return -1;
         int dev_count = 0;
         check_cuda(cudaGetDeviceCount(&dev_count), "cudaGetDeviceCount");
         if (dev_count <= 0) {
@@ -5718,15 +5466,11 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
         check_cublas(cublasLtCreate(&state->lt_handle), "cublasLtCreate");
         *out_handle = reinterpret_cast<uint64_t>(state.release());
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
-    clear_error();
-    try {
+    return ffi_call([&]() -> int32_t {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (!state || state->finalized || state->draft || state->qwen4_dflash2 || !state->raw_weights.empty()) {
             throw std::runtime_error("configure speculation once before loading weights");
@@ -5746,10 +5490,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
         }
         state->draft = std::make_unique<speculative::Decoder>();
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
@@ -5766,9 +5507,8 @@ int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
 
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len) {
-    clear_error();
-    if (!handle || !config) { set_error("invalid Qwen4 configuration"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !config) { set_error("invalid Qwen4 configuration"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->qwen4 || state->draft || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 must be configured once on an empty model without a draft");
@@ -5786,16 +5526,12 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
         }
         state->qwen4 = std::move(eng);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_fitq(uint64_t handle) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) {
             throw std::runtime_error("FITQ must be configured after Qwen4");
@@ -5812,10 +5548,7 @@ int32_t perfuse_cuda_configure_fitq(uint64_t handle) {
         }
         state->use_fitq = true;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_fitq_matrix(
@@ -5826,11 +5559,10 @@ int32_t perfuse_cuda_fitq_matrix(
     uint32_t words, uint32_t rot_in, uint32_t rot_out,
     float unit
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    if (!name || name_len == 0) { set_error("empty FITQ matrix name"); return -1; }
-    if (sign_len > 0 && !sign) { set_error("null FITQ sign pointer"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
+        if (!name || name_len == 0) { set_error("empty FITQ matrix name"); return -1; }
+        if (sign_len > 0 && !sign) { set_error("null FITQ sign pointer"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->use_fitq || state->finalized) {
             throw std::runtime_error("FITQ matrix registration requires an unfinalized FITQ model");
@@ -5842,17 +5574,13 @@ int32_t perfuse_cuda_fitq_matrix(
         state->fitq_store.register_matrix(
             mat_name, sign_name, inputs, outputs, words, rot_in, rot_out, unit);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_fitq_table(uint64_t handle, const uint8_t* path, size_t path_len) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    if (!path || path_len == 0) { set_error("empty FITQ table path"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
+        if (!path || path_len == 0) { set_error("empty FITQ table path"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->use_fitq || !state->qwen4 || state->finalized) {
             throw std::runtime_error("FITQ table registration requires an unfinalized Qwen4 FITQ model");
@@ -5863,19 +5591,15 @@ int32_t perfuse_cuda_fitq_table(uint64_t handle, const uint8_t* path, size_t pat
         }
         state->qwen4->ngram.add_fitq_file(file_path);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_plan_qwen4_offload(
     uint64_t handle, uint32_t offload_mib, uint32_t max_batched_tokens,
     const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
     const uint32_t* expert_order_ptr, size_t expert_order_len) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 offload must be configured before loading weights");
@@ -5898,16 +5622,12 @@ int32_t perfuse_cuda_plan_qwen4_offload(
         }
         state->qwen4_offload = std::move(pool);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_plan_qwen4_embed_offload(uint64_t handle) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 offload must be configured before loading weights");
@@ -5922,10 +5642,7 @@ int32_t perfuse_cuda_plan_qwen4_embed_offload(uint64_t handle) {
         pool->init(state->cfg, state->qwen4->cfg, 0, 0, nullptr, 0, nullptr, 0, nullptr, /*embed_only=*/true);
         state->qwen4_offload = std::move(pool);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_supports_grouped_prefill(uint64_t handle) {
@@ -5946,9 +5663,8 @@ int32_t perfuse_cuda_supports_grouped_prefill(uint64_t handle) {
 }
 
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (!state->qwen4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 MTP must be configured after Qwen4 and before weights");
@@ -5960,10 +5676,7 @@ int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
             state->qwen4_mtp = std::make_unique<qwen4_mtp::Engine>();
         }
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle) {
@@ -5978,9 +5691,8 @@ int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram
 int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_size,
                                               uint32_t ngram_window, uint32_t vocab_blocks,
                                               uint32_t wide_suffix) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (!state->qwen4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 MTP rounds must be configured after Qwen4 and before weights");
@@ -6021,10 +5733,7 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
         rounds.draft_head.active_blocks = vocab_blocks == UINT32_MAX
             ? qwen4_mtp::HEAD_ACTIVE_BLOCKS : static_cast<int>(vocab_blocks);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_dflash2(
@@ -6034,9 +5743,8 @@ int32_t perfuse_cuda_configure_dflash2(
     uint32_t ngram_window,
     uint32_t wide_suffix
 ) {
-    clear_error();
-    if (!handle || !config) { set_error("invalid DFlash2 configuration"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !config) { set_error("invalid DFlash2 configuration"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) {
             throw std::runtime_error("DFlash2 requires a Qwen4 target model");
@@ -6130,10 +5838,7 @@ int32_t perfuse_cuda_configure_dflash2(
         state->qwen4_dflash2 = std::move(eng);
         state->qwen4_dflash2_rounds = std::move(rounds);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_load_dflash2_weight(
@@ -6143,12 +5848,11 @@ int32_t perfuse_cuda_load_dflash2_weight(
     const int64_t* shape_ptr, size_t shape_len,
     const uint8_t* data_ptr, size_t data_len
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    if (!name_ptr || name_len == 0) { set_error("empty DFlash2 weight name"); return -1; }
-    if (shape_len > 0 && !shape_ptr) { set_error("null shape_ptr"); return -1; }
-    if (data_len > 0 && !data_ptr) { set_error("null data_ptr"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
+        if (!name_ptr || name_len == 0) { set_error("empty DFlash2 weight name"); return -1; }
+        if (shape_len > 0 && !shape_ptr) { set_error("null shape_ptr"); return -1; }
+        if (data_len > 0 && !data_ptr) { set_error("null data_ptr"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (state->finalized) {
             throw std::runtime_error("cannot load DFlash2 weights after finalize");
@@ -6166,16 +5870,12 @@ int32_t perfuse_cuda_load_dflash2_weight(
         }
         state->qwen4_dflash2->load_weight(name, dtype_code, shape, data_ptr, data_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("kv_cache_dtype must be configured before loading weights");
@@ -6196,16 +5896,12 @@ int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache
         }
         state->qwen4->use_int4_kv = true;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_blocks) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->finalized) {
             throw std::runtime_error("gpu_kv_blocks must be configured before finalize");
@@ -6224,16 +5920,12 @@ int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_bl
         }
         state->requested_gpu_kv_blocks = gpu_kv_blocks;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_ids_ptr, size_t eos_ids_len) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (eos_ids_len > 0 && !eos_ids_ptr) {
             throw std::runtime_error("eos_ids_ptr is null with non-zero length");
@@ -6263,10 +5955,7 @@ int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_i
             state->qwen4_dflash2_rounds->invalidate_graphs();
         }
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
@@ -6372,12 +6061,11 @@ int32_t perfuse_cuda_load_weight(
     const int64_t* shape_ptr, size_t shape_len,
     const uint8_t* data_ptr, size_t data_len
 ) {
-    clear_error();
-    if (handle == 0) { set_error("invalid model handle"); return -1; }
-    if (!name_ptr || name_len == 0) { set_error("empty weight name"); return -1; }
-    if (shape_len > 0 && !shape_ptr) { set_error("null shape_ptr"); return -1; }
-    if (data_len > 0 && !data_ptr) { set_error("null data_ptr"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (handle == 0) { set_error("invalid model handle"); return -1; }
+        if (!name_ptr || name_len == 0) { set_error("empty weight name"); return -1; }
+        if (shape_len > 0 && !shape_ptr) { set_error("null shape_ptr"); return -1; }
+        if (data_len > 0 && !data_ptr) { set_error("null data_ptr"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (state->finalized) {
             throw std::runtime_error("cannot load weights after finalize");
@@ -6500,23 +6188,16 @@ int32_t perfuse_cuda_load_weight(
         lw.shape = std::move(shape);
         state->raw_weights.emplace(std::move(name), std::move(lw));
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t block_size) {
-    clear_error();
-    if (handle == 0) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (handle == 0) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         state->finalize(num_kv_blocks, block_size);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_is_healthy(uint64_t handle) {
@@ -6611,26 +6292,25 @@ int32_t perfuse_cuda_working_pool_budget(uint64_t handle, PerfuseCudaWorkingPool
 }
 
 int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uint64_t* out_freed_bytes) {
-    clear_error();
-    if (out_freed_bytes) *out_freed_bytes = 0;
-    if (!handle || !out_freed_bytes) {
-        set_error("trim working pool requires a valid model handle and output buffer");
-        return -1;
-    }
-    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    if (!state->finalized) {
-        set_error("trim working pool requires a finalized model");
-        return -1;
-    }
-    if (state->slots[0].pending || state->slots[1].pending ||
-        (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
-        (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending) ||
-        (state->qwen4 && !state->qwen4->seq_map.empty()) ||
-        !state->penalty_state.standalone_seq_map.empty()) {
-        return 0;
-    }
+    return ffi_call([&]() -> int32_t {
+        if (out_freed_bytes) *out_freed_bytes = 0;
+        if (!handle || !out_freed_bytes) {
+            set_error("trim working pool requires a valid model handle and output buffer");
+            return -1;
+        }
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->finalized) {
+            set_error("trim working pool requires a finalized model");
+            return -1;
+        }
+        if (state->slots[0].pending || state->slots[1].pending ||
+            (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
+            (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending) ||
+            (state->qwen4 && !state->qwen4->seq_map.empty()) ||
+            !state->penalty_state.standalone_seq_map.empty()) {
+            return 0;
+        }
 
-    try {
         check_cuda(cudaStreamSynchronize(state->stream), "sync stream before trim working pool");
         if (state->qwen4 && state->qwen4->ple_stream) {
             check_cuda(cudaStreamSynchronize(state->qwen4->ple_stream), "sync ple stream before trim working pool");
@@ -6671,10 +6351,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
         const size_t after_bytes = state->working_pool_allocated_bytes();
         *out_freed_bytes = before_bytes > after_bytes ? static_cast<uint64_t>(before_bytes - after_bytes) : 0ULL;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_submit_batch(
@@ -6763,15 +6440,11 @@ int32_t perfuse_cuda_submit_step(
 }
 
 int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* tokens, size_t count) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->collect_step(slot, tokens, count);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 uint64_t perfuse_cuda_last_step_gpu_us(uint64_t handle) {
@@ -6890,16 +6563,12 @@ int32_t perfuse_cuda_seed_penalty_state(
     size_t gen_tokens_len,
     uint8_t reset_first
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->seed_penalty_state(
             seq_id, seen_tokens_ptr, seen_tokens_len, gen_tokens_ptr, gen_tokens_len, reset_first);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_qwen4_mtp_sync(
@@ -6915,9 +6584,8 @@ int32_t perfuse_cuda_qwen4_mtp_sync(
     uint32_t max_blocks_per_seq,
     const int32_t* next_carry_indices_ptr, size_t next_carry_indices_len
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp) {
             throw std::runtime_error("Qwen4 MTP is not enabled and finalized");
@@ -6938,10 +6606,7 @@ int32_t perfuse_cuda_qwen4_mtp_sync(
             max_blocks_per_seq,
             next_carry_indices_ptr, next_carry_indices_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_qwen4_mtp_draft(
@@ -6957,9 +6622,8 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
     const int32_t* draft_slot_mapping_ptr, size_t draft_slot_mapping_len,
     uint32_t* out_draft_tokens_ptr, size_t out_draft_tokens_len
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp) {
             throw std::runtime_error("Qwen4 MTP is not enabled and finalized");
@@ -6979,90 +6643,12 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
             draft_slot_mapping_ptr, draft_slot_mapping_len,
             out_draft_tokens_ptr, out_draft_tokens_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
-int32_t perfuse_cuda_submit_mtp_round(
-    uint64_t handle,
-    uint64_t seq_id,
-    uint32_t anchor,
-    uint32_t position,
-    const int32_t* blocks,
-    size_t blocks_len,
-    uint32_t drafts,
-    uint32_t* slot
-) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    if (!slot) { set_error("null slot"); return -1; }
-    if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
-        set_error("Qwen4 MTP rounds mode is not enabled and finalized");
-        return -1;
-    }
-    if (state->qwen4->seq_has_vision(seq_id)) {
-        set_error("legacy submit_mtp_round is not supported with image inputs; "
-                  "use submit_speculative_round with explicit kv_position and rope_position");
-        return -1;
-    }
-    if (blocks_len > static_cast<size_t>(INT_MAX)) {
-        set_error("submit_mtp_round block table exceeds INT_MAX");
-        return -1;
-    }
-    PerfuseCudaSpecSeq seq{};
-    seq.seq_id = seq_id;
-    seq.anchor = anchor;
-    seq.kv_position = position;
-    seq.rope_position = position;
-    seq.drafts = drafts;
-    seq.proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
-    seq.block_offset = 0u;
-    seq.block_count = static_cast<uint32_t>(blocks_len);
-    seq.proposal_offset = 0u;
-    seq.sampling = {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
-    return perfuse_cuda_submit_speculative_round(handle, &seq, 1, blocks, blocks_len, nullptr, 0, slot);
-}
-
-int32_t perfuse_cuda_collect_mtp_round(
-    uint64_t handle,
-    uint32_t slot,
-    uint32_t* tokens,
-    size_t tokens_len,
-    uint32_t* count
-) {
-    return perfuse_cuda_collect_mtp_round_info(handle, slot, tokens, tokens_len, count, nullptr);
-}
-
-int32_t perfuse_cuda_collect_mtp_round_info(
-    uint64_t handle,
-    uint32_t slot,
-    uint32_t* tokens,
-    size_t tokens_len,
-    uint32_t* count,
-    uint32_t* suffix_ready
-) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
-        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
-            throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
-        }
-        state->qwen4_mtp_rounds->collect_single_round(*state, *state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
-        return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-}
-
-int32_t perfuse_cuda_configure_qwen4_hidden_export(uint64_t handle, uint64_t layer_mask) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+int32_t perfuse_cuda_qwen4_test_configure_hidden_export(uint64_t handle, uint64_t layer_mask) {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) {
             throw std::runtime_error("hidden export requires a Qwen4 model");
@@ -7074,22 +6660,18 @@ int32_t perfuse_cuda_configure_qwen4_hidden_export(uint64_t handle, uint64_t lay
         }
         state->qwen4->configure_layer_hidden_export(layer_mask);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
-int32_t perfuse_cuda_qwen4_copy_exported_hidden(
+int32_t perfuse_cuda_qwen4_test_copy_exported_hidden(
     uint64_t handle,
     uint32_t layer_idx,
     uint16_t* dst,
     size_t dst_elems,
     uint32_t* out_rows
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 model is not finalized");
@@ -7113,10 +6695,7 @@ int32_t perfuse_cuda_qwen4_copy_exported_hidden(
         check_cuda(cudaMemcpy(dst, src, need * sizeof(uint16_t), cudaMemcpyDeviceToHost),
                    "copy exported hidden D2H");
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_submit_speculative_round(
@@ -7239,10 +6818,9 @@ int32_t perfuse_cuda_collect_speculative_round_masked(
     uint32_t* out_suffix_ready,
     size_t out_suffix_ready_len
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
@@ -7260,51 +6838,7 @@ int32_t perfuse_cuda_collect_speculative_round_masked(
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-}
-
-int32_t perfuse_cuda_qwen4_save_prefix_snapshot(
-    uint64_t handle,
-    uint64_t seq_id,
-    uint32_t prefix_len,
-    const uint32_t* tail_tokens_ptr,
-    size_t tail_tokens_len
-) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
-        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        return state->qwen4_save_prefix_snapshot(seq_id, prefix_len, tail_tokens_ptr, tail_tokens_len) ? 1 : 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-}
-
-int32_t perfuse_cuda_qwen4_restore_prefix_snapshot(
-    uint64_t handle,
-    uint64_t seq_id,
-    uint32_t prefix_len
-) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
-        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        state->qwen4_restore_prefix_snapshot(seq_id, prefix_len);
-        return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-}
-
-void perfuse_cuda_qwen4_clear_prefix_snapshot(uint64_t handle) {
-    if (!handle) return;
-    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    state->qwen4_clear_prefix_snapshot();
+    });
 }
 
 int32_t perfuse_cuda_state_pool_configure(
@@ -7313,32 +6847,24 @@ int32_t perfuse_cuda_state_pool_configure(
     uint32_t max_gpu_checkpoints,
     uint32_t max_host_checkpoints
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         state->state_pool_configure(host_kv_tokens, max_gpu_checkpoints, max_host_checkpoints);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_state_pool_info(
     uint64_t handle,
     PerfuseCudaStatePoolInfo* out_info
 ) {
-    clear_error();
-    if (!handle || !out_info) { set_error("invalid model handle or out_info"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !out_info) { set_error("invalid model handle or out_info"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         *out_info = state->state_pool_info();
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_checkpoint_save(
@@ -7349,16 +6875,12 @@ int32_t perfuse_cuda_checkpoint_save(
     size_t tail_tokens_len,
     uint64_t* out_ckpt_id
 ) {
-    clear_error();
-    if (!handle || !out_ckpt_id) { set_error("invalid model handle or out_ckpt_id"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !out_ckpt_id) { set_error("invalid model handle or out_ckpt_id"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         *out_ckpt_id = state->checkpoint_save(seq_id, prefix_len, tail_tokens_ptr, tail_tokens_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_checkpoint_restore(
@@ -7369,65 +6891,45 @@ int32_t perfuse_cuda_checkpoint_restore(
     const uint32_t* tail_tokens_ptr,
     size_t tail_tokens_len
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         state->checkpoint_restore(ckpt_id, seq_id, prefix_len, tail_tokens_ptr, tail_tokens_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_checkpoint_offload_async(uint64_t handle, uint64_t ckpt_id) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         return state->ckpt_pool.offload_async(ckpt_id) ? 1 : 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_checkpoint_load_async(uint64_t handle, uint64_t ckpt_id) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         state->ckpt_pool.load_async(ckpt_id);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_checkpoint_poll(uint64_t handle, uint64_t ckpt_id) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         return state->ckpt_pool.poll_checkpoint(ckpt_id);
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_checkpoint_sync(uint64_t handle, uint64_t ckpt_id) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         return state->ckpt_pool.sync_checkpoint(ckpt_id);
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 void perfuse_cuda_checkpoint_free(uint64_t handle, uint64_t ckpt_id) {
@@ -7449,27 +6951,23 @@ int32_t perfuse_cuda_kv_copy_blocks(
     const uint32_t* dst_blocks_ptr,
     size_t dst_blocks_len
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    if (src_blocks_len != dst_blocks_len) {
-        set_error("kv_copy_blocks src_blocks/dst_blocks length mismatch");
-        return -1;
-    }
-    if (src_blocks_len == 0) return 0;
-    if (!src_blocks_ptr || !dst_blocks_ptr) {
-        set_error("kv_copy_blocks null block pointer");
-        return -1;
-    }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
+        if (src_blocks_len != dst_blocks_len) {
+            set_error("kv_copy_blocks src_blocks/dst_blocks length mismatch");
+            return -1;
+        }
+        if (src_blocks_len == 0) return 0;
+        if (!src_blocks_ptr || !dst_blocks_ptr) {
+            set_error("kv_copy_blocks null block pointer");
+            return -1;
+        }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         tiered_cache::tiered_cow_copy_blocks(
             state->stream, state->kv_pool, state->tiered_invalidator,
             state->num_kv_blocks, src_blocks_ptr, dst_blocks_ptr, src_blocks_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_kv_offload_async(
@@ -7482,26 +6980,22 @@ int32_t perfuse_cuda_kv_offload_async(
     size_t out_gens_len,
     uint64_t* out_op_id
 ) {
-    clear_error();
-    if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
-    if (!gpu_blocks_ptr || !host_slots_ptr || gpu_blocks_len != host_slots_len) {
-        set_error("kv_offload_async gpu_blocks/host_slots length mismatch");
-        return -1;
-    }
-    if (out_gens_len != 0 && (!out_gens_ptr || out_gens_len != host_slots_len)) {
-        set_error("kv_offload_async out_gens length mismatch");
-        return -1;
-    }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
+        if (!gpu_blocks_ptr || !host_slots_ptr || gpu_blocks_len != host_slots_len) {
+            set_error("kv_offload_async gpu_blocks/host_slots length mismatch");
+            return -1;
+        }
+        if (out_gens_len != 0 && (!out_gens_ptr || out_gens_len != host_slots_len)) {
+            set_error("kv_offload_async out_gens length mismatch");
+            return -1;
+        }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         *out_op_id = state->kv_pool.offload_async(
             state->stream, gpu_blocks_ptr, host_slots_ptr, gpu_blocks_len,
             out_gens_len ? out_gens_ptr : nullptr);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_kv_load_async(
@@ -7514,47 +7008,35 @@ int32_t perfuse_cuda_kv_load_async(
     size_t gpu_blocks_len,
     uint64_t* out_op_id
 ) {
-    clear_error();
-    if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
-    if (!gpu_blocks_ptr || !host_slots_ptr || !expected_gens_ptr ||
-        gpu_blocks_len != host_slots_len || expected_gens_len != host_slots_len) {
-        set_error("kv_load_async host_slots/expected_gens/gpu_blocks length mismatch");
-        return -1;
-    }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
+        if (!gpu_blocks_ptr || !host_slots_ptr || !expected_gens_ptr ||
+            gpu_blocks_len != host_slots_len || expected_gens_len != host_slots_len) {
+            set_error("kv_load_async host_slots/expected_gens/gpu_blocks length mismatch");
+            return -1;
+        }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         *out_op_id = tiered_cache::tiered_strata_load_async(
             state->stream, state->kv_pool, state->tiered_invalidator,
             state->num_kv_blocks, host_slots_ptr, expected_gens_ptr, gpu_blocks_ptr, host_slots_len);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_kv_transfer_poll(uint64_t handle, uint64_t op_id) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         return state->kv_pool.poll_transfer(op_id);
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_kv_transfer_sync(uint64_t handle, uint64_t op_id) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         return state->kv_pool.sync_transfer(op_id) ? 1 : 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 void perfuse_cuda_kv_host_free(
@@ -7566,8 +7048,8 @@ void perfuse_cuda_kv_host_free(
 ) {
     if (!handle || !host_slots_ptr || host_slots_len == 0) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    const uint64_t* gens = (expected_gens_ptr && expected_gens_len == host_slots_len) ? expected_gens_ptr : nullptr;
-    state->kv_pool.free_host_slots(host_slots_ptr, gens, host_slots_len);
+    if (expected_gens_ptr ? expected_gens_len != host_slots_len : expected_gens_len != 0) return;
+    state->kv_pool.free_host_slots(host_slots_ptr, expected_gens_ptr, host_slots_len);
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {
@@ -7579,9 +7061,8 @@ void perfuse_cuda_destroy(uint64_t handle) {
 int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(
     uint64_t handle, const uint32_t* layer_ids, int count
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) {
             throw std::runtime_error("dflash taps require a Qwen4 model");
@@ -7591,18 +7072,14 @@ int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(
         }
         state->qwen4->configure_dflash_taps(layer_ids, count);
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
     uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) {
             throw std::runtime_error("dflash aux hidden requires a Qwen4 model");
@@ -7621,10 +7098,7 @@ int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
         check_cuda(cudaMemcpy(dst, q4.dflash_aux_hidden.ptr, need * sizeof(uint16_t),
                               cudaMemcpyDeviceToHost), "copy dflash aux hidden D2H");
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_qwen4_test_configure_grouped_prefill(
@@ -7634,9 +7108,8 @@ int32_t perfuse_cuda_qwen4_test_configure_grouped_prefill(
     uint64_t staging_budget_override,
     int32_t force_mode
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) throw std::runtime_error("grouped prefill config requires Qwen4");
         auto& cfg = state->qwen4_grouped_prefill.config;
@@ -7645,10 +7118,7 @@ int32_t perfuse_cuda_qwen4_test_configure_grouped_prefill(
         cfg.staging_budget_override = staging_budget_override;
         cfg.force_mode = force_mode;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_qwen4_test_grouped_prefill_stats(
@@ -7659,9 +7129,8 @@ int32_t perfuse_cuda_qwen4_test_grouped_prefill_stats(
     uint32_t* out_last_group_count,
     uint32_t* out_last_micro_chunks
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid model handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) throw std::runtime_error("grouped prefill stats require Qwen4");
         const auto& st_gp = state->qwen4_grouped_prefill.stats;
@@ -7674,18 +7143,22 @@ int32_t perfuse_cuda_qwen4_test_grouped_prefill_stats(
         if (out_last_group_count) *out_last_group_count = st_gp.last_group_count;
         if (out_last_micro_chunks) *out_last_micro_chunks = st_gp.last_micro_chunks;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
+}
+
+int32_t perfuse_cuda_test_copy_token_page(uint64_t handle, uint32_t block, uint32_t* dst, size_t count) {
+    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+    if (!state || !state->token_history.ptr || block >= state->num_kv_blocks || count != state->block_size) return -1;
+    auto* page = state->token_history.as<uint32_t>() + block * count;
+    if (cudaMemcpyAsync(dst, page, count * sizeof(uint32_t), cudaMemcpyDeviceToHost, state->stream) != cudaSuccess) return -1;
+    return cudaStreamSynchronize(state->stream) == cudaSuccess ? 0 : -1;
 }
 
 int32_t perfuse_cuda_qwen4_test_copy_logits(
     uint64_t handle, uint16_t* dst, size_t dst_elems
 ) {
-    clear_error();
-    if (!handle || !dst) { set_error("invalid handle or dst"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle || !dst) { set_error("invalid handle or dst"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         check_cuda(cudaStreamSynchronize(state->stream), "sync before copy logits");
         if (dst_elems * sizeof(uint16_t) > state->logits_buf.bytes) {
@@ -7694,10 +7167,7 @@ int32_t perfuse_cuda_qwen4_test_copy_logits(
         check_cuda(cudaMemcpy(dst, state->logits_buf.ptr, dst_elems * sizeof(uint16_t),
                               cudaMemcpyDeviceToHost), "copy logits D2H");
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 int32_t perfuse_cuda_qwen4_test_copy_seq_state(
@@ -7709,9 +7179,8 @@ int32_t perfuse_cuda_qwen4_test_copy_seq_state(
     uint8_t* out_kv_k, size_t kv_k_bytes,
     uint8_t* out_kv_v, size_t kv_v_bytes
 ) {
-    clear_error();
-    if (!handle) { set_error("invalid handle"); return -1; }
-    try {
+    return ffi_call([&]() -> int32_t {
+        if (!handle) { set_error("invalid handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->qwen4) throw std::runtime_error("copy_seq_state requires Qwen4");
         auto& q4 = *state->qwen4;
@@ -7766,7 +7235,7 @@ int32_t perfuse_cuda_qwen4_test_copy_seq_state(
                     const size_t base = p * head_dim;
                     for (size_t d = 0; d < head_dim; ++d) {
                         const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw(h_data[base + d], __NV_E4M3))) * sc;
-                        dst[base + d] = std::isfinite(v) ? __half_as_ushort(__float2half(v)) : 0u;
+                        dst[base + d] = __half_as_ushort(__float2half(v));
                     }
                 }
             }
@@ -7792,10 +7261,7 @@ int32_t perfuse_cuda_qwen4_test_copy_seq_state(
             }
         }
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    });
 }
 
 } // extern "C"

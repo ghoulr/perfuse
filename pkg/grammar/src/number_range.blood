@@ -200,7 +200,48 @@ priv fn emit_decimal(
     }
 }
 
-priv fn compile_number_range(mut b: Builder, cur: std.json.Cursor, integer: bool) -> u32 fails { std.json.Bad, Error } {
+priv fn emit_signed_range(
+    mut b: Builder,
+    rs: u32,
+    re: u32,
+    digits: ByteSet,
+    whole_end: u32,
+    any_frac: u32,
+    zeros: u32,
+    integer: bool,
+    negative: bool,
+    move lo: DecimalBound,
+    move hi: DecimalBound,
+) {
+    let from = rs
+    if negative {
+        from = b.add_node(false)
+        b.add_byte(rs, 45u8, from)
+    }
+    let widths = std.num.max(lo.whole.len(), hi.whole.len())
+    let tails: Vec<u32> = [whole_end]
+    for i in 1u64..widths {
+        let node = b.add_node(false)
+        b.add_byte_class(node, digits, tails[i - 1u64])
+        tails.push(node)
+    }
+    let r = DecimalRange { lo: move lo, hi: move hi, integer, end: re, any_frac, zeros, tails }
+    for w in r.lo.whole.len()..=widths {
+        emit_decimal(mut b, r, from, w, 0u64, w == r.lo.whole.len(), w == r.hi.whole.len())
+    }
+    if r.hi.whole.is_empty() {
+        let node = b.add_node(false)
+        b.add_byte_class(from, ByteSet.range(49u8, 57u8), node)
+        b.add_byte_class(node, digits, node)
+        b.add_byte_class(node, digits, r.tails[widths - 1u64])
+    }
+}
+
+priv fn compile_number_range(mut b: Builder, cur: std.json.Cursor, integer: bool) -> Option<u32> fails { std.json.Bad, Error } {
+    let pos = magnitude_range(cur, false, integer)?
+    let neg = magnitude_range(cur, true, integer)?
+    if pos.is_none() && neg.is_none() { return .None }
+
     let (rule_id, rs, re) = b.new_rule()
     let digits = ByteSet.range(48u8, 57u8)
     let any_frac = re
@@ -215,34 +256,12 @@ priv fn compile_number_range(mut b: Builder, cur: std.json.Cursor, integer: bool
         zeros = decimal_tail(mut b, re, ByteSet.single(48u8))
         b.add_byte_class(dot, digits, any_frac)
     }
-    let viable = false
-    for negative in [false, true] {
-        let .Some((lo, hi)) = magnitude_range(cur, negative, integer)? else { continue }
-        viable = true
-        let from = rs
-        if negative {
-            from = b.add_node(false)
-            b.add_byte(rs, 45u8, from)
-        }
-        let widths = std.num.max(lo.whole.len(), hi.whole.len())
-        let tails: Vec<u32> = [whole_end]
-        for i in 1u64..widths {
-            let node = b.add_node(false)
-            b.add_byte_class(node, digits, tails[i - 1u64])
-            tails.push(node)
-        }
-        let r = DecimalRange { lo, hi, integer, end: re, any_frac, zeros, tails }
-        for w in r.lo.whole.len()..=widths {
-            emit_decimal(mut b, r, from, w, 0u64, w == r.lo.whole.len(), w == r.hi.whole.len())
-        }
-        if r.hi.whole.is_empty() {
-            let node = b.add_node(false)
-            b.add_byte_class(from, ByteSet.range(49u8, 57u8), node)
-            b.add_byte_class(node, digits, node)
-            b.add_byte_class(node, digits, r.tails[widths - 1u64])
-        }
+    if move pos is .Some((lo, hi)) {
+        emit_signed_range(mut b, rs, re, digits, whole_end, any_frac, zeros, integer, false, move lo, move hi)
     }
-    if !viable { fail Error.InvalidSchema { msg: "empty numeric range" } }
+    if move neg is .Some((lo, hi)) {
+        emit_signed_range(mut b, rs, re, digits, whole_end, any_frac, zeros, integer, true, move lo, move hi)
+    }
     check_budget(b, 0u64)?
-    rule_id
+    .Some(rule_id)
 }

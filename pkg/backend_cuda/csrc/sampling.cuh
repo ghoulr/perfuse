@@ -32,7 +32,6 @@ struct StopTokenSet {
 };
 
 static constexpr uint32_t FAST_TOPK_MAX = 64u;
-static constexpr uint32_t FAST_CAND_CAP = 128u;
 static constexpr int SAMPLING_MULTISM_MAX_GROUPS = 32;
 static constexpr int SAMPLING_MAX_SUBSET_BLOCKS = 2048;
 
@@ -451,11 +450,11 @@ __device__ __forceinline__ uint64_t cand_sort_key(const TopKCand& c) {
     return (static_cast<uint64_t>(c.ord) << 32) | (0xFFFFFFFFu - c.idx);
 }
 
-// Parallel 128-element descending Bitonic sort by (ord desc, idx asc).
-__device__ __forceinline__ void bitonic_sort_cands_128(TopKCand* s_cands) {
-    for (int k = 2; k <= 128; k <<= 1) {
+// Parallel 64-element descending Bitonic sort by (ord desc, idx asc).
+__device__ __forceinline__ void bitonic_sort_cands_64(TopKCand* s_cands) {
+    for (int k = 2; k <= static_cast<int>(FAST_TOPK_MAX); k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
-            if (threadIdx.x < 128) {
+            if (threadIdx.x < FAST_TOPK_MAX) {
                 int i = static_cast<int>(threadIdx.x);
                 int ixj = i ^ j;
                 if (ixj > i) {
@@ -484,11 +483,11 @@ __device__ __forceinline__ int finalize_candidate_dist(
     const GpuSamplingParams& sp,
     uint32_t* s_meta
 ) {
-    if (threadIdx.x >= static_cast<unsigned>(count) && threadIdx.x < 128u) {
+    if (threadIdx.x >= static_cast<unsigned>(count) && threadIdx.x < FAST_TOPK_MAX) {
         s_cands[threadIdx.x] = {UINT32_MAX, 0u, 0u};
     }
     __syncthreads();
-    bitonic_sort_cands_128(s_cands);
+    bitonic_sort_cands_64(s_cands);
 
     const float max_f = ordered_to_float<T>(s_cands[0].ord);
     if (!isfinite(max_f)) {
@@ -644,22 +643,21 @@ __device__ __forceinline__ void row_argmax_256(
     }
 }
 
-// Attempts exact fast Top-K candidate extraction (1 <= top_k <= FAST_TOPK_MAX) in a single block.
-// Returns candidate count (1..FAST_CAND_CAP) on success, or 0 to signal fallback to general path
-// (e.g. > FAST_CAND_CAP ties at K-th threshold or top_k outside [1, FAST_TOPK_MAX]).
-template<class T>
-__device__ __forceinline__ int extract_block_topk_cands(
-    const T* __restrict__ row,
-    int row_len,
-    uint32_t top_k,
-    uint32_t* s_hist,
-    uint32_t* s_meta,
-    TopKCand* s_cands
-) {
-    if (top_k == 0u || top_k > FAST_TOPK_MAX || top_k >= static_cast<uint32_t>(row_len)) {
-        return 0;
+// Return the bin containing the one-based rank, leaving its rank within that bin.
+__device__ __forceinline__ uint32_t select_radix_bin(const uint32_t* hist, uint32_t& rank) {
+    uint32_t cum = 0u;
+    for (int bin = 255; bin >= 0; --bin) {
+        if (cum + hist[bin] >= rank) {
+            rank -= cum;
+            return static_cast<uint32_t>(bin);
+        }
+        cum += hist[bin];
     }
+    return 0u;
+}
 
+template<class T>
+__device__ __forceinline__ void topk_high_histogram(const T* row, int row_len, uint32_t* s_hist) {
     s_hist[threadIdx.x] = 0u;
     __syncthreads();
     if (is_pack8_aligned(row, row_len)) {
@@ -686,22 +684,17 @@ __device__ __forceinline__ int extract_block_topk_cands(
         }
     }
     __syncthreads();
+}
 
+// Stage 1 fuses the high-byte histogram with argmax. All paths refine it identically.
+template<class T>
+__device__ __forceinline__ uint32_t topk_threshold(
+    const T* row, int row_len, uint32_t top_k, uint32_t* s_hist, uint32_t* s_meta
+) {
     if (threadIdx.x == 0) {
-        uint32_t cum = 0u;
-        uint32_t thi = 0u;
-        uint32_t need = top_k;
-        for (int hi = 255; hi >= 0; --hi) {
-            if (cum + s_hist[hi] >= top_k) {
-                thi = static_cast<uint32_t>(hi);
-                need = top_k - cum;
-                break;
-            }
-            cum += s_hist[hi];
-        }
-        s_meta[0] = thi;
-        s_meta[1] = need;
-        s_meta[2] = cum;
+        uint32_t rank = top_k;
+        s_meta[0] = select_radix_bin(s_hist, rank);
+        s_meta[1] = rank;
     }
     __syncthreads();
 
@@ -736,26 +729,37 @@ __device__ __forceinline__ int extract_block_topk_cands(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        uint32_t cum = 0u;
-        uint32_t need = s_meta[1];
-        uint32_t tlo = 0u;
-        for (int lo = 255; lo >= 0; --lo) {
-            if (cum + s_hist[lo] >= need) {
-                tlo = static_cast<uint32_t>(lo);
-                break;
-            }
-            cum += s_hist[lo];
-        }
-        uint32_t total_ge = s_meta[2] + cum + s_hist[tlo];
-        s_meta[3] = (target_hi << 8) | tlo;
-        s_meta[4] = total_ge;
-        s_meta[5] = 0u; // write cursor
+        uint32_t rank = s_meta[1];
+        const uint32_t lo = select_radix_bin(s_hist, rank);
+        const uint32_t above = top_k - rank;
+        s_meta[0] = (target_hi << 8) | lo;
+        s_meta[4] = above + s_hist[lo]; // Include every tie at the cutoff.
+        s_meta[5] = 0u;                // Candidate write cursor.
+        s_meta[6] = above;             // Stage 1 writes ties after strictly higher scores.
     }
     __syncthreads();
+    return s_meta[0];
+}
 
-    const uint32_t k_thresh = s_meta[3];
+// Attempts exact fast Top-K candidate extraction (1 <= top_k <= FAST_TOPK_MAX) in a single block.
+// Returns candidate count (1..FAST_TOPK_MAX) on success, or 0 to signal fallback to general path
+// (e.g. > FAST_TOPK_MAX ties at K-th threshold or top_k outside [1, FAST_TOPK_MAX]).
+template<class T>
+__device__ __forceinline__ int extract_block_topk_cands(
+    const T* __restrict__ row,
+    int row_len,
+    uint32_t top_k,
+    uint32_t* s_hist,
+    uint32_t* s_meta,
+    TopKCand* s_cands
+) {
+    if (top_k == 0u || top_k > FAST_TOPK_MAX || top_k >= static_cast<uint32_t>(row_len)) {
+        return 0;
+    }
+    topk_high_histogram(row, row_len, s_hist);
+    const uint32_t k_thresh = topk_threshold(row, row_len, top_k, s_hist, s_meta);
     const uint32_t total_ge = s_meta[4];
-    if (total_ge == 0u || total_ge > FAST_CAND_CAP) {
+    if (total_ge == 0u || total_ge > FAST_TOPK_MAX) {
         __syncthreads();
         return 0;
     }
@@ -772,7 +776,7 @@ __device__ __forceinline__ int extract_block_topk_cands(
                 uint16_t ord = to_ordered(elems[k]);
                 if (ord >= k_thresh) {
                     uint32_t pos = atomicAdd(&s_meta[5], 1u);
-                    if (pos < FAST_CAND_CAP) {
+                    if (pos < FAST_TOPK_MAX) {
                         s_cands[pos] = {base + static_cast<uint32_t>(k), ord, 0u};
                     }
                 }
@@ -783,14 +787,14 @@ __device__ __forceinline__ int extract_block_topk_cands(
             uint16_t ord = to_ordered(row[i]);
             if (ord >= k_thresh) {
                 uint32_t pos = atomicAdd(&s_meta[5], 1u);
-                if (pos < FAST_CAND_CAP) {
+                if (pos < FAST_TOPK_MAX) {
                     s_cands[pos] = {static_cast<uint32_t>(i), ord, 0u};
                 }
             }
         }
     }
     __syncthreads();
-    int out_cnt = static_cast<int>(min(s_meta[5], FAST_CAND_CAP));
+    int out_cnt = static_cast<int>(min(s_meta[5], FAST_TOPK_MAX));
     __syncthreads();
     return out_cnt;
 }
@@ -815,7 +819,6 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
 
     if (threadIdx.x == 0) {
         s_dmeta[0] = static_cast<double>(s_vals[0]);
-        s_meta[0] = 0u; // k_thresh_ord
     }
     __syncthreads();
 
@@ -832,95 +835,11 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     const bool tiny_pos_t = !isfinite(inv_temp);
     const uint16_t min_nz_ord = compute_min_nz_ord<T>(max_f, sp.temperature, tiny_pos_t);
 
-    // 2. Exact Top-K threshold via 2-pass warp-aggregated 256-bin 16-bit radix histogram.
+    uint32_t k_thresh_ord = 0u;
     if (sp.top_k > 0u && sp.top_k < static_cast<uint32_t>(vocab_size)) {
-        s_hist[threadIdx.x] = 0u;
-        __syncthreads();
-        if (is_pack8_aligned(row, vocab_size)) {
-            const int vecs = vocab_size >> 3;
-            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-            const int limit = (vecs + 31) & ~31;
-            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
-                const bool valid = vi < vecs;
-                Pack8<T> pack{};
-                if (valid) pack = rv[vi];
-                const T* elems = reinterpret_cast<const T*>(&pack);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(elems[k]) >> 8) : 0u;
-                    warp_hist_add(s_hist, bin, valid);
-                }
-            }
-        } else {
-            const int limit = (vocab_size + 31) & ~31;
-            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
-                const bool valid = i < vocab_size;
-                uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(row[i]) >> 8) : 0u;
-                warp_hist_add(s_hist, bin, valid);
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t cum = 0u;
-            uint32_t thi = 0u;
-            uint32_t need = sp.top_k;
-            for (int hi = 255; hi >= 0; --hi) {
-                if (cum + s_hist[hi] >= sp.top_k) {
-                    thi = static_cast<uint32_t>(hi);
-                    need = sp.top_k - cum;
-                    break;
-                }
-                cum += s_hist[hi];
-            }
-            s_meta[1] = thi;
-            s_meta[2] = need;
-        }
-        __syncthreads();
-        uint32_t target_hi = s_meta[1];
-        s_hist[threadIdx.x] = 0u;
-        __syncthreads();
-        if (is_pack8_aligned(row, vocab_size)) {
-            const int vecs = vocab_size >> 3;
-            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-            const int limit = (vecs + 31) & ~31;
-            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
-                const bool valid = vi < vecs;
-                Pack8<T> pack{};
-                if (valid) pack = rv[vi];
-                const T* elems = reinterpret_cast<const T*>(&pack);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
-                    bool hit = valid && ((ord >> 8) == target_hi);
-                    warp_hist_add(s_hist, ord & 0xFFu, hit);
-                }
-            }
-        } else {
-            const int limit = (vocab_size + 31) & ~31;
-            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
-                const bool valid = i < vocab_size;
-                uint16_t ord = valid ? to_ordered(row[i]) : 0u;
-                bool hit = valid && ((ord >> 8) == target_hi);
-                warp_hist_add(s_hist, ord & 0xFFu, hit);
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t cum = 0u;
-            uint32_t need = s_meta[2];
-            uint32_t tlo = 0u;
-            for (int lo = 255; lo >= 0; --lo) {
-                if (cum + s_hist[lo] >= need) {
-                    tlo = static_cast<uint32_t>(lo);
-                    break;
-                }
-                cum += s_hist[lo];
-            }
-            s_meta[0] = (target_hi << 8) | tlo;
-        }
-        __syncthreads();
+        topk_high_histogram(row, vocab_size, s_hist);
+        k_thresh_ord = topk_threshold(row, vocab_size, sp.top_k, s_hist, s_meta);
     }
-    const uint32_t k_thresh_ord = s_meta[0];
     const uint32_t eff_k_thresh = max(k_thresh_ord, static_cast<uint32_t>(min_nz_ord));
 
     // 3. Exact deterministic Top-P cutoff using warp-aggregated 64-bit fixed-point bins.
@@ -1378,77 +1297,7 @@ __global__ void topk_multism_stage1_kernel(
     }
 
     const uint32_t K = min(sp.top_k, static_cast<uint32_t>(s_len));
-    if (threadIdx.x == 0) {
-        uint32_t cum = 0u;
-        uint32_t thi = 0u;
-        uint32_t need = K;
-        for (int hi = 255; hi >= 0; --hi) {
-            if (cum + s_hist[hi] >= K) {
-                thi = static_cast<uint32_t>(hi);
-                need = K - cum;
-                break;
-            }
-            cum += s_hist[hi];
-        }
-        s_meta[0] = thi;
-        s_meta[1] = need;
-        s_meta[2] = cum; // strict_hi
-    }
-    __syncthreads();
-
-    const uint32_t target_hi = s_meta[0];
-    s_hist[threadIdx.x] = 0u;
-    __syncthreads();
-
-    if (is_pack8_aligned(row + s_start, s_len)) {
-        const int vecs = s_len >> 3;
-        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row + s_start);
-        const int limit = (vecs + 31) & ~31;
-        for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
-            const bool valid = vi < vecs;
-            Pack8<T> pack{};
-            if (valid) pack = rv[vi];
-            const T* elems = reinterpret_cast<const T*>(&pack);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
-                bool hit = valid && ((ord >> 8) == target_hi);
-                warp_hist_add(s_hist, ord & 0xFFu, hit);
-            }
-        }
-    } else {
-        const int limit = (s_len + 31) & ~31;
-        for (int off = threadIdx.x; off < limit; off += blockDim.x) {
-            const bool valid = off < s_len;
-            uint16_t ord = valid ? to_ordered(row[s_start + off]) : 0u;
-            bool hit = valid && ((ord >> 8) == target_hi);
-            warp_hist_add(s_hist, ord & 0xFFu, hit);
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        uint32_t cum = 0u;
-        uint32_t need = s_meta[1];
-        uint32_t tlo = 0u;
-        for (int lo = 255; lo >= 0; --lo) {
-            if (cum + s_hist[lo] >= need) {
-                tlo = static_cast<uint32_t>(lo);
-                break;
-            }
-            cum += s_hist[lo];
-        }
-        uint32_t strict_above = s_meta[2] + cum;
-        uint32_t eq_cnt = s_hist[tlo];
-        uint32_t total_ge = strict_above + eq_cnt;
-        s_meta[3] = (target_hi << 8) | tlo;
-        s_meta[5] = 0u;           // strict cursor [0 .. strict_above)
-        s_meta[6] = strict_above; // eq cursor [strict_above .. min(total_ge, FAST_TOPK_MAX))
-        s_meta[7] = (total_ge > FAST_TOPK_MAX) ? 1u : 0u;
-    }
-    __syncthreads();
-
-    const uint32_t k_thresh = s_meta[3];
+    const uint32_t k_thresh = topk_threshold(row + s_start, s_len, K, s_hist, s_meta);
     TopKCand* out_cands = cands + (static_cast<size_t>(r) * G + g) * FAST_TOPK_MAX;
 
     if (is_pack8_aligned(row + s_start, s_len)) {
@@ -1491,12 +1340,12 @@ __global__ void topk_multism_stage1_kernel(
             s_idxs[0],
             static_cast<uint16_t>(k_thresh),
             static_cast<uint16_t>(written),
-            s_meta[7]
+            s_meta[4] > FAST_TOPK_MAX ? 1u : 0u
         };
     }
 }
 
-// Merges Stage 1 per-group Top-K headers & candidates into `s_cands[0..count-1]` (1..FAST_CAND_CAP)
+// Merges Stage 1 per-group Top-K headers & candidates into `s_cands[0..count-1]` (1..FAST_TOPK_MAX)
 // and sets global argmax in `s_vals[0], s_idxs[0]`. Returns merged candidate count (>0) if exact
 // Top-K fit without tie overflow, or 0 to fall back to general coalesced path (with argmax ready!).
 __device__ __forceinline__ int merge_stage1_topk(
@@ -1548,20 +1397,9 @@ __device__ __forceinline__ int merge_stage1_topk(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        uint32_t cum = 0u;
-        uint32_t thi = 0u;
-        uint32_t need = top_k;
-        for (int hi = 255; hi >= 0; --hi) {
-            if (cum + s_hist[hi] >= top_k) {
-                thi = static_cast<uint32_t>(hi);
-                need = top_k - cum;
-                break;
-            }
-            cum += s_hist[hi];
-        }
-        s_meta[1] = thi;
-        s_meta[2] = need;
-        s_meta[3] = cum;
+        uint32_t rank = top_k;
+        s_meta[1] = select_radix_bin(s_hist, rank);
+        s_meta[2] = rank;
     }
     __syncthreads();
 
@@ -1579,18 +1417,10 @@ __device__ __forceinline__ int merge_stage1_topk(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        uint32_t cum = 0u;
-        uint32_t need = s_meta[2];
-        uint32_t tlo = 0u;
-        for (int lo = 255; lo >= 0; --lo) {
-            if (cum + s_hist[lo] >= need) {
-                tlo = static_cast<uint32_t>(lo);
-                break;
-            }
-            cum += s_hist[lo];
-        }
-        uint32_t global_k_thresh = (target_hi << 8) | tlo;
-        uint32_t total_ge = s_meta[3] + cum + s_hist[tlo];
+        uint32_t rank = s_meta[2];
+        const uint32_t lo = select_radix_bin(s_hist, rank);
+        const uint32_t global_k_thresh = (target_hi << 8) | lo;
+        const uint32_t total_ge = top_k - rank + s_hist[lo];
         uint32_t any_overflow = 0u;
         for (int g = 0; g < G; ++g) {
             if (row_headers[g].overflow != 0u && row_headers[g].k_thresh_ord >= global_k_thresh) {
@@ -1599,7 +1429,7 @@ __device__ __forceinline__ int merge_stage1_topk(
             }
         }
         s_meta[4] = global_k_thresh;
-        s_meta[5] = (any_overflow == 0u && total_ge > 0u && total_ge <= FAST_CAND_CAP) ? total_ge : 0u;
+        s_meta[5] = (any_overflow == 0u && total_ge > 0u && total_ge <= FAST_TOPK_MAX) ? total_ge : 0u;
         s_meta[6] = 0u; // write cursor
     }
     __syncthreads();
@@ -1615,12 +1445,12 @@ __device__ __forceinline__ int merge_stage1_topk(
             TopKCand c = row_cands[idx];
             if (c.ord >= global_k_thresh) {
                 uint32_t pos = atomicAdd(&s_meta[6], 1u);
-                if (pos < FAST_CAND_CAP) s_out_cands[pos] = c;
+                if (pos < FAST_TOPK_MAX) s_out_cands[pos] = c;
             }
         }
     }
     __syncthreads();
-    int out_cnt = static_cast<int>(min(s_meta[6], FAST_CAND_CAP));
+    int out_cnt = static_cast<int>(min(s_meta[6], FAST_TOPK_MAX));
     __syncthreads();
     return out_cnt;
 }
@@ -1658,8 +1488,8 @@ __device__ __forceinline__ void sample_logits_row_impl(
     __shared__ double s_dsum[256];
     __shared__ uint32_t s_meta[8];
     __shared__ double s_dmeta[4];
-    __shared__ TopKCand s_cands[FAST_CAND_CAP];
-    __shared__ double s_probs[FAST_CAND_CAP];
+    __shared__ TopKCand s_cands[FAST_TOPK_MAX];
+    __shared__ double s_probs[FAST_TOPK_MAX];
 
     int cand_cnt = 0;
     if constexpr (USE_STAGE1) {
@@ -1805,10 +1635,10 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     __shared__ double s_dsum[256];
     __shared__ uint32_t s_meta[8];
     __shared__ double s_dmeta[4];
-    __shared__ TopKCand s_cands_p[FAST_CAND_CAP];
-    __shared__ double s_probs_p[FAST_CAND_CAP];
-    __shared__ TopKCand s_cands_q[FAST_CAND_CAP];
-    __shared__ double s_probs_q[FAST_CAND_CAP];
+    __shared__ TopKCand s_cands_p[FAST_TOPK_MAX];
+    __shared__ double s_probs_p[FAST_TOPK_MAX];
+    __shared__ TopKCand s_cands_q[FAST_TOPK_MAX];
+    __shared__ double s_probs_q[FAST_TOPK_MAX];
     __shared__ int16_t s_blk_to_sub[SAMPLING_MAX_SUBSET_BLOCKS];
 
     int p_cnt = 0;
@@ -2049,7 +1879,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     // Rejected: sample from normalized residual norm(max(0, p(x) - q(x))).
     if (threadIdx.x == 0) out_accepted[r] = 0u;
 
-    // Fast residual path whenever target p has <= 128 candidates (independent of whether q is fast/subset/general!).
+    // Fast residual path whenever target p has <= FAST_TOPK_MAX (64) candidates (independent of q).
     // Because p(x) == 0 outside p's candidates, max(0, p(x) - q(x)) == 0 outside p's candidates.
     if (p_fast) {
         if (!q_valid || q_d <= 0.0) {
@@ -2506,8 +2336,8 @@ __global__ void sparse_verify_row_stats_kernel(
     __shared__ double s_dsum[256];
     __shared__ uint32_t s_meta[8];
     __shared__ double s_dmeta[4];
-    __shared__ TopKCand s_cands_p[FAST_CAND_CAP];
-    __shared__ double s_probs_p[FAST_CAND_CAP];
+    __shared__ TopKCand s_cands_p[FAST_TOPK_MAX];
+    __shared__ double s_probs_p[FAST_TOPK_MAX];
 
     int p_cnt = 0;
     if constexpr (USE_STAGE1) {
@@ -2793,8 +2623,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
         __shared__ double s_p_dsum[256];
         __shared__ uint32_t s_meta[8];
         __shared__ double s_dmeta[4];
-        __shared__ TopKCand s_cands_p[FAST_CAND_CAP];
-        __shared__ double s_probs_p[FAST_CAND_CAP];
+        __shared__ TopKCand s_cands_p[FAST_TOPK_MAX];
+        __shared__ double s_probs_p[FAST_TOPK_MAX];
         __shared__ uint32_t s_chunk_mask[8];
         __shared__ int s_fallback_p;
 

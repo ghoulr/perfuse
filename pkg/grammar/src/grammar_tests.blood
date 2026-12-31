@@ -1535,14 +1535,22 @@ test "forced_prefix only emits uniquely-allowed non-terminating tokens, preserve
 
     let long_masks = alloc_dirty_masks(long_toks.len() + 1u64, words)
     assert m_cache.draft_masks(long_toks.view_of(), mut long_masks.items.slice_mut(0u64, long_masks.len())) == (long_toks.len() + 1u64).to_u32()
-    // Second pass hits/evicts cache again and must match fresh sequential fill_mask.
-    let long_masks2 = alloc_dirty_masks(long_toks.len() + 1u64, words)
-    assert m_cache.draft_masks(long_toks.view_of(), mut long_masks2.items.slice_mut(0u64, long_masks2.len())) == (long_toks.len() + 1u64).to_u32()
+    // Replaying from zero would evict each retained state immediately before lookup.
+    assert find_cache_entry(m_cache).is_none()
+    // Fewer than a full ring of misses cannot wrap the insertion cursor back to `next`.
+    let retained = MAX_CACHE_ENTRIES - 1u64
+    let start = long_toks.len() + 1u64 - retained
+    for i in 0u64..start { m_cache.advance(long_toks[i])? }
+    let cached = alloc_dirty_masks(retained, words)
+    assert find_cache_entry(m_cache).is_some()
+    let next = m_cache.cache_next
+    assert m_cache.draft_masks(long_toks.view_of()[start..], mut cached.items.slice_mut(0u64, cached.len())) == retained.to_u32()
+    assert m_cache.cache_next == next
     let exp_long = alloc_mask(m_fresh)
     for r in 0u64..(long_toks.len() + 1u64) {
         m_fresh.fill_mask(mut exp_long.items.slice_mut(0u64, words))
         assert_row_eq(long_masks.view_of(), r, words, exp_long.view_of())
-        assert_row_eq(long_masks2.view_of(), r, words, exp_long.view_of())
+        if r >= start { assert_row_eq(cached.view_of(), r - start, words, exp_long.view_of()) }
         if r < long_toks.len() {
             m_fresh.advance(long_toks[r])?
         }

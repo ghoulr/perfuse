@@ -685,7 +685,7 @@ struct TinyQwen4Fixture {
         const size_t hc_h = static_cast<size_t>(qcfg.hc_count) * mcfg.hidden_size;
         std::vector<uint16_t> hidden(toks.size() * hc_h, 0);
         uint32_t rows = 0;
-        require_api(perfuse_cuda_qwen4_copy_exported_hidden(
+        require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(
             handle, mcfg.num_hidden_layers - 1u, hidden.data(), hidden.size(), &rows), "e2e copy_exported_hidden");
         require(rows == toks.size(), "e2e exported rows mismatch");
         return {out_tok, std::move(hidden)};
@@ -857,7 +857,7 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
         }
 
         require_api(perfuse_cuda_finalize(f->handle, f->num_kv_blocks, f->block_size), "e2e finalize");
-        require_api(perfuse_cuda_configure_qwen4_hidden_export(f->handle, 1ULL << (f->mcfg.num_hidden_layers - 1u)),
+        require_api(perfuse_cuda_qwen4_test_configure_hidden_export(f->handle, 1ULL << (f->mcfg.num_hidden_layers - 1u)),
                     "e2e hidden export");
         return f;
     };

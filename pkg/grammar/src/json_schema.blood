@@ -17,20 +17,20 @@ pub const TYPE_OBJECT: u8 = 64u8
 pub const TYPE_ALL: u8 = 127u8
 
 @derive(Copy)
-pub struct JsonPrimitives {
-    pub utf8_multibyte: u32
-    pub json_char: u32
-    pub json_string: u32
-    pub json_integer: u32
-    pub json_number: u32
-    pub json_boolean: u32
-    pub json_null: u32
-    pub json_value: u32
-    pub json_object: u32
-    pub json_array: u32
+priv struct JsonPrimitives {
+    utf8_multibyte: u32
+    json_char: u32
+    json_string: u32
+    json_integer: u32
+    json_number: u32
+    json_boolean: u32
+    json_null: u32
+    json_value: u32
+    json_object: u32
+    json_array: u32
 }
 
-pub fn build_json_primitives(mut b: Builder) -> JsonPrimitives {
+priv fn build_json_primitives(mut b: Builder) -> JsonPrimitives {
     // 1. utf8_multibyte: strict RFC 3629 2/3/4-byte UTF-8 sequences (no overlongs, no surrogates).
     let (utf8_mb, u_s, u_e) = b.new_rule()
     let cont = ByteSet.range(0x80u8, 0xBFu8)
@@ -818,7 +818,7 @@ priv fn compile_json_string_pattern(mut b: Builder, prims: JsonPrimitives, patte
 }
 
 /// Compiles a regex pattern for raw unquoted Qwen4 XML string parameters (forbidding '\n').
-pub fn compile_xml_string_pattern(
+priv fn compile_xml_string_pattern(
     mut b: Builder,
     prims: JsonPrimitives,
     xml_non_nl_char: u32,
@@ -934,59 +934,39 @@ priv fn compile_json_string_except(
 @derive(Copy, Eq)
 priv enum ValidationMode { Embedded, GrammarOnly, CheckInstance }
 
-pub struct SchemaCompiler {
-    pub prims: JsonPrimitives
-    pub root_raw: Vec<u8>
-    pub defs: Map<str, Vec<u8>>
-    pub ref_rules: Map<str, u32>
-    pub resolving_refs: Vec<str>
-    priv format_rules: Map<str, u32>
-    priv mode: ValidationMode = .Embedded
+priv struct SchemaCompiler {
+    prims: JsonPrimitives
+    ref_rules: Map<str, Option<u32>>
+    ref_cache_order: Vec<str>
+    resolving_refs: Vec<str>
+    format_rules: Map<str, u32>
+    mode: ValidationMode = .Embedded
 }
 
-pub fn SchemaCompiler.from_root(prims: JsonPrimitives, root_bytes: [u8]) -> SchemaCompiler fails { Error } {
-    try {
-        let root = std.json.Cursor.new(root_bytes)
-        let defs: Map<str, Vec<u8>> = Map.new()
-        if root.kind()? is .Object {
-            collect_defs(root, mut defs, true)?
-        }
-        SchemaCompiler {
-            prims,
-            root_raw: root_bytes.to_vec(),
-            defs,
-            ref_rules: Map.new(),
-            resolving_refs: [],
-            format_rules: Map.new(),
-        }
-    } catch {
-        std.json.Bad { .. } => fail Error.InvalidSchema { msg: "malformed JSON in schema" }
-        _ => ?
+priv fn new_schema_compiler(prims: JsonPrimitives, mode: ValidationMode = .Embedded) -> SchemaCompiler {
+    SchemaCompiler {
+        prims,
+        ref_rules: Map.new(),
+        ref_cache_order: [],
+        resolving_refs: [],
+        format_rules: Map.new(),
+        mode,
     }
 }
 
-pub fn SchemaCompiler.resolve_ref_bytes(c: SchemaCompiler, ref_str: str) -> Vec<u8> fails { Error } {
-    if c.mode != .Embedded && (ref_str.contains("~") || ref_str.contains("%")) {
-        fail Error.UnsupportedSchema { msg: "escaped reference requires resource lookup" }
-    }
-    if ref_str != "#" && !ref_str.starts_with("#/$$defs/") && !ref_str.starts_with("#/definitions/") {
-        fail Error.UnsupportedSchema {
-            msg: "unsupported '$$ref' target '$ref_str'; only local '#/$$defs/...', '#/definitions/...', or '#' are supported",
-        }
-    }
-    if ref_str == "#" {
-        c.root_raw.clone()
-    } else if c.defs.lookup(ref_str) is .Some(raw) {
-        raw
-    } else if c.mode != .Embedded {
-        // The registry handles escaped pointer tokens and nested resources.
-        fail Error.UnsupportedSchema { msg: "reference requires resource lookup" }
-    } else {
-        fail Error.InvalidSchema { msg: "unresolved '$$ref': '$ref_str'" }
+priv fn compile_scope(registry: SchemaRegistry) -> SchemaScope from { registry } {
+    let scope = registry.scope()
+    scope.collect_annotations = true
+    scope
+}
+
+priv fn require_standard_dialect(scope: SchemaScope) fails { Error } {
+    if !scope.validation || !scope.applicator || scope.draft7 || scope.draft2019 {
+        fail Error.UnsupportedSchema { msg: "non-default JSON Schema dialect requires semantic validation" }
     }
 }
 
-pub fn is_unsupported_schema_keyword(k: str) -> bool {
+priv fn is_unsupported_schema_keyword(k: str) -> bool {
     k == "not"
         || k == "if"
         || k == "then"
@@ -1012,28 +992,6 @@ priv fn is_unsupported_xml_keyword(k: str) -> bool {
     is_unsupported_schema_keyword(k) || is_number_bound_keyword(k)
         || k == "minProperties" || k == "maxProperties" || k == "prefixItems"
         || k == "propertyNames" || k == "patternProperties"
-}
-
-priv fn collect_defs(root: std.json.Cursor, mut defs: Map<str, Vec<u8>>, strict: bool) fails { std.json.Bad, Error } {
-    let def_keys: Vec<str> = ["$$defs", "definitions"]
-    for dk in def_keys {
-        if root.get_field(dk)? is .Some(dc) {
-            if !(dc.kind()? is .Object) {
-                if strict {
-                    fail Error.InvalidSchema { msg: "'$dk' must be an object" }
-                }
-                continue
-            }
-            let obj = dc
-            while true {
-                let opt = obj.next_field()?
-                let .Some(f) = opt else { break }
-                let name = f.key_str()?
-                let ptr = "#/$dk/$name"
-                defs.insert(ptr, f.value.raw()?.to_vec())
-            }
-        }
-    }
 }
 
 priv fn try_type_name_to_mask(tname: str, ignore_case: bool) -> Option<u8> {
@@ -1073,9 +1031,7 @@ priv fn parse_type_field_mask(tc: std.json.Cursor) -> u8 fails { std.json.Bad, E
         let arr = tc
         let mask = 0u8
         let count = 0u64
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
+        while arr.next_elem()? is .Some(el) {
             if !(el.kind()? is .Str) {
                 fail Error.InvalidSchema { msg: "'type' array entries must be strings" }
             }
@@ -1148,7 +1104,7 @@ priv fn emit_key_trie(mut b: Builder, rs: u32, re: u32, trie: [KeyTrieNode]) {
 
 /// Compiles a list of byte literals into a deterministic shared prefix Trie from `rs` to `re`.
 /// Enforces `MAX_GRAMMAR_NODES` at compile time and keeps active PDA thread count at 1.
-pub fn emit_byte_literals_trie(
+priv fn emit_byte_literals_trie(
     mut b: Builder,
     rs: u32,
     re: u32,
@@ -1163,26 +1119,30 @@ pub fn emit_byte_literals_trie(
     emit_key_trie(mut b, rs, re, trie.view_of())
 }
 
-/// Resolves leading `$ref` hops for static analysis (disjointness / type inference).
-priv fn follow_ref_raw(c: SchemaCompiler, raw: [u8], depth: u64) -> Vec<u8> fails { std.json.Bad, Error } {
-    let cur = std.json.Cursor.new(raw)
+/// Resolves leading `$ref` hops using `SchemaRegistry` semantics for static analysis.
+priv fn follow_ref_raw(
+    parent_scope: SchemaScope,
+    cur: std.json.Cursor,
+    depth: u64,
+) -> (u64, Vec<u8>) fails { std.json.Bad, Error } {
+    let scope = parent_scope.enter(cur)?
     if depth <= 16u64 && cur.kind()? is .Object && cur.get_field("$$ref")? is .Some(rc) && rc.kind()? is .Str {
-        let next = c.resolve_ref_bytes(rc.as_str()?)?
-        return follow_ref_raw(c, next, depth + 1u64)?
+        require_standard_dialect(scope)?
+        let next = scope.resolve(rc.as_str()?, false)?
+        return follow_ref_raw(next.scope, next.schema, depth + 1u64)?
     }
-    raw.to_vec()
+    (scope.current, cur.raw()?.to_vec())
 }
 
 /// Computes the effective JSON type bitmask for a schema node, matching `compile_schema_cursor`'s
 /// `outer_types` propagation so implicit keyword narrowing never contradicts outer type constraints.
-/// - `strict = true`: enforces strict JSON Schema `type` names and `$ref` resolution.
+/// - `strict = true`: enforces strict JSON Schema `type` names and Registry `$ref` resolution.
 /// - `strict = false`: lenient fallback for `tool_choice: "auto"` (ignore-case type names, unknown `$ref` -> `outer_types`).
 /// - `narrow_implicit = true`: narrows untyped schemas with a single implicit structural/string keyword family
 ///   only for Qwen4 XML parameter representation selection.
 priv fn compute_schema_type_mask(
-    root_raw: [u8],
-    defs: Map<str, Vec<u8>>,
-    raw: [u8],
+    parent_scope: Option<SchemaScope>,
+    cur: std.json.Cursor,
     depth: u64,
     outer_types: u8,
     strict: bool,
@@ -1202,34 +1162,44 @@ priv fn compute_schema_type_mask(
         }
         return outer_types
     }
-    let cur = std.json.Cursor.new(raw)
     let kind = cur.kind()?
     if kind is .Bool {
         return if cur.as_bool()? { outer_types } else { 0u8 }
     }
     if !(kind is .Object) { return outer_types }
 
-    if cur.get_field("$$ref")? is .Some(rc) && (rc.kind()? is .Str) {
-        let ptr = rc.as_str()?
-        if ptr == "#" {
-            return compute_schema_type_mask(root_raw, defs, root_raw, depth + 1u64, outer_types, strict, narrow_implicit, mut steps)?
+    let scope_opt: Option<SchemaScope> = match parent_scope {
+        .Some(ps) => {
+            let entered = ps.enter(cur)?
+            if strict { require_standard_dialect(entered)? }
+            else if !entered.validation || !entered.applicator { return outer_types }
+            .Some(entered)
         }
-        if defs.lookup(ptr) is .Some(target) {
-            return compute_schema_type_mask(root_raw, defs, target.view_of(), depth + 1u64, outer_types, strict, narrow_implicit, mut steps)?
-        }
-        if strict {
-            if !ptr.starts_with("#/$$defs/") && !ptr.starts_with("#/definitions/") {
-                fail Error.UnsupportedSchema {
-                    msg: "unsupported '$$ref' target '$ptr'; only local '#/$$defs/...', '#/definitions/...', or '#' are supported",
-                }
-            }
-            fail Error.InvalidSchema { msg: "unresolved '$$ref': '$ptr'" }
-        }
-        return outer_types
+        .None => .None
     }
 
     let active_types = outer_types
     let narrowed = false
+
+    if cur.get_field("$$ref")? is .Some(rc) && (rc.kind()? is .Str) {
+        let ptr = rc.as_str()?
+        let .Some(sc) = scope_opt else {
+            if strict { fail Error.UnsupportedSchema { msg: "reference requires schema registry" } }
+            return outer_types
+        }
+        let target = if strict {
+            sc.resolve(ptr, false)?
+        } else {
+            let resolved: Option<ResolvedSchema> = try sc.resolve(ptr, false)
+            resolved ?? return outer_types
+        }
+        let ref_mask = compute_schema_type_mask(
+            .Some(target.scope), target.schema, depth + 1u64, active_types, strict, narrow_implicit, mut steps,
+        )?
+        narrowed = ref_mask != active_types
+        active_types = active_types & ref_mask
+        if sc.draft7 { return active_types }
+    }
 
     if cur.get_field("type")? is .Some(tc) {
         if strict {
@@ -1246,9 +1216,7 @@ priv fn compute_schema_type_mask(
                 let arr = tc
                 let tm = 0u8
                 let count = 0u64
-                while true {
-                    let opt = arr.next_elem()?
-                    let .Some(el) = opt else { break }
+                while arr.next_elem()? is .Some(el) {
                     if el.kind()? is .Str {
                         if try_type_name_to_mask(el.as_str()?, true) is .Some(em) {
                             tm = tm | em
@@ -1274,9 +1242,7 @@ priv fn compute_schema_type_mask(
     if cur.get_field("enum")? is .Some(ec) && (ec.kind()? is .Array) {
         let em = 0u8
         let arr = ec
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
+        while arr.next_elem()? is .Some(el) {
             em = em | json_literal_type_bit(el)?
         }
         mask = mask & em
@@ -1289,10 +1255,8 @@ priv fn compute_schema_type_mask(
             let um = 0u8
             let count = 0u64
             let arr = uc
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(el) = opt else { break }
-                um = um | compute_schema_type_mask(root_raw, defs, el.raw()?, depth + 1u64, active_types, strict, narrow_implicit, mut steps)?
+            while arr.next_elem()? is .Some(el) {
+                um = um | compute_schema_type_mask(scope_opt, el, depth + 1u64, active_types, strict, narrow_implicit, mut steps)?
                 count += 1u64
             }
             if strict || count > 0u64 {
@@ -1306,10 +1270,8 @@ priv fn compute_schema_type_mask(
         let am = active_types
         let count = 0u64
         let arr = ac
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
-            am = am & compute_schema_type_mask(root_raw, defs, el.raw()?, depth + 1u64, active_types, strict, narrow_implicit, mut steps)?
+        while arr.next_elem()? is .Some(el) {
+            am = am & compute_schema_type_mask(scope_opt, el, depth + 1u64, active_types, strict, narrow_implicit, mut steps)?
             count += 1u64
         }
         if count > 0u64 {
@@ -1347,18 +1309,16 @@ priv fn compute_schema_type_mask(
 }
 
 /// Conservatively computes the bitmask of JSON value types a schema can match.
-priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8]) -> u8 fails { std.json.Bad, Error } {
+priv fn infer_schema_type_mask(scope: SchemaScope, cur: std.json.Cursor) -> u8 fails { std.json.Bad, Error } {
     let steps = 0u64
-    compute_schema_type_mask(c.root_raw.view_of(), c.defs, raw, 0u64, TYPE_ALL, true, false, mut steps)?
+    compute_schema_type_mask(.Some(scope_at(scope, scope.current)), cur, 0u64, TYPE_ALL, true, false, mut steps)?
 }
 
 priv fn object_required_set(cur: std.json.Cursor) -> Set<str> fails { std.json.Bad } {
     let out: Set<str> = Set.new()
     if cur.get_field("required")? is .Some(rc) && rc.kind()? is .Array {
         let arr = rc
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
+        while arr.next_elem()? is .Some(el) {
             if el.kind()? is .Str { out.insert(el.as_str()?) }
         }
     }
@@ -1377,20 +1337,27 @@ priv fn object_disallows_extra(cur: std.json.Cursor) -> bool fails { std.json.Ba
 }
 
 /// Proves whether two schemas are mathematically mutually exclusive (empty intersection).
-pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: u64) -> bool fails { std.json.Bad, Error } {
+priv fn schemas_are_disjoint(
+    scope_a: SchemaScope,
+    cur_a: std.json.Cursor,
+    scope_b: SchemaScope,
+    cur_b: std.json.Cursor,
+    depth: u64,
+) -> bool fails { std.json.Bad, Error } {
     if depth > 8u64 { return false }
-    let ra = follow_ref_raw(c, raw_a, 0u64)?
-    let rb = follow_ref_raw(c, raw_b, 0u64)?
+    let (id_a, ra) = follow_ref_raw(scope_a, cur_a, 0u64)?
+    let (id_b, rb) = follow_ref_raw(scope_b, cur_b, 0u64)?
+    let sa = scope_at(scope_a, id_a)
+    let sb = scope_at(scope_b, id_b)
+    let ca = std.json.Cursor.new(ra.view_of())
+    let cb = std.json.Cursor.new(rb.view_of())
 
     // 1. Disjoint JSON type masks (note: integer=4 overlaps number=12 -> false!)
-    let ma = infer_schema_type_mask(c, ra.view_of())?
-    let mb = infer_schema_type_mask(c, rb.view_of())?
+    let ma = infer_schema_type_mask(sa, ca)?
+    let mb = infer_schema_type_mask(sb, cb)?
     if (ma & mb) == 0u8 {
         return true
     }
-
-    let ca = std.json.Cursor.new(ra.view_of())
-    let cb = std.json.Cursor.new(rb.view_of())
 
     if !(ca.kind()? is .Object && cb.kind()? is .Object) { return false }
     if ca.get_field("const")? is .Some(a) && !matches_literals(cb, a)? { return true }
@@ -1415,7 +1382,7 @@ pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: 
         for k in req_a.items_view() {
             if req_b.contains(k) {
                 if props_a.get_field(k)? is .Some(pa) && props_b.get_field(k)? is .Some(pb) {
-                    if schemas_are_disjoint(c, pa.raw()?, pb.raw()?, depth + 1u64)? {
+                    if schemas_are_disjoint(sa, pa, sb, pb, depth + 1u64)? {
                         return true
                     }
                 }
@@ -1454,9 +1421,7 @@ priv fn push_compact_json_literal(
             out.push_byte(91u8) // '['
             let arr = cur
             let first = true
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(el) = opt else { break }
+            while arr.next_elem()? is .Some(el) {
                 if !first { out.push_byte(44u8) } // ','
                 first = false
                 push_compact_json_literal(el, mut out, depth + 1u64)?
@@ -1467,9 +1432,7 @@ priv fn push_compact_json_literal(
             out.push_byte(123u8) // '{'
             let obj = cur
             let first = true
-            while true {
-                let opt = obj.next_field()?
-                let .Some(f) = opt else { break }
+            while obj.next_field()? is .Some(f) {
                 if !first { out.push_byte(44u8) } // ','
                 first = false
                 std.json.push_str_with(mut out, f.key_str()?, std.json.PutStrOptions {})
@@ -1493,9 +1456,6 @@ priv fn parse_string_length_bounds(cur: std.json.Cursor) -> (u64, Option<u64>) f
     } else {
         .None
     }
-    if max_len_opt is .Some(mx) && mx < min_len {
-        fail Error.InvalidSchema { msg: "'maxLength' is less than 'minLength'" }
-    }
     (min_len, max_len_opt)
 }
 
@@ -1503,7 +1463,7 @@ priv fn compile_string_schema(
     mut c: SchemaCompiler,
     mut b: Builder,
     cur: std.json.Cursor,
-) -> u32 fails { std.json.Bad, Error } {
+) -> Option<u32> fails { std.json.Bad, Error } {
     let has_pattern = cur.get_field("pattern")?.is_some()
     let has_format = cur.get_field("format")?.is_some()
     let has_min = cur.get_field("minLength")?.is_some()
@@ -1522,18 +1482,21 @@ priv fn compile_string_schema(
         if !(pc.kind()? is .Str) {
             fail Error.InvalidSchema { msg: "'pattern' must be a string" }
         }
-        return compile_json_string_pattern(mut b, c.prims, pc.as_str()?)?
+        return .Some(compile_json_string_pattern(mut b, c.prims, pc.as_str()?)?)
     }
     if cur.get_field("format")? is .Some(fc) {
         if !(fc.kind()? is .Str) {
             fail Error.InvalidSchema { msg: "'format' must be a string" }
         }
-        return compile_json_string_format(mut c, mut b, fc.as_str()?)?
+        return .Some(compile_json_string_format(mut c, mut b, fc.as_str()?)?)
     }
     if !has_min && !has_max {
-        return c.prims.json_string
+        return .Some(c.prims.json_string)
     }
     let (min_len, max_len_opt) = parse_string_length_bounds(cur)?
+    if max_len_opt is .Some(mx) && mx < min_len {
+        return .None
+    }
     let needed_nodes = match max_len_opt {
         .Some(mx) => mx + 3u64
         .None => min_len + 4u64
@@ -1572,29 +1535,16 @@ priv fn compile_string_schema(
             }
         }
     }
-    rule_id
-}
-
-// A false item or key schema forbids that position, not the whole container.
-// Leave references with siblings to the normal constraint checks.
-priv fn forbids_value(c: SchemaCompiler, cur: std.json.Cursor, depth: u64 = 0u64) -> bool fails { std.json.Bad, Error } {
-    if cur.kind()? is .Bool { return !cur.as_bool()? }
-    if !(cur.kind()? is .Object) || depth >= MAX_SCHEMA_DEPTH { return false }
-    let scan = cur
-    let .Some(field) = scan.next_field()? else { return false }
-    if field.key_str()? != "$$ref" { return false }
-    let ptr = field.value.as_str()?
-    if scan.next_field()?.is_some() { return false }
-    let target = c.resolve_ref_bytes(ptr)?
-    forbids_value(c, std.json.Cursor.new(target.view_of()), depth + 1u64)?
+    .Some(rule_id)
 }
 
 priv fn compile_array_schema(
     mut c: SchemaCompiler,
     mut b: Builder,
+    scope: SchemaScope,
     cur: std.json.Cursor,
     depth: u64,
-) -> u32 fails { std.json.Bad, Error } {
+) -> Option<u32> fails { std.json.Bad, Error } {
     let min_items = if cur.get_field("minItems")? is .Some(mc) { schema_count(mc)? } else { 0u64 }
     let max_items_opt: Option<u64> = if cur.get_field("maxItems")? is .Some(mc) {
         .Some(schema_count(mc)?)
@@ -1609,19 +1559,18 @@ priv fn compile_array_schema(
         }
         let arr = pc
         let pcount = 0u64
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
+        while arr.next_elem()? is .Some(el) {
             pcount += 1u64
             if pcount > MAX_GRAMMAR_NODES / 4u64 {
                 fail Error.UnsupportedSchema {
                     msg: "'prefixItems' length exceeds grammar node limit",
                 }
             }
-            if forbids_value(c, el)? {
-                items_false = true
-            } else if !items_false {
-                prefix_rules.push(compile_schema_cursor(mut c, mut b, el, depth + 1u64, TYPE_ALL)?)
+            if !items_false {
+                match compile_schema_cursor(mut c, mut b, scope, el, depth + 1u64, TYPE_ALL)? {
+                    .Some(r) => prefix_rules.push(r)
+                    .None => items_false = true
+                }
             }
         }
         if pcount == 0u64 {
@@ -1630,23 +1579,23 @@ priv fn compile_array_schema(
     }
 
     let item_rule = c.prims.json_value
-    if cur.get_field("items")? is .Some(ic) {
-        if forbids_value(c, ic)? { items_false = true }
-        else { item_rule = compile_schema_cursor(mut c, mut b, ic, depth + 1u64, TYPE_ALL)? }
+    if cur.get_field("items")? is .Some(ic) && !items_false {
+        match compile_schema_cursor(mut c, mut b, scope, ic, depth + 1u64, TYPE_ALL)? {
+            .Some(r) => item_rule = r
+            .None => items_false = true
+        }
     }
 
     if items_false { max_items_opt = .Some(std.num.min(max_items_opt ?? std.u64.MAX, prefix_rules.len())) }
 
     if max_items_opt is .Some(mx) && mx < min_items {
-        fail Error.InvalidSchema {
-            msg: "unsatisfiable array schema: minItems exceeds maximum allowed items",
-        }
+        return .None
     }
 
     if prefix_rules.is_empty() && !items_false && min_items == 0u64 && max_items_opt.is_none()
         && item_rule == c.prims.json_value
     {
-        return c.prims.json_array
+        return .Some(c.prims.json_array)
     }
 
     let (rule_id, rs, re) = b.new_rule()
@@ -1671,7 +1620,7 @@ priv fn compile_array_schema(
         b.add_call(start, elem, node)
     }
     check_budget(b, 0u64)?
-    rule_id
+    .Some(rule_id)
 }
 
 priv fn emit_kv_pair(
@@ -1785,9 +1734,10 @@ priv fn compile_object_body(
 priv fn compile_object_schema(
     mut c: SchemaCompiler,
     mut b: Builder,
+    scope: SchemaScope,
     cur: std.json.Cursor,
     depth: u64,
-) -> u32 fails { std.json.Bad, Error } {
+) -> Option<u32> fails { std.json.Bad, Error } {
     let req_set: Set<str> = Set.new()
     let req_list: Vec<str> = []
     if cur.get_field("required")? is .Some(rc) {
@@ -1795,9 +1745,7 @@ priv fn compile_object_schema(
             fail Error.InvalidSchema { msg: "'required' must be an array of strings" }
         }
         let arr = rc
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
+        while arr.next_elem()? is .Some(el) {
             if !(el.kind()? is .Str) {
                 fail Error.InvalidSchema { msg: "each element of 'required' must be a string" }
             }
@@ -1818,8 +1766,13 @@ priv fn compile_object_schema(
         if ak is .Bool {
             allow_extra = ac.as_bool()?
         } else if ak is .Object {
-            allow_extra = true
-            extra_rule = compile_schema_cursor(mut c, mut b, ac, depth + 1u64, TYPE_ALL)?
+            match compile_schema_cursor(mut c, mut b, scope, ac, depth + 1u64, TYPE_ALL)? {
+                .Some(r) => {
+                    allow_extra = true
+                    extra_rule = r
+                }
+                .None => allow_extra = false
+            }
         } else {
             fail Error.InvalidSchema { msg: "'additionalProperties' must be a boolean or schema object" }
         }
@@ -1827,33 +1780,36 @@ priv fn compile_object_schema(
 
     let props: Vec<PropEntry> = []
     let prop_names: Set<str> = Set.new()
+    let forbidden_keys: Vec<str> = []
     if cur.get_field("properties")? is .Some(pc) {
         if !(pc.kind()? is .Object) {
             fail Error.InvalidSchema { msg: "'properties' must be an object" }
         }
         let obj = pc
-        while true {
-            let opt = obj.next_field()?
-            let .Some(f) = opt else { break }
+        while obj.next_field()? is .Some(f) {
             let pname = f.key_str()?
-            let prule = compile_schema_cursor(mut c, mut b, f.value, depth + 1u64, TYPE_ALL)?
             let is_req = req_set.contains(pname)
             prop_names.insert(pname.clone())
-            props.push(PropEntry { name: pname, rule_id: prule, required: is_req })
+            forbidden_keys.push(pname.clone())
+            match compile_schema_cursor(mut c, mut b, scope, f.value, depth + 1u64, TYPE_ALL)? {
+                .Some(prule) => props.push(PropEntry { name: pname, rule_id: prule, required: is_req })
+                .None => {
+                    if is_req { return .None }
+                }
+            }
         }
     }
     let key_rule = c.prims.json_string
     let names = cur.get_field("propertyNames")?
     let patterns = cur.get_field("patternProperties")?
     if names.is_some() || patterns.is_some() {
-        if !props.is_empty() || !req_list.is_empty() || (names.is_some() && patterns.is_some()) {
+        if !prop_names.is_empty() || !req_list.is_empty() || (names.is_some() && patterns.is_some()) {
             fail Error.UnsupportedSchema { msg: "object key constraints require a single key schema" }
         }
         if names is .Some(schema) {
-            if forbids_value(c, schema)? {
-                allow_extra = false
-            } else {
-                key_rule = compile_schema_cursor(mut c, mut b, schema, depth + 1u64, TYPE_STRING)?
+            match compile_schema_cursor(mut c, mut b, scope, schema, depth + 1u64, TYPE_STRING)? {
+                .Some(r) => key_rule = r
+                .None => allow_extra = false
             }
         }
         if patterns is .Some(obj) {
@@ -1866,8 +1822,8 @@ priv fn compile_object_schema(
                     fail Error.UnsupportedSchema { msg: "'patternProperties' requires one pattern and 'additionalProperties: false'" }
                 }
                 key_rule = compile_json_string_pattern(mut b, c.prims, f.key_str()?)?
-                if !forbids_value(c, f.value)? {
-                    extra_rule = compile_schema_cursor(mut c, mut b, f.value, depth + 1u64, TYPE_ALL)?
+                if compile_schema_cursor(mut c, mut b, scope, f.value, depth + 1u64, TYPE_ALL)? is .Some(r) {
+                    extra_rule = r
                     allow_extra = true
                 }
                 if pp.next_field()?.is_some() {
@@ -1880,10 +1836,9 @@ priv fn compile_object_schema(
     for rname in req_list {
         if !prop_names.contains(rname) {
             if !allow_extra {
-                fail Error.InvalidSchema {
-                    msg: "required property '$rname' is not in 'properties' while additionalProperties is false",
-                }
+                return .None
             }
+            forbidden_keys.push(rname.clone())
             props.push(PropEntry { name: rname.clone(), rule_id: extra_rule, required: true })
         }
     }
@@ -1892,7 +1847,7 @@ priv fn compile_object_schema(
     let min_props = if cur.get_field("minProperties")? is .Some(mc) { schema_count(mc)? } else { 0u64 }
     let max_props = if cur.get_field("maxProperties")? is .Some(mc) { schema_count(mc)? } else { std.u64.MAX }
     if max_props < std.num.max(min_props, required) || (!allow_extra && min_props > props.len()) {
-        fail Error.InvalidSchema { msg: "unsatisfiable object property count" }
+        return .None
     }
     let minimum = std.num.max(min_props, required) - required
     let maximum = if max_props == std.u64.MAX || (!allow_extra && max_props >= props.len()) { std.u64.MAX } else { max_props - required }
@@ -1907,19 +1862,19 @@ priv fn compile_object_schema(
             let open = b.add_node(false)
             b.add_byte(rs, 123u8, open)
             b.add_byte(open, 125u8, re)
-            return rule_id
+            return .Some(rule_id)
         }
-        if minimum == 0u64 && maximum == std.u64.MAX && key_rule == c.prims.json_string && extra_rule == c.prims.json_value {
-            return c.prims.json_object
+        if forbidden_keys.is_empty() && minimum == 0u64 && maximum == std.u64.MAX
+            && key_rule == c.prims.json_string && extra_rule == c.prims.json_value
+        {
+            return .Some(c.prims.json_object)
         }
     }
 
     // When additionalProperties is allowed alongside declared properties, exclude all declared
-    // property keys from additional property keys so types cannot be bypassed or duplicated.
-    let extra_key_rule = if allow_extra && !props.is_empty() {
-        let forbidden: Vec<str> = Vec.with_capacity(props.len())
-        for p in props { forbidden.push(p.name.clone()) }
-        compile_json_string_except(mut b, c.prims, forbidden.view_of())?
+    // property keys (including omitted unsatisfiable ones) so types cannot be bypassed or duplicated.
+    let extra_key_rule = if allow_extra && !forbidden_keys.is_empty() {
+        compile_json_string_except(mut b, c.prims, forbidden_keys.view_of())?
     } else {
         key_rule
     }
@@ -1932,76 +1887,99 @@ priv fn compile_object_schema(
         mut b, open, re, props.view_of(), allow_extra, extra_key_rule, extra_rule,
         minimum, maximum, props.len() - required,
     )?
-    rule_id
+    .Some(rule_id)
 }
 
 priv fn compile_typed_mask_branches(
     mut c: SchemaCompiler,
     mut b: Builder,
+    scope: SchemaScope,
     cur: std.json.Cursor,
     tmask: u8,
     depth: u64,
     has_num_kw: bool = false,
-) -> u32 fails { std.json.Bad, Error } {
-    if tmask == 0u8 {
-        fail Error.InvalidSchema { msg: "unsatisfiable schema: empty type intersection" }
-    }
+) -> Option<u32> fails { std.json.Bad, Error } {
+    if tmask == 0u8 { return .None }
     let branches: Vec<u32> = []
-    if (tmask & TYPE_STRING) != 0u8 { branches.push(compile_string_schema(mut c, mut b, cur)?) }
+    if (tmask & TYPE_STRING) != 0u8 {
+        if compile_string_schema(mut c, mut b, cur)? is .Some(r) { branches.push(r) }
+    }
     if (tmask & (TYPE_INT | TYPE_FLOAT)) != 0u8 {
         let integer = (tmask & TYPE_FLOAT) == 0u8
         if has_num_kw {
-            branches.push(compile_number_range(mut b, cur, integer)?)
+            if compile_number_range(mut b, cur, integer)? is .Some(r) { branches.push(r) }
         } else {
             branches.push(if integer { c.prims.json_integer } else { c.prims.json_number })
         }
     }
     if (tmask & TYPE_BOOL) != 0u8 { branches.push(c.prims.json_boolean) }
     if (tmask & TYPE_NULL) != 0u8 { branches.push(c.prims.json_null) }
-    if (tmask & TYPE_OBJECT) != 0u8 { branches.push(compile_object_schema(mut c, mut b, cur, depth)?) }
-    if (tmask & TYPE_ARRAY) != 0u8 { branches.push(compile_array_schema(mut c, mut b, cur, depth)?) }
+    if (tmask & TYPE_OBJECT) != 0u8 {
+        if compile_object_schema(mut c, mut b, scope, cur, depth)? is .Some(r) { branches.push(r) }
+    }
+    if (tmask & TYPE_ARRAY) != 0u8 {
+        if compile_array_schema(mut c, mut b, scope, cur, depth)? is .Some(r) { branches.push(r) }
+    }
 
+    if branches.is_empty() { return .None }
     if branches.len() == 1u64 {
-        return branches[0]
+        return .Some(branches[0])
     }
     let (rule_id, rs, re) = b.new_rule()
     for br in branches {
         b.add_call(rs, br, re)
     }
-    rule_id
+    .Some(rule_id)
 }
 
 priv fn compile_ref(
     mut c: SchemaCompiler,
     mut b: Builder,
+    scope: SchemaScope,
     ref_str: str,
     depth: u64,
     outer_types: u8,
-) -> u32 fails { std.json.Bad, Error } {
+) -> Option<u32> fails { std.json.Bad, Error } {
+    let target = scope.resolve(ref_str, false)?
+    let ref_key = "${target.scope.current}:${target.location}"
     for active in c.resolving_refs {
-        if active == ref_str {
+        if active == ref_key {
             fail Error.InvalidSchema { msg: "direct zero-consuming cyclic '$$ref': '$ref_str'" }
         }
     }
     // Only reuse cached rule when no extra outer type narrowing applies.
     if outer_types == TYPE_ALL {
-        if c.ref_rules.get_view(ref_str) is .Some(existing) {
+        if c.ref_rules.get_view(ref_key) is .Some(existing) {
             return existing.to_owned()
         }
     }
 
-    let target_bytes = c.resolve_ref_bytes(ref_str)?
+    let cache_mark = c.ref_cache_order.len()
     let (rule_id, rs, re) = b.new_rule()
     if outer_types == TYPE_ALL {
-        c.ref_rules.insert(ref_str.clone(), rule_id)
+        c.ref_rules.insert(ref_key.clone(), .Some(rule_id))
+        c.ref_cache_order.push(ref_key.clone())
     }
     let saved = c.resolving_refs.len()
-    c.resolving_refs.push(ref_str.clone())
+    c.resolving_refs.push(ref_key.clone())
     defer c.resolving_refs.truncate(saved)
-    let target_cur = std.json.Cursor.new(target_bytes.view_of())
-    let compiled = compile_schema_cursor(mut c, mut b, target_cur, depth + 1u64, outer_types)?
+    let compiled_opt = compile_schema_cursor(mut c, mut b, target.scope, target.schema, depth + 1u64, outer_types)?
+    let .Some(compiled) = compiled_opt else {
+        // Any nested ref cached during this failed recursion may reference our
+        // uncommitted placeholder rule; roll those entries back before caching `.None`.
+        while c.ref_cache_order.len() > cache_mark {
+            if c.ref_cache_order.try_pop() is .Some(k) {
+                let _ = c.ref_rules.remove(k)
+            }
+        }
+        if outer_types == TYPE_ALL {
+            c.ref_rules.insert(ref_key.clone(), .None)
+            c.ref_cache_order.push(ref_key)
+        }
+        return .None
+    }
     b.add_call(rs, compiled, re)
-    rule_id
+    .Some(rule_id)
 }
 
 priv fn single_all_of_branch(cur: std.json.Cursor) -> std.json.Cursor from { cur } fails { std.json.Bad, Error } {
@@ -2017,14 +1995,14 @@ priv fn single_all_of_branch(cur: std.json.Cursor) -> std.json.Cursor from { cur
 
 // Static-only consumers must prove exclusivity before treating oneOf as a union.
 // A cursor copy starts at the next branch and borrows the same JSON document.
-priv fn check_disjoint_branches(c: SchemaCompiler, branches: std.json.Cursor) fails { std.json.Bad, Error } {
+priv fn check_disjoint_branches(scope: SchemaScope, branches: std.json.Cursor) fails { std.json.Bad, Error } {
     let left = branches
     let i = 0u64
     while left.next_elem()? is .Some(a) {
         let right = left
         let j = i + 1u64
         while right.next_elem()? is .Some(b) {
-            if !schemas_are_disjoint(c, a.raw()?, b.raw()?, 0u64)? {
+            if !schemas_are_disjoint(scope, a, scope, b, 0u64)? {
                 fail Error.UnsupportedSchema {
                     msg: "'oneOf' branches $i and $j are not provably mutually exclusive; use 'anyOf' or add disjoint types/discriminators",
                 }
@@ -2035,34 +2013,32 @@ priv fn check_disjoint_branches(c: SchemaCompiler, branches: std.json.Cursor) fa
     }
 }
 
-pub fn compile_schema_cursor(
+/// Compiles a schema cursor, returning `.None` when the schema is statically unsatisfiable.
+priv fn compile_schema_cursor(
     mut c: SchemaCompiler,
     mut b: Builder,
+    parent_scope: SchemaScope,
     cur: std.json.Cursor,
     depth: u64,
     outer_types: u8 = TYPE_ALL,
-) -> u32 fails { std.json.Bad, Error } {
+) -> Option<u32> fails { std.json.Bad, Error } {
     if depth > MAX_SCHEMA_DEPTH {
         fail Error.InvalidSchema { msg: "JSON Schema nesting depth exceeds limit" }
     }
     check_budget(b, 0u64)?
+    let scope = parent_scope.enter(cur)?
+    require_standard_dialect(scope)?
     let kind = cur.kind()?
     if kind is .Bool {
         if cur.as_bool()? {
-            if outer_types == TYPE_STRING { return c.prims.json_string }
+            if outer_types == TYPE_STRING { return .Some(c.prims.json_string) }
             return if outer_types == TYPE_ALL {
-                c.prims.json_value
+                .Some(c.prims.json_value)
             } else {
-                compile_typed_mask_branches(mut c, mut b, cur, outer_types, depth)?
+                compile_typed_mask_branches(mut c, mut b, scope, cur, outer_types, depth)?
             }
         }
-        if depth > 0u64 && c.mode != .Embedded {
-            // A false branch can be avoided by omitting an optional member
-            // or choosing another alternative.
-            c.mode = .CheckInstance
-            return c.prims.json_value
-        }
-        fail Error.InvalidSchema { msg: "boolean 'false' schema is unsatisfiable" }
+        return .None
     }
     if !(kind is .Object) {
         fail Error.InvalidSchema { msg: "JSON Schema must be an object or boolean" }
@@ -2083,9 +2059,7 @@ pub fn compile_schema_cursor(
     let has_format = false
 
     let scan = cur
-    while true {
-        let opt = scan.next_field()?
-        let .Some(f) = opt else { break }
+    while scan.next_field()? is .Some(f) {
         let k = f.key_str()?
         if is_unsupported_schema_keyword(k) || k == "$$dynamicRef" {
             if c.mode == .Embedded {
@@ -2093,7 +2067,7 @@ pub fn compile_schema_cursor(
             }
             c.mode = .CheckInstance
         }
-        if c.mode == .GrammarOnly && (k == "pattern" || k == "patternProperties" || k == "format" || (depth > 0 && k == "$$id")) {
+        if c.mode == .GrammarOnly && (k == "pattern" || k == "patternProperties" || k == "format") {
             c.mode = .CheckInstance
         }
         if k == "$$ref" { has_ref = true }
@@ -2118,9 +2092,7 @@ pub fn compile_schema_cursor(
     let active_types = outer_types
     if cur.get_field("type")? is .Some(tc) {
         active_types = active_types & parse_type_field_mask(tc)?
-        if active_types == 0u8 {
-            fail Error.InvalidSchema { msg: "unsatisfiable schema: empty 'type' intersection" }
-        }
+        if active_types == 0u8 { return .None }
     }
 
     let has_constraints = has_obj_kw || has_arr_kw || has_str_kw || has_num_kw
@@ -2139,7 +2111,7 @@ pub fn compile_schema_cursor(
         if !(rc.kind()? is .Str) {
             fail Error.InvalidSchema { msg: "'$$ref' must be a string" }
         }
-        return compile_ref(mut c, mut b, rc.as_str()?, depth, active_types)?
+        return compile_ref(mut c, mut b, scope, rc.as_str()?, depth, active_types)?
     }
 
     // 2. const / enum: intersect with `type` (and each other); fast-fail unsupported sibling constraints.
@@ -2171,9 +2143,7 @@ pub fn compile_schema_cursor(
                 fail Error.InvalidSchema { msg: "'enum' must be a non-empty array" }
             }
             let arr = ec
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(el) = opt else { break }
+            while arr.next_elem()? is .Some(el) {
                 if (active_types & json_literal_type_bit(el)?) != 0u8 {
                     buf.clear()
                     push_compact_json_literal(el, mut buf, 0u64)?
@@ -2182,12 +2152,10 @@ pub fn compile_schema_cursor(
                 }
             }
         }
-        if count == 0u64 {
-            fail Error.InvalidSchema { msg: "unsatisfiable schema: no 'const'/'enum' value matches constraints" }
-        }
+        if count == 0u64 { return .None }
         let (rule_id, rs, re) = b.new_rule()
         emit_key_trie(mut b, rs, re, trie.view_of())
-        return rule_id
+        return .Some(rule_id)
     }
 
     // 3. Combinators: anyOf / oneOf / allOf
@@ -2207,7 +2175,7 @@ pub fn compile_schema_cursor(
         }
         if has_all_of {
             let first_branch = single_all_of_branch(cur.field("allOf")?)?
-            return compile_schema_cursor(mut c, mut b, first_branch, depth + 1u64, active_types)?
+            return compile_schema_cursor(mut c, mut b, scope, first_branch, depth + 1u64, active_types)?
         }
 
         let uk = if has_one_of { "oneOf" } else { "anyOf" }
@@ -2215,7 +2183,7 @@ pub fn compile_schema_cursor(
         // successful alternatives, even when static disjointness is unknown.
         let branches = cur.field(uk)?
         if has_one_of {
-            if c.mode == .Embedded { check_disjoint_branches(c, branches)? }
+            if c.mode == .Embedded { check_disjoint_branches(scope, branches)? }
             else { c.mode = .CheckInstance }
         }
 
@@ -2224,44 +2192,26 @@ pub fn compile_schema_cursor(
         while branches.next_elem()? is .Some(bcur) {
             // If outer `type` narrows this branch out completely, skip only if unsatisfiable under active_types.
             if active_types != TYPE_ALL {
-                let bm = infer_schema_type_mask(c, bcur.raw()?)?
+                let bm = infer_schema_type_mask(scope, bcur)?
                 if (bm & active_types) == 0u8 {
                     continue
                 }
             }
-            if bcur.kind()? is .Bool && !bcur.as_bool()? { continue }
-            let br_rule = compile_schema_cursor(mut c, mut b, bcur, depth + 1u64, active_types)?
-            b.add_call(rs, br_rule, re)
-            compiled_branches += 1u64
+            if compile_schema_cursor(mut c, mut b, scope, bcur, depth + 1u64, active_types)? is .Some(br_rule) {
+                b.add_call(rs, br_rule, re)
+                compiled_branches += 1u64
+            }
         }
-        if compiled_branches == 0u64 {
-            fail Error.InvalidSchema { msg: "unsatisfiable '$uk': no branch matches 'type'" }
-        }
-        return rule_id
+        if compiled_branches == 0u64 { return .None }
+        return .Some(rule_id)
     }
 
     // Keywords only constrain their own instance type. Without an explicit
     // type, for example, a minimum must not reject a non-numeric value.
     if active_types == TYPE_ALL && !has_constraints {
-        return c.prims.json_value
+        return .Some(c.prims.json_value)
     }
-    compile_typed_mask_branches(mut c, mut b, cur, active_types, depth, has_num_kw)?
-}
-
-/// Compiles a JSON Schema sub-document into a rule inside an existing Builder.
-pub fn compile_json_schema_rule_into(
-    mut b: Builder,
-    prims: JsonPrimitives,
-    schema_bytes: [u8],
-) -> u32 fails { Error } {
-    try {
-        let root = json_document(schema_bytes)?
-        let compiler = SchemaCompiler.from_root(prims, schema_bytes)?
-        compile_schema_cursor(mut compiler, mut b, root, 0u64, TYPE_ALL)?
-    } catch {
-        std.json.Bad { .. } => fail Error.InvalidSchema { msg: "malformed JSON in schema" }
-        _ => ?
-    }
+    compile_typed_mask_branches(mut c, mut b, scope, cur, active_types, depth, has_num_kw)?
 }
 
 /// Compiles a JSON Schema string into a complete CompiledGrammar.
@@ -2275,24 +2225,32 @@ pub fn compile_json_schema(
     try {
         let b = Builder.new()
         let prims = build_json_primitives(mut b)
-        let schema = std.json.Cursor.new(schema_json)
-        let compiler = SchemaCompiler.from_root(prims, schema_json)?
-        compiler.mode = .GrammarOnly
-        let rule = compile_schema_cursor(mut compiler, mut b, schema, 0u64) catch {
+        let root_scope = compile_scope(registry)
+        let schema = std.json.Cursor.new(registry.resources[0].schema)
+        let compiler = new_schema_compiler(prims, .GrammarOnly)
+        let rule_opt = compile_schema_cursor(mut compiler, mut b, root_scope, schema, 0u64) catch {
             Error.UnsupportedSchema { .. } => {
                 // Discard partial rules. A type projection still constrains the
                 // prefix when a complete assertion needs the instance itself.
                 b = Builder.new()
                 let fresh = build_json_primitives(mut b)
-                compiler = SchemaCompiler.from_root(fresh, "{}")?
-                compiler.mode = .CheckInstance
-                if schema.get_field("type")? is .Some(types) {
-                    compile_typed_mask_branches(mut compiler, mut b, std.json.Cursor.new("{}"), parse_type_field_mask(types)?, 0u64)?
+                compiler = new_schema_compiler(fresh, .CheckInstance)
+                if schema.kind()? is .Object && root_scope.validation && !root_scope.draft7 {
+                    if schema.get_field("type")? is .Some(types) {
+                        compile_typed_mask_branches(
+                            mut compiler, mut b, root_scope, std.json.Cursor.new("{}"), parse_type_field_mask(types)?, 0u64,
+                        )?
+                    } else {
+                        .Some(fresh.json_value)
+                    }
                 } else {
-                    fresh.json_value
+                    .Some(fresh.json_value)
                 }
             }
             _ => ?
+        }
+        let .Some(rule) = rule_opt else {
+            fail Error.InvalidSchema { msg: "unsatisfiable JSON Schema" }
         }
         let root = wrap_json_root(mut b, rule, allow_thinking)
         let grammar = b.finalize(root, allow_thinking, think_close_id)
