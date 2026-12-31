@@ -4283,13 +4283,10 @@ struct Engine {
         if (model_cfg.int8_prefill && !st.use_fitq) {
             const int H_i = static_cast<int>(H);
             const int Q_in = static_cast<int>(NH * D);
-            const int SH_in = static_cast<int>(cfg.shared_expert_intermediate_size);
             auto for_each_dense = [&](auto&& fn) {
                 for (auto& ly : layers) {
                     if (ly.is_full) {
                         fn(ly.q_proj, H_i);
-                        fn(ly.k_proj, H_i);
-                        fn(ly.v_proj, H_i);
                         fn(ly.o_proj, Q_in);
                     } else {
                         fn(ly.gdn_qkv, H_i);
@@ -4298,7 +4295,6 @@ struct Engine {
                     }
                     fn(ly.sh_gate_proj, H_i);
                     fn(ly.sh_up_proj, H_i);
-                    fn(ly.sh_down_proj, SH_in);
                 }
             };
             size_t free_b = 0, total_b = 0;
