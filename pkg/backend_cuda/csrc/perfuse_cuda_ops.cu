@@ -510,7 +510,7 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
     }
     if (have_dev && best_ms < 1e30f) {
         std::lock_guard<std::mutex> lk(algo_cache_mu);
-        algo_cache.emplace(cache_key, best_algo);
+        return algo_cache.emplace(cache_key, best_algo).first->second;
     }
     return best_algo;
 }
