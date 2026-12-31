@@ -15,6 +15,12 @@ constexpr int kMaxM = 64;
 
 namespace detail {
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void cp_async_cg_16_sa(void* smem_ptr, const void* gmem_ptr, uint64_t policy) {
+    (void)policy;
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+}
+#else
 // Takes precomputed shared-space address (avoiding [R+UR] + desc[UR] folding on SM120 ptxas 12.8).
 __device__ __forceinline__ void cp_async_cg_16_sa(uint32_t saddr, const void* gmem_ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -25,34 +31,56 @@ __device__ __forceinline__ void cp_async_cg_16_sa(uint32_t saddr, const void* gm
     *reinterpret_cast<uint4*>(__cvta_shared_to_generic(saddr)) = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
 }
+#endif
 
 __device__ __forceinline__ void stcg_s32(int32_t* p, int32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __stcg(p, v);
+#else
     asm volatile("st.global.cg.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ int4 ldcg_i4(const int32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __ldcg(reinterpret_cast<const int4*>(p));
+#else
     int4 r;
     asm volatile("ld.global.cg.v4.s32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void stcg_f2(float2* p, float2 v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __stcg(p, v);
+#else
     asm volatile("st.global.cg.v2.f32 [%0], {%1,%2};" :: "l"(p), "f"(v.x), "f"(v.y) : "memory");
+#endif
 }
 
 __device__ __forceinline__ float2 ldcg_f2(const float2* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __ldcg(p);
+#else
     float2 r;
     asm volatile("ld.global.cg.v2.f32 {%0,%1}, [%2];" : "=f"(r.x), "=f"(r.y) : "l"(p));
     return r;
+#endif
 }
 
 // Stream a pair of 16-column tiles through two warp-local shared buffers.
 struct Nt2AsyncState {
     const uint4* src_ld;
     size_t chunk_step_u4;
+#if defined(__HIP_PLATFORM_AMD__)
+    void* sa0;
+    void* sa1;
+#else
     uint32_t sa0;
     uint32_t sa1;
+#endif
     uint64_t l2_pol;
     int chunk_k;
     int chunks_per_blk;
@@ -75,8 +103,13 @@ struct Nt2AsyncState {
         const int dk_ld = active_ld ? (lane / u4) : 0;
         const int q_ld = active_ld ? (lane - dk_ld * u4) : 0;
         const int dst_off = dk_ld * (2 * words) + q_ld * 4;
+#if defined(__HIP_PLATFORM_AMD__)
+        sa0 = &s_w0[dst_off];
+        sa1 = &s_w1[dst_off];
+#else
         sa0 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w0[dst_off]));
         sa1 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w1[dst_off]));
+#endif
         src_ld = base_u4 + static_cast<size_t>(dk_ld) * stride_u4 + q_ld;
         chunk_step_u4 = static_cast<size_t>(chunk_k) * stride_u4;
 
@@ -333,10 +366,10 @@ void moe_fitq_small_gu_kernel(
             bias += bm.y;
         }
         const float c_eff = centre(gu.words) - (gu.words >= 40 ? 128.0f : 0.0f);
-        v[0] = __fmul_rn(scale.x * gu.unit, fmaf(-c_eff, bias, dot[0]));
-        v[1] = __fmul_rn(scale.y * gu.unit, fmaf(-c_eff, bias, dot[1]));
-        v[2] = __fmul_rn(scale.z * gu.unit, fmaf(-c_eff, bias, dot[2]));
-        v[3] = __fmul_rn(scale.w * gu.unit, fmaf(-c_eff, bias, dot[3]));
+        v[0] = proj_detail::fmul_rn(scale.x * gu.unit, fmaf(-c_eff, bias, dot[0]));
+        v[1] = proj_detail::fmul_rn(scale.y * gu.unit, fmaf(-c_eff, bias, dot[1]));
+        v[2] = proj_detail::fmul_rn(scale.z * gu.unit, fmaf(-c_eff, bias, dot[2]));
+        v[3] = proj_detail::fmul_rn(scale.w * gu.unit, fmaf(-c_eff, bias, dot[3]));
         proj_detail::had128(v, lane);
         proj_detail::apply_signs4(v, gu.out_signs, out_col);
         if (plane) *reinterpret_cast<float4*>(&up[r][lane * 4]) = make_float4(v[0], v[1], v[2], v[3]);
@@ -478,8 +511,8 @@ void moe_fitq_small_down_kernel(
             #pragma unroll
             for (int r = 0; r < RM; ++r) {
                 if (IS_T1 || r < cnt) {
-                    smem.y[r][wid * 32 + ln]      = __fmul_rn(su0, fmaf(-c_eff, bias[r], dot[0][r]));
-                    smem.y[r][wid * 32 + 16 + ln] = __fmul_rn(su1, fmaf(-c_eff, bias[r], dot[1][r]));
+                    smem.y[r][wid * 32 + ln]      = proj_detail::fmul_rn(su0, fmaf(-c_eff, bias[r], dot[0][r]));
+                    smem.y[r][wid * 32 + 16 + ln] = proj_detail::fmul_rn(su1, fmaf(-c_eff, bias[r], dot[1][r]));
                 }
             }
         }
@@ -509,10 +542,10 @@ void moe_fitq_small_down_kernel(
                 }
             }
             float v[4] = {
-                __fmul_rn(sc4.x * dn.unit, fmaf(-c_eff, bs, d4[0])),
-                __fmul_rn(sc4.y * dn.unit, fmaf(-c_eff, bs, d4[1])),
-                __fmul_rn(sc4.z * dn.unit, fmaf(-c_eff, bs, d4[2])),
-                __fmul_rn(sc4.w * dn.unit, fmaf(-c_eff, bs, d4[3])),
+                proj_detail::fmul_rn(sc4.x * dn.unit, fmaf(-c_eff, bs, d4[0])),
+                proj_detail::fmul_rn(sc4.y * dn.unit, fmaf(-c_eff, bs, d4[1])),
+                proj_detail::fmul_rn(sc4.z * dn.unit, fmaf(-c_eff, bs, d4[2])),
+                proj_detail::fmul_rn(sc4.w * dn.unit, fmaf(-c_eff, bs, d4[3])),
             };
             proj_detail::had128(v, lane);
             proj_detail::apply_signs4(v, dn.out_signs, out_col);
