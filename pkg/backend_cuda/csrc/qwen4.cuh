@@ -5920,11 +5920,13 @@ struct Engine {
             streams_buf.as<float>(), nullptr, hcv_check.work,
             sublayer_in.as<fp16>(), hcv_check.tmp);
 #if defined(__HIP_PLATFORM_AMD__)
-        // Keep full FP32 deferred residuals on ROCm: without hardware cp.async,
-        // 3-stage FP16 compact HC has no pipeline advantage over the 2-stage FP32
-        // fused-up kernel, while FP32 residuals avoid INT8 quantization/QSA drift
-        // across layer-group boundaries.
-        const bool compact = false;
+        // Enable compact FP16 HC residuals for zero-offload INT8 prefill; keep
+        // FP32 residuals when experts are offloaded so layer-grouped prefill
+        // boundaries stay bit-exact.
+        const bool has_expert_offload = st.qwen4_offload && st.qwen4_offload->placement.experts > 0;
+        const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok &&
+            T >= hc_prefill::FUSED_UP_MIN_ROWS &&
+            export_layer_mask == 0 && !has_expert_offload;
 #else
         const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS &&
             export_layer_mask == 0;
