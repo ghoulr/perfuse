@@ -633,6 +633,16 @@ __device__ __forceinline__ void moe_grouped_decode_mul1(uint32_t word, int lane,
     exl3::decode_mul1_sub4_warp<Rate>(word, lane, b);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ uint32_t moe_grouped_shfl_xor_u32_amd(uint32_t u, int bit) {
+    if (bit == 1)      return __builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true);
+    else if (bit == 2) return __builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true);
+    else if (bit == 4) return __builtin_amdgcn_ds_swizzle(u, (0x04 << 10) | 0x1f);
+    else if (bit == 8) return __builtin_amdgcn_ds_swizzle(u, (0x08 << 10) | 0x1f);
+    else               return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+}
+#endif
+
 // Bit-identical interleaved pair had128 hiding warp-shuffle latency across gate and up.
 __device__ __forceinline__ void moe_grouped_had128_pair(float (&vg)[4], float (&vu)[4], int lane) {
     {
@@ -648,8 +658,13 @@ __device__ __forceinline__ void moe_grouped_had128_pair(float (&vg)[4], float (&
         const bool hi = (lane & bit) != 0;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(__HIP_PLATFORM_AMD__)
+            float og = __uint_as_float(moe_grouped_shfl_xor_u32_amd(__float_as_uint(vg[i]), bit));
+            float ou = __uint_as_float(moe_grouped_shfl_xor_u32_amd(__float_as_uint(vu[i]), bit));
+#else
             float og = __shfl_xor_sync(0xffffffffu, vg[i], bit);
             float ou = __shfl_xor_sync(0xffffffffu, vu[i], bit);
+#endif
             vg[i] = hi ? og - vg[i] : vg[i] + og;
             vu[i] = hi ? ou - vu[i] : vu[i] + ou;
         }
@@ -982,6 +997,225 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Wide 16-warp (8 Gate + 8 Up, 512-thread) AMD RDNA 3/3.5 fused Gate+Up EXL3 2.0..4.0-bit mul1
+// kernel covering 512 output columns (NB_CTA=4, NT=4) per CTA to cut redundant x/suh loads and
+// input Hadamards by 4x on large prefill chunks. Double-buffered LDS overlaps the next kb row
+// transforms with WMMA while keeping <=192 VGPRs (0 spill, 2 CTAs/WGP) and 100% bit-exact FP16
+// rounding, mma_exact accumulation, and expf SiLU semantics.
+template<int Rate>
+__attribute__((amdgpu_flat_work_group_size(512, 512)))
+__attribute__((amdgpu_waves_per_eu(8, 8)))
+__global__ void moe_grouped_gate_up_mul1_amd_wide_kernel(
+    const fp16* __restrict__ x,                   // [T, H]
+    const int32_t* __restrict__ sorted_m,         // [cm]
+    const int32_t* __restrict__ tile_expert,      // [max_tiles]
+    const int32_t* __restrict__ tile_start,       // [max_tiles]
+    const int32_t* __restrict__ tile_count,       // [max_tiles]
+    const int32_t* __restrict__ num_tiles,        // [2]
+    const uint32_t* const* __restrict__ trs_g,    // [E]
+    const fp16* const* __restrict__ suhs_g,       // [E]
+    const fp16* const* __restrict__ svhs_g,       // [E]
+    const uint32_t* const* __restrict__ trs_u,    // [E]
+    const fp16* const* __restrict__ suhs_u,       // [E]
+    const fp16* const* __restrict__ svhs_u,       // [E]
+    const fp16* const* __restrict__ suhs_d,       // [E]
+    fp16* __restrict__ x_rot_down,                // [cm, I]
+    int H, int I, int K, int t_offset
+) {
+    const int tile_id = blockIdx.y;
+    if (tile_id >= num_tiles[0]) return;
+
+    constexpr int TOTAL_WARPS = 16;
+    constexpr int NB_CTA = 4;
+    constexpr int NT = 4;
+    constexpr int A_STRIDE = 136; // 128 + 8 fp16 (68 banks -> conflict-free)
+    constexpr int C_STRIDE = 132; // 128 + 4 float (16B-aligned row stride)
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int is_up = wid >> 3;
+    const int w_local = wid & 7;
+    const int r16 = lane & 15;
+
+    __shared__ int32_t s_tok[32];
+    __shared__ int32_t s_meta[3]; // [0]=expert, [1]=row_start, [2]=row_count
+    __shared__ alignas(16) union {
+        fp16 a[2][2][32][A_STRIDE];
+        float c[2][32][C_STRIDE];
+    } smem;
+
+    if (threadIdx.x == 0) {
+        s_meta[0] = tile_expert[tile_id];
+        s_meta[1] = tile_start[tile_id];
+        s_meta[2] = tile_count[tile_id];
+    }
+    __syncthreads();
+
+    const int e = s_meta[0];
+    const int row_start = s_meta[1];
+    const int row_count = s_meta[2];
+    const bool has_m1 = (row_count > 16);
+
+    if (threadIdx.x < 32) {
+        if (static_cast<int>(threadIdx.x) < row_count) {
+            int local_m = sorted_m[row_start + threadIdx.x];
+            s_tok[threadIdx.x] = t_offset + local_m / K;
+        } else {
+            s_tok[threadIdx.x] = -1;
+        }
+    }
+    __syncthreads();
+
+    const fp16* suh_g = suhs_g[e];
+    const fp16* suh_u = suhs_u[e];
+    const uint32_t* tr = is_up ? trs_u[e] : trs_g[e];
+    constexpr int step = 4 * Rate;
+    const int cols = I >> 4;
+    const int n_block_base = blockIdx.x * NB_CTA;
+    const int n_tile_base = n_block_base * 8 + w_local * NT;
+    const size_t k_stride = static_cast<size_t>(cols) * step;
+
+    amd_wmma::F32x8 sum_w[2][NT] = {};
+
+    struct alignas(8) Half4 { __half2 lo, hi; };
+    auto pack = [](const float (&v)[4]) {
+        return Half4{__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
+    };
+
+    auto run_k_loop = [&] __attribute__((always_inline)) (auto has_m1_tag) {
+        constexpr bool HAS_M1 = decltype(has_m1_tag)::value;
+        const int k_blocks = H >> 7;
+        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
+
+        auto load_pack = [&](const fp16* src, int kb) {
+            return *reinterpret_cast<const Half4*>(src + kb * 128 + lane * 4);
+        };
+        auto load_x = [&](int tok, int kb) {
+            return tok >= 0 ? load_pack(x + static_cast<size_t>(tok) * H, kb) : Half4{};
+        };
+        auto xform_row = [&] __attribute__((always_inline)) (int stage, int r, int kb) {
+            const auto sg = load_pack(suh_g, kb);
+            const auto su = load_pack(suh_u, kb);
+            const int tok = s_tok[r];
+            auto* gout = reinterpret_cast<Half4*>(&smem.a[stage][0][r][lane * 4]);
+            auto* uout = reinterpret_cast<Half4*>(&smem.a[stage][1][r][lane * 4]);
+            if (tok >= 0) {
+                const Half4 xp = load_x(tok, kb);
+                float2 g0 = __half22float2(__hmul2(xp.lo, sg.lo));
+                float2 g1 = __half22float2(__hmul2(xp.hi, sg.hi));
+                float2 u0 = __half22float2(__hmul2(xp.lo, su.lo));
+                float2 u1 = __half22float2(__hmul2(xp.hi, su.hi));
+                float vg[4] = {g0.x, g0.y, g1.x, g1.y};
+                float vu[4] = {u0.x, u0.y, u1.x, u1.y};
+                moe_grouped_had128_pair(vg, vu, lane);
+                *gout = pack(vg);
+                *uout = pack(vu);
+            } else {
+                *gout = {};
+                *uout = {};
+            }
+        };
+
+        xform_row(0, wid, 0);
+        if constexpr (HAS_M1) xform_row(0, wid + 16, 0);
+        __syncthreads();
+
+        uint32_t w[NT];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) w[n] = tile_ptr[n * step];
+
+        #pragma unroll 1
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const int cur = kb & 1;
+            const bool more = (kb + 1) < k_blocks;
+            #pragma unroll 1
+            for (int ks = 0; ks < 8; ++ks) {
+                const bool has_next = (ks < 7) || more;
+                const amd_wmma::F16x16 f0 = amd_wmma::load_f16_32b(&smem.a[cur][is_up][r16][ks * 16]);
+                amd_wmma::F16x16 f1;
+                if constexpr (HAS_M1) {
+                    f1 = amd_wmma::load_f16_32b(&smem.a[cur][is_up][16 + r16][ks * 16]);
+                }
+                if (has_next) tile_ptr += k_stride;
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b[4];
+                    moe_grouped_decode_mul1<Rate>(w[n], lane, b);
+                    if (has_next) w[n] = tile_ptr[n * step];
+                    const amd_wmma::F16x16 b_frag = amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                    sum_w[0][n] = amd_wmma::mma_exact(f0, b_frag, sum_w[0][n]);
+                    if constexpr (HAS_M1) {
+                        sum_w[1][n] = amd_wmma::mma_exact(f1, b_frag, sum_w[1][n]);
+                    }
+                }
+                if (more && ks == 0) xform_row(cur ^ 1, wid, kb + 1);
+                if constexpr (HAS_M1) {
+                    if (more && ks == 4) xform_row(cur ^ 1, wid + 16, kb + 1);
+                }
+            }
+            __syncthreads();
+        }
+    };
+
+    if (has_m1) run_k_loop(std::true_type{});
+    else        run_k_loop(std::false_type{});
+
+    const int ee = s_meta[0];
+    const int rs = s_meta[1];
+    const int rc = s_meta[2];
+    const int my_nb = w_local >> 1; // NT=4 -> 2 warps per 128-column block
+
+    #pragma unroll
+    for (int nb = 0; nb < NB_CTA; ++nb) {
+        const int out_col = (n_block_base + nb) * 128 + lane * 4;
+        const auto svg = *reinterpret_cast<const exl3::Pack<fp16>*>(svhs_g[ee] + out_col);
+        const auto svu = *reinterpret_cast<const exl3::Pack<fp16>*>(svhs_u[ee] + out_col);
+        const auto sud = *reinterpret_cast<const exl3::Pack<fp16>*>(suhs_d[ee] + out_col);
+
+        if (nb > 0) __syncthreads();
+        if (my_nb == nb) {
+            const int nb_tile_lo = nb * 8;
+            #pragma unroll
+            for (int mh = 0; mh < 2; ++mh) {
+                if (mh == 1 && !has_m1) break;
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const int col = (w_local * NT + n - nb_tile_lo) * 16 + amd_wmma::acc_col(lane);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        smem.c[is_up][mh * 16 + amd_wmma::acc_row(lane, i)][col] = sum_w[mh][n][i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int r = wid; r < rc; r += TOTAL_WARPS) {
+            float4 pg = *reinterpret_cast<const float4*>(&smem.c[0][r][lane * 4]);
+            float4 pu = *reinterpret_cast<const float4*>(&smem.c[1][r][lane * 4]);
+            float vg[4] = {pg.x, pg.y, pg.z, pg.w};
+            float vu[4] = {pu.x, pu.y, pu.z, pu.w};
+            moe_grouped_had128_pair(vg, vu, lane);
+
+            float vd[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float g = vg[i] * __half2float(svg.v[i]);
+                float u = vu[i] * __half2float(svu.v[i]);
+                fp16 act_h = __float2half((g / (1.0f + expf(-g))) * u);
+                vd[i] = __half2float(__hmul(act_h, sud.v[i]));
+            }
+            exl3::had128(vd, lane);
+
+            const int pos = rs + r;
+            *reinterpret_cast<Half4*>(
+                x_rot_down + static_cast<size_t>(pos) * I + out_col) = pack(vd);
+        }
+    }
+}
+#endif
+
 // Specialized grouped Down EXL3 2.0..4.0-bit mul1 kernel with double-buffered smem, ldmatrix.x4,
 // selective L2 caching (when !ForceCS, cache multi-tile hot experts and stream cold experts),
 // ring-buffer prefetch, and H-slicing.
@@ -1287,9 +1521,9 @@ inline void launch_moe_grouped_gate_up(
     const int rate = gate_tab.uniform_rate2;
     if (gate_tab.uniform && up_tab.uniform && gate_tab.uniform_book == 2 && up_tab.uniform_book == 2 &&
         rate == up_tab.uniform_rate2 && exl3::is_mul1_sub4(rate)) {
-        auto call_mul1 = [&](auto kernel, int nb_cta) {
+        auto call_mul1 = [&](auto kernel, int nb_cta, int threads = 256) {
             dim3 grid(I / (128 * nb_cta), max_tiles);
-            kernel<<<grid, 256, 0, stream>>>(
+            kernel<<<grid, threads, 0, stream>>>(
                 x, sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
                 sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
                 gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(),
@@ -1301,9 +1535,11 @@ inline void launch_moe_grouped_gate_up(
         auto launch = [&](auto rate_tag) {
             constexpr int Rate = decltype(rate_tag)::value;
 #if defined(__HIP_PLATFORM_AMD__)
-            (void)cm;
-            (void)E;
-            call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 1, true, false, 3>, 1);
+            if (I % 512 == 0 && cm > E * 16) {
+                call_mul1(moe_grouped_gate_up_mul1_amd_wide_kernel<Rate>, 4, 512);
+            } else {
+                call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 1, true, false, 3>, 1);
+            }
 #else
             if (I % 256 == 0 && cm > E * (Rate <= 6 ? 12 : 5)) {
                 static const bool carveout_set = []() {

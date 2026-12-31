@@ -78,42 +78,6 @@ __device__ __forceinline__ moe_int8_i8x16 moe_int8_load_i8x16_amd(const void* pt
     return frag;
 }
 
-__device__ __forceinline__ uint32_t moe_int8_shfl_xor_u32_amd(uint32_t u, int bit) {
-    if (bit == 1)      return __builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true);
-    else if (bit == 2) return __builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true);
-    else if (bit == 4) return __builtin_amdgcn_ds_swizzle(u, (0x04 << 10) | 0x1f);
-    else if (bit == 8) return __builtin_amdgcn_ds_swizzle(u, (0x08 << 10) | 0x1f);
-    else               return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
-}
-
-// Bit-exact RDNA 3/3.5 pair had128 using DPP/ds_swizzle/permlanex16 instead of ds_bpermute.
-__device__ __forceinline__ void moe_int8_had128_pair_f32_amd(float (&vg)[4], float (&vu)[4], int lane) {
-    {
-        float a = vg[0] + vg[1], b = vg[0] - vg[1], c = vg[2] + vg[3], d = vg[2] - vg[3];
-        vg[0] = a + c; vg[1] = b + d; vg[2] = a - c; vg[3] = b - d;
-    }
-    {
-        float a = vu[0] + vu[1], b = vu[0] - vu[1], c = vu[2] + vu[3], d = vu[2] - vu[3];
-        vu[0] = a + c; vu[1] = b + d; vu[2] = a - c; vu[3] = b - d;
-    }
-    #pragma unroll
-    for (int bit = 1; bit < 32; bit <<= 1) {
-        const bool hi = (lane & bit) != 0;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float og = __uint_as_float(moe_int8_shfl_xor_u32_amd(__float_as_uint(vg[i]), bit));
-            float ou = __uint_as_float(moe_int8_shfl_xor_u32_amd(__float_as_uint(vu[i]), bit));
-            vg[i] = hi ? og - vg[i] : vg[i] + og;
-            vu[i] = hi ? ou - vu[i] : vu[i] + ou;
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        vg[i] *= 0.08838834764831845f;
-        vu[i] *= 0.08838834764831845f;
-    }
-}
-
 struct alignas(8) MoeInt8Half4Amd { __half2 lo, hi; };
 
 __device__ __forceinline__ MoeInt8Half4Amd moe_int8_load_half4_amd(const fp16* src, int kb, int lane) {
@@ -254,10 +218,10 @@ __device__ __forceinline__ void moe_int8_had128_pair_h2_quant_pi(
     for (int bit = 1; bit < 32; bit <<= 1) {
         const bool hi = (lane & bit) != 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        uint32_t og0 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g0), bit);
-        uint32_t og1 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g1), bit);
-        uint32_t ou0 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u0), bit);
-        uint32_t ou1 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u1), bit);
+        uint32_t og0 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g0), bit);
+        uint32_t og1 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g1), bit);
+        uint32_t ou0 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u0), bit);
+        uint32_t ou1 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u1), bit);
 #else
         uint32_t og0 = __shfl_xor_sync(0xffffffffu, *reinterpret_cast<uint32_t*>(&g0), bit);
         uint32_t og1 = __shfl_xor_sync(0xffffffffu, *reinterpret_cast<uint32_t*>(&g1), bit);
@@ -997,7 +961,7 @@ __device__ __forceinline__ void moe_int8_gate_up_epilogue_amd(
             float4 pu = *reinterpret_cast<const float4*>(&smem_c[1][wid][lane * 4]);
             float vg[4] = {pg.x, pg.y, pg.z, pg.w};
             float vu[4] = {pu.x, pu.y, pu.z, pu.w};
-            moe_int8_had128_pair_f32_amd(vg, vu, lane);
+            moe_grouped_had128_pair(vg, vu, lane);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float g = vg[i] * __half2float(svg.v[i]);
@@ -1016,7 +980,7 @@ __device__ __forceinline__ void moe_int8_gate_up_epilogue_amd(
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __uint_as_float(moe_int8_shfl_xor_u32_amd(__float_as_uint(amax), off)));
+            amax = fmaxf(amax, __uint_as_float(moe_grouped_shfl_xor_u32_amd(__float_as_uint(amax), off)));
         }
         const bool ok = isfinite(amax) && amax > MOE_INT8_SCALE_EPS;
         const float inv_s = ok ? (127.0f / amax) : 0.0f;
