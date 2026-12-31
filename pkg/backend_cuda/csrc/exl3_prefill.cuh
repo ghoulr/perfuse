@@ -232,7 +232,11 @@ void prefill_mul1_kernel(
         float c[32][C_STRIDE];            // 17,408 B (2 M-tiles per epilogue barrier)
     } smem;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[MT][NT] = {};
+#else
     float sum[MT][NT][2][4] = {};
+#endif
 
     // 128 threads loading BM=64 x BK=64 fp16 via 16B (8 fp16) cp.async:
     // 8 threads/row -> 16 rows/pass -> 4 passes.
@@ -262,6 +266,41 @@ void prefill_mul1_kernel(
         cp_async_commit();
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    auto mma_k16_amd = [&] __attribute__((always_inline)) (int stage, int ks) {
+        const int r16 = lane & 15;
+        qwen4::amd_wmma::F16x16 a_frag[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int a_row = m * 16 + r16;
+            a_frag[m] = qwen4::amd_wmma::load_f16(
+                &smem.pipe.a[stage][a_row][swizzle_a64(a_row, ks * 2)],
+                &smem.pipe.a[stage][a_row][swizzle_a64(a_row, ks * 2 + 1)]);
+        }
+
+        const uint32_t* st0 = &smem.pipe.tr[stage][ks][wid * 2 * STEP];
+        const uint32_t* st1 = st0 + STEP;
+
+        uint32_t b0[4];
+        decode_mul1_dense_smem<Rate>(st0, lane, b0);
+        const qwen4::amd_wmma::F16x16 bf0 =
+            qwen4::amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            sum_w[m][0] = qwen4::amd_wmma::mma_exact(a_frag[m], bf0, sum_w[m][0]);
+        }
+
+        uint32_t b1[4];
+        decode_mul1_dense_smem<Rate>(st1, lane, b1);
+        const qwen4::amd_wmma::F16x16 bf1 =
+            qwen4::amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            sum_w[m][1] = qwen4::amd_wmma::mma_exact(a_frag[m], bf1, sum_w[m][1]);
+        }
+    };
+#endif
+
     if (n_quads > 0) {
 #if !defined(__HIP_PLATFORM_AMD__)
         issue_load_quad(0, k16_first);
@@ -278,6 +317,9 @@ void prefill_mul1_kernel(
             __syncthreads();
 
             #pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                mma_k16_amd(cur, ks);
+            }
 #else
             const int cur = step & 1;
             const int nxt = cur ^ 1;
@@ -287,7 +329,6 @@ void prefill_mul1_kernel(
             }
 
             #pragma unroll
-#endif
             for (int ks = 0; ks < 4; ++ks) {
                 uint32_t a[MT][4];
                 #pragma unroll
@@ -317,6 +358,7 @@ void prefill_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
                 }
             }
+#endif
 
             if (has_next) {
 #if !defined(__HIP_PLATFORM_AMD__)
@@ -357,7 +399,10 @@ void prefill_mul1_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__)
             #pragma unroll 1
-#endif
+            for (int ks = 0; ks < rem_k16; ++ks) {
+                mma_k16_amd(0, ks);
+            }
+#else
             for (int ks = 0; ks < rem_k16; ++ks) {
                 uint32_t a[MT][4];
                 #pragma unroll
@@ -369,22 +414,6 @@ void prefill_mul1_kernel(
                 }
                 const uint32_t* st0 = &smem.pipe.tr[0][ks][wid * 2 * STEP];
                 const uint32_t* st1 = st0 + STEP;
-#if defined(__HIP_PLATFORM_AMD__)
-                uint32_t b0[4];
-                decode_mul1_dense_smem<Rate>(st0, lane, b0);
-                #pragma unroll
-                for (int m = 0; m < MT; ++m) {
-                    mma_m16n8k16<fp16>(sum[m][0][0], a[m], b0[0], b0[1]);
-                    mma_m16n8k16<fp16>(sum[m][0][1], a[m], b0[2], b0[3]);
-                }
-                uint32_t b1[4];
-                decode_mul1_dense_smem<Rate>(st1, lane, b1);
-                #pragma unroll
-                for (int m = 0; m < MT; ++m) {
-                    mma_m16n8k16<fp16>(sum[m][1][0], a[m], b1[0], b1[1]);
-                    mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
-                }
-#else
                 uint32_t b0[4], b1[4];
                 decode_mul1_dense_smem<Rate>(st0, lane, b0);
                 decode_mul1_dense_smem<Rate>(st1, lane, b1);
@@ -395,17 +424,36 @@ void prefill_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[m][1][0], a[m], b1[0], b1[1]);
                     mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
                 }
-#endif
             }
+#endif
         }
     }
 
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int col2 = (lane & 3) * 2;
+#endif
     const int n_tile_base = n_block_tile0 + wid * NT;
 
     if constexpr (SplitK) {
         const size_t z_base = size_t(blockIdx.z) * rows * outputs;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int col_off = qwen4::amd_wmma::acc_col(lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int c = (n_tile_base + n) * 16 + col_off;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = block_m + m * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                    if (r < rows) {
+                        partial[z_base + size_t(r) * outputs + c] = sum_w[m][n][i];
+                    }
+                }
+            }
+        }
+#else
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const int r0 = block_m + m * 16 + group;
@@ -423,6 +471,7 @@ void prefill_mul1_kernel(
                 }
             }
         }
+#endif
     } else {
         __syncthreads();
         const int out_col = block_n128 * 128 + lane * 4;
@@ -434,6 +483,18 @@ void prefill_mul1_kernel(
             #pragma unroll
             for (int ms = 0; ms < 2; ++ms) {
                 const int m = mb * 2 + ms;
+#if defined(__HIP_PLATFORM_AMD__)
+                const int col_off = qwen4::amd_wmma::acc_col(lane);
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const int c = wid * 32 + n * 16 + col_off;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int sr = ms * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                        smem.c[sr][c] = sum_w[m][n][i];
+                    }
+                }
+#else
                 const int sr0 = ms * 16 + group;
                 const int sr1 = sr0 + 8;
                 #pragma unroll
@@ -444,6 +505,7 @@ void prefill_mul1_kernel(
                     *reinterpret_cast<float2*>(&smem.c[sr0][cb + 8]) = make_float2(sum[m][n][1][0], sum[m][n][1][1]);
                     *reinterpret_cast<float2*>(&smem.c[sr1][cb + 8]) = make_float2(sum[m][n][1][2], sum[m][n][1][3]);
                 }
+#endif
             }
             __syncthreads();
 
@@ -513,7 +575,11 @@ void prefill_incta_splitk_kernel(
         float c[WK][EPI_ROWS][C_STRIDE];
     } smem;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[MT][NT] = {};
+#else
     float sum[MT][NT][2][4] = {};
+#endif
 
     const int grp_tid = wn * 32 + lane;
     constexpr int grp_threads = WN * 32;
@@ -590,6 +656,30 @@ void prefill_incta_splitk_kernel(
         #pragma unroll
 #endif
         for (int ks = 0; ks < BK_TILES; ++ks) {
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r16 = lane & 15;
+            qwen4::amd_wmma::F16x16 a_frag[MT];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int a_row = m * 16 + r16;
+                a_frag[m] = qwen4::amd_wmma::load_f16(
+                    &smem.pipe.a[cur][wk][a_row][swiz(a_row, ks * 2)],
+                    &smem.pipe.a[cur][wk][a_row][swiz(a_row, ks * 2 + 1)]);
+            }
+            const uint32_t* st_base = &smem.pipe.tr[cur][wk][ks][wn * NT * STEP];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const uint32_t* st = st_base + n * STEP;
+                uint32_t b[4];
+                decode_mul1_dense_smem<Rate>(st, lane, b);
+                const qwen4::amd_wmma::F16x16 b_frag =
+                    qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    sum_w[m][n] = qwen4::amd_wmma::mma_exact(a_frag[m], b_frag, sum_w[m][n]);
+                }
+            }
+#else
             uint32_t a[MT][4];
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
@@ -610,6 +700,7 @@ void prefill_incta_splitk_kernel(
                     mma_m16n8k16<fp16>(sum[m][n][1], a[m], b[2], b[3]);
                 }
             }
+#endif
         }
         if (has_next) {
 #if !defined(__HIP_PLATFORM_AMD__)
@@ -620,8 +711,10 @@ void prefill_incta_splitk_kernel(
     }
 
     __syncthreads();
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int col2 = (lane & 3) * 2;
+#endif
     const int out_col = block_n128 * 128 + lane * 4;
     const auto sv = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
 
@@ -630,6 +723,20 @@ void prefill_incta_splitk_kernel(
     #pragma unroll
     for (int phase = 0; phase < 2; ++phase) {
         const int m = MT == 1 ? 0 : phase;
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int I_CNT = EPI_ROWS / 2;
+        const int i_base = (MT == 1) ? (phase * 4) : 0;
+        const int col_off = qwen4::amd_wmma::acc_col(lane);
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            const int col = (wn * NT + n) * 16 + col_off;
+            #pragma unroll
+            for (int ii = 0; ii < I_CNT; ++ii) {
+                const int r = qwen4::amd_wmma::acc_row(lane, ii);
+                smem.c[wk][r][col] = sum_w[m][n][i_base + ii];
+            }
+        }
+#else
         #pragma unroll
         for (int h = 0; h < EPI_ROWS / 8; ++h) {
             const int pair = (MT == 1 ? phase : h) * 2;
@@ -644,6 +751,7 @@ void prefill_incta_splitk_kernel(
                 }
             }
         }
+#endif
         __syncthreads();
         #pragma unroll
         for (int r = wid; r < EPI_ROWS; r += 8) {
