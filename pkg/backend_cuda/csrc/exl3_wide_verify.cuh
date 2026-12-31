@@ -9,10 +9,13 @@ using prefill::ldmatrix_x4;
 using prefill::swizzle_a64;
 
 __device__ __forceinline__ void copy_trellis(void* dst, const uint32_t* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::cp_async_cg_16(dst, src);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(addr), "l"(src));
 #else
+    (void)dst; (void)src;
     __trap();
 #endif
 }

@@ -18,7 +18,9 @@ namespace prefill {
 
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::ldmatrix_x4(r0, r1, r2, r3, smem_ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile(
         "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];"
@@ -31,7 +33,9 @@ __device__ __forceinline__ void ldmatrix_x4(
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::cp_async_cg_16_zfill(smem_ptr, gmem_ptr, pred ? 16 : 0);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     int src_size = pred ? 16 : 0;
     asm volatile(
@@ -44,7 +48,9 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_
 }
 
 __device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::cp_async_cg_16(smem_ptr, gmem_ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile(
         "cp.async.ca.shared.global [%0], [%1], 16;\n"
@@ -56,14 +62,14 @@ __device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* gmem_
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 
 template<int N>
 __device__ __forceinline__ void cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 #endif
 }
@@ -73,6 +79,7 @@ __device__ __forceinline__ int swizzle_a64(int row, int col8) {
     return (col8 ^ (row & 7)) * 8;
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 template<int BarId, int Count>
 __device__ __forceinline__ void bar_sync_group() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -81,6 +88,7 @@ __device__ __forceinline__ void bar_sync_group() {
     __trap();
 #endif
 }
+#endif
 
 // Shared Hadamard + svh scale + optional residual store (bit-identical to exl3::finish).
 template<class Output>
@@ -471,6 +479,13 @@ void prefill_incta_splitk_kernel(
 
     auto swiz = [](int r, int c8) { return (c8 ^ (r & (BK / 8 - 1))) * 8; };
     auto sync_wk = [&]() __attribute__((always_inline)) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (WN == 1) {
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
+#else
         if constexpr (WN == 1) {
             __syncwarp();
         } else if constexpr (WK == 2) {
@@ -482,6 +497,7 @@ void prefill_incta_splitk_kernel(
             else if (wk == 2) bar_sync_group<3, 64>();
             else              bar_sync_group<4, 64>();
         }
+#endif
     };
 
     auto issue_load_grp = [&](int stage, int kt_base) {

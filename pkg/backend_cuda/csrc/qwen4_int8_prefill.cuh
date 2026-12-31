@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+
 // Opt-in, single-sequence text prefill. Expand the original mul1 codes only
 // for this projection. Keep the persistent trellis intact for exact decode.
 namespace qwen4::int8_prefill {
@@ -12,12 +14,20 @@ using exl3::Pack;
 constexpr float weight_step = 0.025f;
 
 __device__ __forceinline__ uint32_t quantize4(float a, float b, float c, float d, float inv_step) {
+#if defined(__HIP_PLATFORM_AMD__)
+    auto q = [inv_step](float v) -> uint32_t {
+        int32_t iv = __float2int_rn(fminf(fmaxf(v * inv_step, -128.0f), 127.0f));
+        return static_cast<uint32_t>(iv) & 0xffu;
+    };
+    return q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24);
+#else
     uint32_t pair, packed;
     asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;"
         : "=r"(pair) : "r"(__float2int_rn(d * inv_step)), "r"(__float2int_rn(c * inv_step)));
     asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %3;"
         : "=r"(packed) : "r"(__float2int_rn(b * inv_step)), "r"(__float2int_rn(a * inv_step)), "r"(pair));
     return packed;
+#endif
 }
 
 // Eight warps expand adjacent 16x16 MMA tiles. Each lane contributes the

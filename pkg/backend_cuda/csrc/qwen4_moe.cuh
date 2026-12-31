@@ -590,17 +590,25 @@ __global__ void moe_grouped_down_kernel(
 }
 
 __device__ __forceinline__ uint32_t moe_grouped_ld_cs_u32(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *p;
+#else
     uint32_t v;
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 __device__ __forceinline__ float4 moe_grouped_ld_cs_f4(const float4* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *p;
+#else
     float4 r;
     asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
                  : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
                  : "l"(p));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void moe_grouped_ldmatrix_x4(uint32_t (&a)[4], const void* smem_ptr) {

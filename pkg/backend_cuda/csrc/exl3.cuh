@@ -3,6 +3,8 @@
 // Format reference: ExLlamaV3 (MIT, Copyright (c) 2025 Turboderp).
 // See LICENSE.exllamav3 for the upstream attribution and terms.
 
+#include "gpu_compat.cuh"
+#include "qwen4_mma.cuh"
 #include "fitq.cuh"
 
 // EXL3 stores a cyclic bitstream per 16x16 tensor-core tile. The bitstream
@@ -104,11 +106,19 @@ inline void combine(cudaStream_t stream, std::vector<Matrix>& source, int inputs
     source.push_back(std::move(packed));
 }
 
+__device__ __forceinline__ uint32_t mul1_byte_sum(uint32_t product) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __builtin_amdgcn_udot4(product, 0x01010101u, 0x6400u, false);
+#else
+    return __dp4a(product, 0x01010101u, 0x6400u);
+#endif
+}
+
 __device__ __forceinline__ fp16 decode(uint16_t index, int book) {
     if (book == 2) {
         // mul1 maps the unsigned byte sum into a centered half-precision value.
         uint32_t product = uint32_t(index) * 0x83dcd12du;
-        uint32_t bits = __dp4a(product, 0x01010101u, 0x6400u);
+        uint32_t bits = mul1_byte_sum(product);
         return __hfma(__ushort_as_half(bits), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
     }
     uint32_t product = book == 1 ? uint32_t(index) * 0xcbac1fedu
@@ -455,8 +465,8 @@ struct RawWords3 {
 __device__ __forceinline__ uint32_t decode_pair_mul1(uint32_t pair, int shift) {
     uint32_t idx_a = (pair >> shift) & 0xffffu;
     uint32_t idx_b = pair & 0xffffu;
-    uint32_t bits_a = __dp4a(idx_a * 0x83dcd12du, 0x01010101u, 0x6400u);
-    uint32_t bits_b = __dp4a(idx_b * 0x83dcd12du, 0x01010101u, 0x6400u);
+    uint32_t bits_a = mul1_byte_sum(idx_a * 0x83dcd12du);
+    uint32_t bits_b = mul1_byte_sum(idx_b * 0x83dcd12du);
     uint32_t packed = __byte_perm(bits_a, bits_b, 0x5410u);
     __half2 h = __hfma2(*reinterpret_cast<const __half2*>(&packed),
                         __halves2half2(__ushort_as_half(0x1eee), __ushort_as_half(0x1eee)),
@@ -679,15 +689,23 @@ struct Workspace {
 };
 
 __device__ __forceinline__ uint32_t atomic_inc_acq_rel(uint32_t* addr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_fetch_add(addr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+#else
     uint32_t old;
     asm volatile("atom.global.acq_rel.gpu.add.u32 %0, [%1], 1;"
                  : "=r"(old) : "l"(addr) : "memory");
     return old;
+#endif
 }
 
 __device__ __forceinline__ void store_release_u32(uint32_t* addr, uint32_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __hip_atomic_store(addr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     asm volatile("st.global.release.gpu.u32 [%0], %1;"
                  :: "l"(addr), "r"(val) : "memory");
+#endif
 }
 
 // Split producers may be other CTAs in this kernel, so use coherent L2 reads.
@@ -891,7 +909,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
         }
     };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (KBlocks == 2 && !Single && WN == 8 && WK == 1 && NT == 1) {
         // Five K-tiles in flight. The sixth buffer keeps the next write disjoint
         // from the current read until the following block-wide barrier.

@@ -1,6 +1,8 @@
 #pragma once
 
-// Opt-in SM 8.0+ INT8 (s8 x s8 -> s32) grouped EXL3 2.0..4.0-bit mul1 MoE prefill.
+#include "qwen4_mma.cuh"
+
+// Opt-in SM 8.0+ / ROCm WMMA INT8 (s8 x s8 -> s32) grouped EXL3 2.0..4.0-bit mul1 MoE prefill.
 // Reuses existing EXL3 mul1 weights in VRAM, GPU buckets, scratch partial buffer,
 // Hadamard transforms, and H-sliced router-order FP32 weighted reduction.
 
@@ -63,30 +65,100 @@ __global__ void moe_int8_suh_rms_kernel(
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
 __device__ __forceinline__ void moe_int8_mma_m16n8k32(
     int32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    using int8x16 = int8_t __attribute__((ext_vector_type(16)));
+    using int32x8 = int32_t __attribute__((ext_vector_type(8)));
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int r16 = lane & 15;
+    const int base_grp = r16 & 7;
+    const bool hi_row = (r16 >= 8);
+
+    uint32_t a0_w[4], a1_w[4], b0_w[4] = {}, b1_w[4] = {};
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int src = base_grp * 4 + t;
+        const uint32_t lo0 = __shfl(a[0], src, 32);
+        const uint32_t lo1 = __shfl(a[1], src, 32);
+        const uint32_t hi0 = __shfl(a[2], src, 32);
+        const uint32_t hi1 = __shfl(a[3], src, 32);
+        a0_w[t] = hi_row ? lo1 : lo0;
+        a1_w[t] = hi_row ? hi1 : hi0;
+        const uint32_t vb0 = __shfl(b0, src, 32);
+        const uint32_t vb1 = __shfl(b1, src, 32);
+        if (r16 < 8) {
+            b0_w[t] = vb0;
+            b1_w[t] = vb1;
+        }
+    }
+
+    int8x16 a0_frag, a1_frag, b0_frag, b1_frag;
+    __builtin_memcpy(&a0_frag, a0_w, sizeof(a0_frag));
+    __builtin_memcpy(&a1_frag, a1_w, sizeof(a1_frag));
+    __builtin_memcpy(&b0_frag, b0_w, sizeof(b0_frag));
+    __builtin_memcpy(&b1_frag, b1_w, sizeof(b1_frag));
+
+    int32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0_frag, true, b0_frag, acc, false);
+    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1_frag, true, b1_frag, acc, false);
+
+    const int grp = lane >> 2;
+    const int tid = lane & 3;
+    const int col0 = 2 * tid;
+    const int col1 = col0 + 1;
+    const int half_sel = (grp & 1) * 16;
+    const int idx_lo = grp >> 1;
+    const int idx_hi = (grp + 8) >> 1;
+
+    int32_t s_lo0 = 0, s_lo1 = 0, s_hi0 = 0, s_hi1 = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int32_t v_lo0 = __shfl(acc[k], half_sel + col0, 32);
+        const int32_t v_lo1 = __shfl(acc[k], half_sel + col1, 32);
+        const int32_t v_hi0 = __shfl(acc[k + 4], half_sel + col0, 32);
+        const int32_t v_hi1 = __shfl(acc[k + 4], half_sel + col1, 32);
+        if (idx_lo == k) { s_lo0 = v_lo0; s_lo1 = v_lo1; }
+        if (idx_hi == k + 4) { s_hi0 = v_hi0; s_hi1 = v_hi1; }
+    }
+    d[0] += s_lo0;
+    d[1] += s_lo1;
+    d[2] += s_hi0;
+    d[3] += s_hi1;
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // Bits 8..15, read as signed, give round((sum(product bytes) - 510.2683) / 4).
 // The bias includes 128 for rounding before the shift.
 __device__ __forceinline__ int32_t moe_int8_mul1(uint32_t index) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __builtin_amdgcn_sudot4(
+        true, 0x40404040, false, static_cast<int32_t>(index * 0x83dcd12du), -32529, false);
+#else
     int32_t d;
     asm("dp4a.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(0x40404040), "r"(index * 0x83dcd12du), "r"(-32529));
     return d;
+#endif
 }
 
 __device__ __forceinline__ uint32_t moe_int8_bfe16(uint32_t x, uint32_t pos) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return (x >> pos) & 0xffffu;
+#else
     uint32_t d;
     asm("bfe.u32 %0, %1, %2, 16;" : "=r"(d) : "r"(x), "r"(pos));
     return d;
+#endif
 }
 
 __device__ __forceinline__ uint32_t moe_int8_pack4_r(int32_t r0, int32_t r1, int32_t r2, int32_t r3) {
@@ -128,12 +200,20 @@ __device__ __forceinline__ void moe_int8_store_input(uint32_t pack, int lane, ui
 }
 
 __device__ __forceinline__ void moe_int8_pack_h2_pi(__half2 a, __half2 b, int lane, uint32_t* dst_u32) {
+#if defined(__HIP_PLATFORM_AMD__)
+    auto clamp_i8 = [](__half h) -> int32_t {
+        return __float2int_rn(fminf(fmaxf(__half2float(h), -127.0f), 127.0f));
+    };
+    uint32_t p01 = __byte_perm(clamp_i8(__low2half(a)), clamp_i8(__high2half(a)), 0x0040u);
+    uint32_t p23 = __byte_perm(clamp_i8(__low2half(b)), clamp_i8(__high2half(b)), 0x0040u);
+#else
     const __half2 hi_lim = __halves2half2(__float2half(127.0f), __float2half(127.0f));
     const __half2 lo_lim = __halves2half2(__float2half(-127.0f), __float2half(-127.0f));
     a = __hmin2(__hmax2(a, lo_lim), hi_lim);
     b = __hmin2(__hmax2(b, lo_lim), hi_lim);
     uint32_t p01 = __byte_perm(__half2int_rn(__low2half(a)), __half2int_rn(__high2half(a)), 0x0040u);
     uint32_t p23 = __byte_perm(__half2int_rn(__low2half(b)), __half2int_rn(__high2half(b)), 0x0040u);
+#endif
     uint32_t pack = __byte_perm(p01, p23, 0x5410u);
     moe_int8_store_input(pack, lane, dst_u32);
 }
@@ -649,11 +729,15 @@ inline bool moe_grouped_int8_device_supported() {
     check_cuda(cudaGetDevice(&dev), "cudaGetDevice(moe_int8)");
     check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev),
                "cudaDeviceGetAttribute(moe_int8)");
+#if defined(__HIP_PLATFORM_AMD__)
+    return major >= 11;
+#else
     if (major < 8) return false;
     cudaFuncAttributes attr{};
     check_cuda(cudaFuncGetAttributes(&attr, moe_grouped_gate_up_int8_kernel<6>),
                "cudaFuncGetAttributes(moe_grouped_gate_up_int8_kernel)");
     return (attr.ptxVersion >= 80) || (attr.ptxVersion == 0 && attr.binaryVersion >= 80);
+#endif
 }
 
 inline bool moe_int8_compatible(const ExpertPtrTable& tab) {
