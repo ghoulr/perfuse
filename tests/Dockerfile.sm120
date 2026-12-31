@@ -9,7 +9,7 @@ RUN chmod 644 /etc/apt/keyrings/llvm.asc && \
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         clang-23 clang-tools-23 lld-23 cmake make g++ git libpng-dev libwebp-dev
 
-ADD --checksum=sha256:0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz /tmp/blood.tar.gz
+ADD --checksum=sha256:6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz /tmp/blood.tar.gz
 RUN mkdir /opt/blood && tar xzf /tmp/blood.tar.gz -C /opt/blood
 ENV PATH=/opt/blood:/usr/lib/llvm-23/bin:$PATH
 RUN blood --version && clang-linker-wrapper --version && ptxas --version
