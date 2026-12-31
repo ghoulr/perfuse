@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <climits>
 #include <cmath>
