@@ -12,6 +12,14 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 
 ## 快速开始
 
+### 预编译包
+
+[GitHub Releases](https://github.com/ghoulr/perfuse/releases) 按 GPU 架构提供 Linux x86_64 压缩包和 `SHA256SUMS`。选择 RTX 40 系列的 `sm89`、RTX 50 系列的 `sm120` 或 Radeon 8060S 的 `gfx1151`。解压后用包内的 `./perfuse` 替换下文的 `build/perfuse`。模型权重需单独准备。
+
+NVIDIA 包使用 CUDA 12.8 运行库和 13.2 汇编器，需要兼容 CUDA 13.2 的驱动。AMD 包需要系统的 libstdc++（GLIBCXX 3.4.30）、ROCm 7.1 运行库和匹配的 hipBLASLt 算子数据。构建环境为 Ubuntu 22.04。
+
+只有推送新版本标签（例如 `v0.6.0`）才会构建并发布这三个包。PR、分支推送和预发布标签（例如 `v0.6.0-rc.1`）均不触发发布。
+
 ### 构建
 
 环境要求：Linux、Blood 0.0.28、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 与 cuBLASLt（默认编译目标 `sm_89`）。设置 `CUDA_ROOT` 指向 CUDA 安装目录；如需图像输入，另确保 `NVJPEG_ROOT`（默认跟随 `CUDA_ROOT`）及 `libpng`/`libwebp` 可用，否则构建纯文本后端。

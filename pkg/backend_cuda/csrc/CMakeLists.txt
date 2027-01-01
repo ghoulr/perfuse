@@ -198,6 +198,14 @@ add_custom_command(
 
 add_custom_target(perfuse_cuda_ops ALL DEPENDS "${OUT_SO}")
 
+# Release builds link the backend into the Blood executable.
+add_custom_target(perfuse_cuda_archive
+    COMMAND "${GPU_COMPILER}" ${GPU_FLAGS} -fPIC ${VISION_FLAGS}
+        ${GPU_LANG_FLAG} -c "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu" -o ops.o
+    COMMAND "${CMAKE_AR}" rcs libperfuse_cuda_ops.a ops.o
+    VERBATIM
+)
+
 set(CUDA_TEST_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/cuda_test_common.cuh")
 
 function(add_perfuse_cuda_standalone_test name)
