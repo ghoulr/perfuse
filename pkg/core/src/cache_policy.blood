@@ -10,6 +10,12 @@ pub enum PrefixStateMode {
     RecurrentAnchor
 }
 
+/// The planner and scheduler must use the backend's prefix guarantee, regardless of precision.
+pub fn ArchSpec.reuse_prefix(spec: ArchSpec, requested: bool) -> bool
+ensures { enabled => enabled == (spec.prefix_stable && requested) } {
+    requested && spec.prefix_stable
+}
+
 /// Result of resolving a raw KV longest-common-prefix match against a model's cache policy.
 @derive(Copy, Eq, Show)
 pub struct PrefixHitDecision {
@@ -115,7 +121,7 @@ pub fn PrefixCachePolicy.resolve_hit(
     }
 }
 
-/// Plans the earliest immutable full-block anchor capture target within `(computed, computed + max_chunk]`
+/// Plans the earliest immutable anchor capture target within `(computed, computed + max_chunk]`
 /// strictly before `prompt_len` for caller-supplied `hints` or a detected `fork_target`.
 /// Never forces an extra split on single-chunk unaligned prompts when no hint or fork target applies.
 pub fn PrefixCachePolicy.plan_prefill_capture_target(
@@ -127,6 +133,7 @@ pub fn PrefixCachePolicy.plan_prefill_capture_target(
     hints: [u64],
     fork_target: Option<u64>,
     block_size: u64,
+    media_end: u64 = 0u64,
 ) -> Option<u64> {
     if !p.needs_state_anchor() || block_size == 0u64 || max_chunk == 0u64 || computed >= prompt_len {
         return .None
@@ -135,12 +142,18 @@ pub fn PrefixCachePolicy.plan_prefill_capture_target(
     let best: Option<u64> = .None
 
     for h in hints {
-        let aligned = align_down_block(h, block_size)
-        if aligned >= p.min_hint_tokens && aligned > matched && aligned > computed &&
-            aligned < prompt_len && aligned <= end_limit {
+        // Keep the whole image on the cached side of a post-image hint.
+        let page = align_down_block(h, block_size)
+        let target = if h >= media_end { std.num.max(page, media_end) } else { page }
+        if target <= matched || target <= computed || target >= prompt_len || target > end_limit { continue }
+        // The final hint can protect a short sampling tail from later forks.
+        // Keep the higher threshold for preamble hints.
+        let replay = h == hints[hints.len() - 1u64] && target >= p.min_fork_tokens &&
+            prompt_len - target <= p.min_fork_tokens
+        if target >= p.min_hint_tokens || replay {
             best = match best {
-                .Some(cur) => .Some(std.num.min(cur, aligned))
-                .None => .Some(aligned)
+                .Some(cur) => .Some(std.num.min(cur, target))
+                .None => .Some(target)
             }
         }
     }

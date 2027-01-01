@@ -57,28 +57,53 @@ struct Group {
     int count = 0, pitch = 0, width = 0, rank = 0;
     bool aligned = true;
     bool empty() const { return !count; }
+
+    int expand_width(int rows, int out) const {
+        // Short batches benefit from more warps with fewer output columns per thread.
+        if (!aligned || out % 8) return 1;
+        return rows <= 32 ? 2 : 8;
+    }
 };
 
 __global__ void shrink_small(Group group, const uint32_t* __restrict__ ids,
                              const BF* __restrict__ x, float* __restrict__ low, int in) {
     const int row = blockIdx.x;
+    const auto id = ids[row];
+    if (!id) return;
     const Slice s = group.slices[blockIdx.z];
-    const Factors f = s.weights[ids[row]];
+    const Factors f = s.weights[id];
     const BF* __restrict__ xr = x + size_t(row) * in;
-    for (int r = blockIdx.y; r < f.rank; r += gridDim.y) {
+    for (int r = blockIdx.y * blockDim.y + threadIdx.y; r < f.rank; r += gridDim.y * blockDim.y) {
         const BF* __restrict__ a = f.a + size_t(r) * in;
         float sum = 0.0f;
         int j = threadIdx.x;
-        // Issue independent loads in groups without changing the FP32 reduction order.
-        for (; j + 7 * 32 < in; j += 8 * 32) {
-            float xv[8], av[8];
+        // Load the next stripe while accumulating the current one. Keep each
+        // lane's FP32 FMA chain and the final warp reduction in the same order.
+        constexpr int stripe = 16;
+        if (j + (stripe - 1) * 32 < in) {
+            float xv[stripe], av[stripe];
             #pragma unroll
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < stripe; ++k) {
                 xv[k] = float(__ldg(xr + j + k * 32));
                 av[k] = float(__ldg(a + j + k * 32));
             }
+            for (j += stripe * 32; j + (stripe - 1) * 32 < in; j += stripe * 32) {
+                #pragma unroll
+                for (int k = 0; k < stripe; ++k) {
+                    const float next_x = float(__ldg(xr + j + k * 32));
+                    const float next_a = float(__ldg(a + j + k * 32));
+                    sum = fmaf(xv[k], av[k], sum);
+                    xv[k] = next_x;
+                    av[k] = next_a;
+                }
+            }
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sum = fmaf(xv[k], av[k], sum);
+            for (int k = 0; k < stripe; ++k) sum = fmaf(xv[k], av[k], sum);
+        }
+        for (; j + 7 * 32 < in; j += 8 * 32) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                sum = fmaf(float(__ldg(xr + j + k * 32)), float(__ldg(a + j + k * 32)), sum);
         }
         for (; j < in; j += 32) sum = fmaf(float(__ldg(xr + j)), float(__ldg(a + j)), sum);
         sum = warp_reduce_sum(sum);
@@ -171,7 +196,9 @@ __global__ void expand(Group group, const uint32_t* __restrict__ ids, const floa
     const int col = (blockIdx.y * blockDim.x + threadIdx.x) * Width;
     const Slice s = group.slices[blockIdx.z];
     if (col >= s.width) return;
-    const Factors f = s.weights[ids[row]];
+    const auto id = ids[row];
+    if (!id) return;
+    const Factors f = s.weights[id];
     if (!f.rank) return;
     auto* dst = reinterpret_cast<Pack<Width>*>(y + size_t(row) * stride + s.offset + col);
     Pack<Width> result = *dst;
@@ -197,10 +224,11 @@ __global__ void restore_expand_kernel(Group group, const uint32_t* __restrict__ 
     for (int k = 0; k < Width; ++k)
         result.values[k] = BF(fmaf(float(result.values[k]), scale, float(add.values[k])));
 
-    for (int i = 0; i < group.count; ++i) {
+    const auto id = ids[row];
+    for (int i = 0; id && i < group.count; ++i) {
         const Slice s = group.slices[i];
         if (col < s.offset || col >= s.offset + s.width) continue;
-        const Factors f = s.weights[ids[row]];
+        const Factors f = s.weights[id];
         if (f.rank)
             apply_delta<Width>(result, f, low + size_t(row) * group.pitch + s.first,
                                s.width, col - s.offset);
@@ -308,12 +336,17 @@ struct Adapters {
         max_rank = std::max(max_rank, group.pitch);
     }
 
-    void shrink(cudaStream_t stream, const Group& g, int rows, int in, const BF* x) const {
-        if (rows > 32 && g.rank >= 4 && g.rank <= 65535 * 8) {
+    void shrink(cudaStream_t stream, const Group& g, int rows, int in, const BF* x,
+                bool parallel) const {
+        // Leave room for the base GEMM when both kernels run concurrently.
+        const bool tiled = rows > 32 && (parallel || int64_t(rows) * g.rank > 4096);
+        if (tiled && g.rank >= 4 && g.rank <= 65535 * 8) {
             shrink_tiled<<<dim3(rows, (g.rank+7)/8, g.count), dim3(32, 2), 0, stream>>>(
                 g, ids.as<uint32_t>(), x, low.as<float>(), rows, in);
         } else {
-            shrink_small<<<dim3(rows, std::min(g.rank, 65535), g.count), 32, 0, stream>>>(
+            const int warps = parallel ? 1 : std::min(g.rank, 8);
+            const int blocks = std::min((g.rank - 1) / warps + 1, 65535);
+            shrink_small<<<dim3(rows, blocks, g.count), dim3(32, warps), 0, stream>>>(
                 g, ids.as<uint32_t>(), x, low.as<float>(), in);
         }
         check_cuda(cudaGetLastError(), "LoRA shrink");
@@ -321,23 +354,22 @@ struct Adapters {
 
     void restore_expand(cudaStream_t stream, const Group& g, int rows, int out,
                         const BF* raw, const float* scales, BF* y, bool residual) const {
-        const bool packed = g.aligned && out % 8 == 0;
-        const int threads = rows <= 16 ? 32 : 128;
-        const int tile = threads * (packed ? 8 : 1);
+        const int width = g.expand_width(rows, out);
+        constexpr int threads = 128;
+        const int tile = threads * width;
         const dim3 grid(rows, (out + tile - 1) / tile);
-        auto kernel = residual ? (packed ? restore_expand_kernel<8, true> : restore_expand_kernel<1, true>)
-                               : (packed ? restore_expand_kernel<8, false> : restore_expand_kernel<1, false>);
+        auto kernel = residual ? restore_expand_kernel<1, true> : restore_expand_kernel<1, false>;
+        if (width == 2) kernel = residual ? restore_expand_kernel<2, true> : restore_expand_kernel<2, false>;
+        if (width == 8) kernel = residual ? restore_expand_kernel<8, true> : restore_expand_kernel<8, false>;
         kernel<<<grid, threads, 0, stream>>>(g, ids.as<uint32_t>(), low.as<float>(), raw, scales, y, out);
         check_cuda(cudaGetLastError(), "FP8 LoRA restore/expand");
     }
 
-    void apply(cudaStream_t stream, const Group& g, int rows, int in, int out,
-               const DeviceBuf& x, DeviceBuf& y) const {
-        shrink(stream, g, rows, in, x.as<BF>());
-        const bool packed = g.aligned && out % 8 == 0;
-        const int threads = rows <= 16 ? 32 : 128;
-        const int tile = threads * (packed ? 8 : 1);
-        auto kernel = packed ? expand<8> : expand<1>;
+    void expand_into(cudaStream_t stream, const Group& g, int rows, int out, DeviceBuf& y) const {
+        const int width = g.expand_width(rows, out);
+        constexpr int threads = 128;
+        const int tile = threads * width;
+        auto kernel = width == 2 ? expand<2> : width == 8 ? expand<8> : expand<1>;
         kernel<<<dim3(rows, (g.width+tile-1)/tile, g.count), threads, 0, stream>>>(
             g, ids.as<uint32_t>(), low.as<float>(), y.as<BF>(), out);
         check_cuda(cudaGetLastError(), "LoRA projection");

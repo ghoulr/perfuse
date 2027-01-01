@@ -256,16 +256,17 @@ __device__ __forceinline__ float clamp_fp16(float v) {
 }
 
 // Rotates one 32-element group held across the 32 lanes of a warp via normalized H32 and
-// writes midpoint symmetric 4-bit nibbles + FP16 absmax scale into QuantTileD256.
+// writes midpoint symmetric 4-bit nibbles + FP16 absmax scale into one KV tile.
 // When `dst_secondary != nullptr`, mirrors the identical quantized word and scale into it
 // without repeating H32 rotation (used by write-through tiered KV cache).
 // Decode grid: val = (float(q) - 7.5f) * (scale * 0.125f).
+template<class Tile>
 __device__ __forceinline__ void quantize_write_group32(
     float val,
-    QuantTileD256* dst,
+    Tile* dst,
     int group_idx,
     int lane,
-    QuantTileD256* dst_secondary = nullptr
+    Tile* dst_secondary = nullptr
 ) {
     float r = hadamard32_warp(val, lane);
     float absmax = warp_max(fabsf(r));

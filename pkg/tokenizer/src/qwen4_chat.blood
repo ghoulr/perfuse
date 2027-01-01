@@ -67,6 +67,7 @@ pub struct ToolCall {
     pub id: str
     pub name: str
     pub arguments: Vec<ToolArg>
+    pub arguments_json: str = "{}"
 }
 
 pub struct PartMessage {
@@ -254,12 +255,10 @@ priv fn encode_assistant_content(parts: [ContentPart], mut out: Vec<u32>) needs 
     }
 }
 
+priv const TOOLS_HEADER: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+
 priv fn encode_tools_block(tools_json: [str], mut out: Vec<u32>) needs { Encoding } {
-    Encoding.append(
-        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
-        true,
-        mut out,
-    )
+    Encoding.append(TOOLS_HEADER, true, mut out)
     for schema in tools_json {
         Encoding.append(schema, false, mut out)
         Encoding.append("\n", true, mut out)
@@ -392,11 +391,9 @@ pub fn format_qwen4(
     }
 
     if options.add_generation_prompt {
-        // For continuing chats, checkpoint the input the next turn will replay.
-        // Splitting at every old reply crowds out recent recurrent states.
-        if roles.contains("assistant") {
-            push_prefix_hint(mut prefix_hints, out.len())
-        }
+        // Keep the same sampling tail on replay, even if a later request
+        // forks near the end of the first user turn.
+        push_prefix_hint(mut prefix_hints, out.len())
         Encoding.append("<|im_start|>assistant\n", true, mut out)
         Encoding.append("<think>", true, mut out)
         if options.effort is .Off {

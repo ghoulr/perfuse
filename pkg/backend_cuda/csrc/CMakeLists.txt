@@ -42,7 +42,9 @@ endif()
 set(OUT_SO "${CMAKE_CURRENT_BINARY_DIR}/libperfuse_cuda_ops.so")
 set(CUDA_FLAGS -std=c++17 -O3 "--cuda-gpu-arch=${CUDA_ARCH}" "--cuda-path=${CUDA_ROOT}"
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CUDA_ROOT}/include")
-if(CUDA_ARCH STREQUAL "sm_120")
+if(CUDA_ARCH STREQUAL "sm_89")
+    list(APPEND CUDA_FLAGS -DPERFUSE_SM89)
+elseif(CUDA_ARCH STREQUAL "sm_120")
     list(APPEND CUDA_FLAGS -DPERFUSE_SM120)
 endif()
 set(CUDA_RUNTIME "${PERFUSE_CUDART_LIB}" "-Wl,-rpath,${CUDA_ROOT}/lib:${CUDA_ROOT}/lib64")
@@ -63,6 +65,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fp8_small.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/philox.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
@@ -70,6 +73,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/draft_linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/eagle.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/eagle_rounds.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/lora.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/fitq_codec.cuh"
@@ -86,6 +90,9 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3_prefill.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3_wide_verify.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/attention.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/stable_gemm.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bf16_small.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dense_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_int8.cuh"
@@ -104,6 +111,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_common.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_small.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_wide.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/mma.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mma.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_gdn_prefill.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_hc_prefill.cuh"
@@ -160,9 +168,9 @@ endfunction()
 
 add_perfuse_cuda_so_test(fitq
     fitq_codec.cuh fitq.cuh fitq_small.cuh fitq_prefill.cuh fitq_grouped.cuh fitq_routed_small.cuh
-    fitq_head.cuh fitq_mtp_head.cuh fitq_materialize.cuh qwen4_moe_common.cuh qwen4_mma.cuh qwen4_ple_table.cuh perfuse_cuda_ops.h)
+    fitq_head.cuh fitq_mtp_head.cuh fitq_materialize.cuh qwen4_moe_common.cuh mma.cuh qwen4_mma.cuh qwen4_ple_table.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(qwen4_kv
-    sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh tiered_prefetch.cuh grouped_prefill.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
+    sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh tiered_prefetch.cuh grouped_prefill.cuh mma.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
 add_perfuse_cuda_so_test(moe_cache
     qwen4_moe_cache.cuh tiered_slot_cache.cuh qwen4_kv.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(moe_prefetch
@@ -174,6 +182,7 @@ add_perfuse_cuda_so_test(state_cache
     ../../../tests/cuda_safetensors.cuh kv_transfer.cuh state_cache.cuh sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(xasr perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(concurrent ../../../tests/cuda_synthetic_qwen4.cuh perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(prefix perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(grouped_prefill ../../../tests/cuda_synthetic_qwen4.cuh qwen4_grouped_prefill.cuh qwen4_offload.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 
 set(DFLASH2_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_dflash2.cu")

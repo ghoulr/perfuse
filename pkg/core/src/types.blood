@@ -250,6 +250,8 @@ pub struct ArchSpec {
     pub default_model_id: str
     pub kv_codec: KvCodecKind = .Fp16
     pub state_mode: PrefixStateMode = .PureKv
+    /// Declare whether equal prefixes yield reusable state across batch and chunk boundaries.
+    pub prefix_stable: bool
     pub tail_context_tokens: u64 = 0u64
     pub supports_int4_kv: bool = false
     pub supports_tiered_kv: bool = false
@@ -543,7 +545,7 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
     let spec = m.resolve_arch_spec()?
     m.validate_kv_cache_dtype()?
     let can_tier = spec.supports_tiered_kv && m.kv_cache_dtype == .Int4
-    let effective_prefix = req.prefix_caching && m.config.use_fp8 == 0u8
+    let effective_prefix = spec.reuse_prefix(req.prefix_caching)
     let bs = KV_BLOCK_SIZE.to_u64()
     let max_active_tokens = MAX_KV_BLOCKS.to_u64() * bs
     let max_tiered_active_tokens = MAX_TIERED_ACTIVE_BLOCKS.to_u64() * bs

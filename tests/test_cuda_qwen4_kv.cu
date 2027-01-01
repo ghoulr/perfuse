@@ -1479,7 +1479,7 @@ void test_c_api_validation() {
         return q4;
     };
 
-    // 1. Non-Qwen4 model must reject INT4 KV
+    // 1. Only Qwen4 supports INT4 KV with 256-wide heads.
     {
         auto cfg = make_model_cfg(256);
         uint64_t h = 0;
@@ -1487,8 +1487,8 @@ void test_c_api_validation() {
         int32_t rc = perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_INT4);
         std::string err = last_api_error();
         perfuse_cuda_destroy(h);
-        require(rc != 0 && err.find("Qwen4") != std::string::npos,
-                "expected non-Qwen4 rejection, got rc=" + std::to_string(rc) + " err=" + err);
+        require(rc != 0 && err.find("128") != std::string::npos,
+                "expected dense D256 rejection, got rc=" + std::to_string(rc) + " err=" + err);
     }
     // 2. Qwen4 with unsupported head_dim (128) must reject INT4 KV
     {
@@ -1701,15 +1701,21 @@ void test_c_api_validation() {
         check_plan(2048, 12, 19);
         check_plan(2048, 36, 32); // Full offload cannot pay for staging.
     }
-    // 7. Tiered KV gpu_kv_blocks C API validation (fast-fail on non-Qwen4, FP16, or < 1024)
+    // 7. Tiered KV gpu_kv_blocks C API validation.
     {
         auto cfg = make_model_cfg(256);
         auto q4 = make_q4_cfg();
-        // Non-Qwen4 must reject explicit gpu_kv_blocks
+        // Dense INT4 uses the same hot-block minimum and requires 16-token pages.
         {
+            auto dense = make_model_cfg(128);
             uint64_t h = 0;
-            require(perfuse_cuda_create(&cfg, &h) == 0, "create non-qwen4 tiered test");
-            require(perfuse_cuda_configure_gpu_kv_blocks(h, 2048u) != 0, "reject non-Qwen4 gpu_kv_blocks");
+            require(perfuse_cuda_create(&dense, &h) == 0, "create dense tiered test");
+            require(perfuse_cuda_configure_gpu_kv_blocks(h, 2048u) != 0, "reject dense FP16 gpu_kv_blocks");
+            require(perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_INT4) == 0, "dense INT4");
+            require(perfuse_cuda_configure_gpu_kv_blocks(h, 1023u) != 0, "reject undersized dense hot pool");
+            require(perfuse_cuda_configure_gpu_kv_blocks(h, 1024u) == 0, "accept dense hot pool");
+            require(perfuse_cuda_finalize(h, 2048u, 8u) != 0 && last_api_error().find("16-token") != std::string::npos,
+                    "dense INT4 must reject 8-token pages before loading weights");
             require(perfuse_cuda_configure_gpu_kv_blocks(h, 0u) == 0, "accept auto gpu_kv_blocks=0");
             perfuse_cuda_destroy(h);
         }

@@ -245,7 +245,7 @@ inline void CUDART_CB ple_round_gather_cb(void* userdata) {
 // ============================================================================
 
 struct RoundsEngine {
-    qwen4_spec::MaskedVerify masked_verify;
+    speculative::MaskedVerify masked_verify;
     bool require_subset_head = false;
     bool wide_suffix = false;
     // Fixed device buffers for B == 1 CUDA Graph stability (allocated once at finalize).

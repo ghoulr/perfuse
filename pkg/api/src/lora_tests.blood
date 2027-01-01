@@ -49,20 +49,27 @@ test "take_lora_modules_flag supports repeatable multi-value specs and rejects m
     assert (try take_lora_modules_flag(["--lora-modules=dup=/lora/b"], mut idx2, mut dup_across)) is .Err(.InvalidConfig { .. })
 }
 
-test "LoRA loading requires a dense Qwen3-VL model without speculative decoding" {
+test "LoRA loading requires dense Qwen3-VL (BF16 or FP8) and allows EAGLE3 dir while rejecting ngram and mtp" {
     let probe = make_pooling_test_meta(true, 1024u32)
     probe.lora_modules = [core.LoraModule { name: "a", path: "/lora/a" }]
     let request = core.LoadRequest { num_kv_blocks: 8u32, block_size: 16u32 }
     probe.validate_lora(request)?
+    request.draft_model = "/draft/eagle3"
+    probe.validate_lora(request)?
     probe.config.use_fp8 = 1u8
     probe.validate_lora(request)?
-    request.draft_model = "ngram"
-    assert (try probe.validate_lora(request)).is_err()
     request.draft_model = ""
-    probe.quantization_config = r#"{"quant_method":"exl3"}"#
-    assert (try probe.validate_lora(request)).is_err()
-    probe.quantization_config = ""
+    probe.validate_lora(request)?
+    request.draft_model = "ngram"
+    assert (try probe.validate_lora(request)) is .Err(.InvalidConfig { .. })
     probe.config.use_fp8 = 0u8
+    assert (try probe.validate_lora(request)) is .Err(.InvalidConfig { .. })
+    request.draft_model = "mtp"
+    assert (try probe.validate_lora(request)) is .Err(.InvalidConfig { .. })
+    request.draft_model = "/draft/eagle3"
+    probe.quantization_config = r#"{"quant_method":"exl3"}"#
+    assert (try probe.validate_lora(request)) is .Err(.InvalidConfig { .. })
+    probe.quantization_config = ""
     probe.vision = .None
-    assert (try probe.validate_lora(request)).is_err()
+    assert (try probe.validate_lora(request)) is .Err(.InvalidConfig { .. })
 }

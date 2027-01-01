@@ -3,7 +3,7 @@ namespace engine
 /// Decoupled wake callback so `pkg/engine` has zero dependency on `pkg/http`.
 pub service Notifier {
     fn wake()
-    fn draft_round(_drafted: u32, _accepted: u32) {}
+    fn report_drafts(_report: core.DraftReport) {}
     fn health_changed(_alive: bool, _model_healthy: bool, _reason: str) {}
     fn trace_plans() -> bool { false }
     fn schedule_now_ns() -> u64 { 0u64 }
@@ -84,6 +84,7 @@ priv const GROUPED_PREFILL_MIN_MICRO_TOKENS: u64 = 1024u64
 @derive(Copy)
 pub struct Config {
     pub prefix_caching: bool = true
+    pub vision_caching: bool = true
     pub max_concurrent: u32 = DEFAULT_CONCURRENT
     pub host_cache_tokens: u64 = DEFAULT_HOST_CACHE_TOKENS
     pub max_num_batched_tokens: u32 = 512u32
@@ -166,10 +167,6 @@ ensures { limit => limit <= max_concurrent.to_u64() && (max_concurrent == 0 || l
     allowed
 }
 
-pub fn prefix_caching_enabled(model: core.LoadedModel, config: Config) -> bool {
-    config.prefix_caching && model.meta.config.use_fp8 == 0u8
-}
-
 // ============================================================================
 // Unified Radix State Cache + Strata L1/L2 Pool + VRAM Ledger (Milestone J)
 // ============================================================================
@@ -243,19 +240,24 @@ pub fn configure_model_state_pool(
     model: core.LoadedModel,
     config: Config,
 ) -> core.StatePoolInfo needs { core.ModelRunner } fails { core.EngineError } {
-    if !prefix_caching_enabled(model, config) {
+    let spec = model.meta.arch_spec()
+    if !model.supports_state_pool() || !spec.reuse_prefix(config.prefix_caching) {
         return core.StatePoolInfo {}
     }
+    let policy = core.PrefixCachePolicy.from_arch_spec(spec, host_anchor_backing_tokens(model, config))
+    configure_state_pool(model, config, policy)?
+}
+
+priv fn configure_state_pool(
+    model: core.LoadedModel,
+    config: Config,
+    policy: core.PrefixCachePolicy,
+) -> core.StatePoolInfo needs { core.ModelRunner } fails { core.EngineError } {
     if !kv.host_cache_tokens_valid(config.host_cache_tokens, model.block_size) {
         fail core.EngineError.InvalidConfig {
             msg: "host_cache_tokens ${config.host_cache_tokens} exceeds uint32 page limit for block_size ${model.block_size}"
         }
     }
-    if !model.supports_state_pool() {
-        return core.StatePoolInfo {}
-    }
-    let host_backing_tokens = host_anchor_backing_tokens(model, config)
-    let policy = core.PrefixCachePolicy.for_model(model.meta, host_backing_tokens)
     let pool_cfg = core.StatePoolConfig {
         host_kv_tokens: config.host_cache_tokens,
         max_gpu_checkpoints: checkpoint_limit(policy, config.max_concurrent),
@@ -277,27 +279,25 @@ pub fn compute_kv_l1_vram_bytes(info: core.StatePoolInfo, num_kv_blocks: u32) ->
 
 priv fn cache_init(model: core.LoadedModel, cfg: Config) -> EngineCache needs { core.ModelRunner } fails { core.EngineError } {
     let has_state_pool = model.supports_state_pool()
-    let prefix_enabled = prefix_caching_enabled(model, cfg)
+    let spec = model.meta.arch_spec()
+    // Without a checkpoint pool only a pure KV prefix can be restored.
+    let prefix_enabled = spec.reuse_prefix(cfg.prefix_caching) && (has_state_pool || spec.state_mode == .PureKv)
     let host_backing_tokens = if prefix_enabled { host_anchor_backing_tokens(model, cfg) } else { 0u64 }
-    let policy = core.PrefixCachePolicy.for_model(model.meta, host_backing_tokens)
-    // Recurrent state architectures must never degrade to KV-only caching without checkpoints.
-    if prefix_enabled && policy.needs_state_anchor() && !has_state_pool {
-        prefix_enabled = false
-    }
+    let policy = core.PrefixCachePolicy.from_arch_spec(spec, host_backing_tokens)
 
-    let info = if prefix_enabled && has_state_pool {
-        configure_model_state_pool(model, cfg)?
+    let state_pool_ok = prefix_enabled && has_state_pool
+    let info = if state_pool_ok {
+        configure_state_pool(model, cfg, policy)?
     } else {
         core.StatePoolInfo {}
     }
-    let state_pool_ok = prefix_enabled && has_state_pool
     let eff_gpu_ckpts = if state_pool_ok { checkpoint_limit(policy, cfg.max_concurrent) } else { 0u32 }
-    let eff_host_ckpts = if prefix_enabled && state_pool_ok && host_backing_tokens > 0u64 { policy.max_host_anchors } else { 0u32 }
+    let eff_host_ckpts = if state_pool_ok { policy.max_host_anchors } else { 0u32 }
 
-    let total_host_slots = if state_pool_ok && prefix_enabled { info.host_kv_capacity_pages } else { 0u32 }
+    let total_host_slots = info.host_kv_capacity_pages
     let kv_l1_bytes = compute_kv_l1_vram_bytes(info, model.num_kv_blocks)
     let ckpt_bytes = info.checkpoint_bytes
-    let vision_cache_enabled = prefix_enabled && state_pool_ok && model.meta.vision.is_some()
+    let vision_cache_enabled = cfg.vision_caching && model.supports_images() && model.meta.vision.is_some()
     let max_vision_bytes = if vision_cache_enabled { DEFAULT_MAX_VISION_CACHE_BYTES } else { 0u64 }
     let total_vram = kv_l1_bytes + eff_gpu_ckpts.to_u64() * ckpt_bytes + max_vision_bytes
 
@@ -1603,7 +1603,7 @@ priv fn alloc_blocks_for_seq(
 priv fn apply_multimodal_plan(mut s: SeqState, matched_tokens: u64, mut cache: EngineCache) {
     s.skipped_mrope_delta = 0u32
     s.next_image_idx = 0u64
-    if !cache.prefix_enabled || s.images.is_empty() || (matched_tokens == 0u64 && !cache.vision_cache_enabled) {
+    if s.images.is_empty() || (matched_tokens == 0u64 && !cache.vision_cache_enabled) {
         return
     }
     ensure_media_spans(mut s)
@@ -2564,7 +2564,7 @@ priv fn want_chunk_anchor(s: SeqState, cache: EngineCache, pos: u64, last: u64) 
     if gap == 0u64 { return true }
     if pos - last < gap || s.prompt_len - pos < gap { return false }
     cache.policy.plan_prefill_capture_target(
-        pos, s.prompt_len, last, gap, s.prefix_hints.view_of(), s.fork_capture_target, bs,
+        pos, s.prompt_len, last, gap, s.prefix_hints.view_of(), s.fork_capture_target, bs, s.last_media_end.to_u64(),
     ).is_none()
 }
 
@@ -2591,6 +2591,7 @@ ensures { take => take <= max_take && (max_take == 0 || take > 0) } {
         s.prefix_hints.view_of(),
         policy_fork,
         bs,
+        s.last_media_end.to_u64(),
     )
     if exact_fork is .Some(ft) {
         let end_limit = start + capped
@@ -3327,6 +3328,8 @@ priv fn collect_and_observe(
     let id = ticket.submit_ns
     let start = if id > 0u64 { Notifier.schedule_now_ns() } else { 0u64 }
     let (work, us) = collect(model, Option<core.StepTicket>.Some(move ticket), mut out)?
+    let report = model.last_step_drafts()
+    if report.rounds > 0u32 { Notifier.report_drafts(report) }
     if id > 0u64 {
         let end = Notifier.schedule_now_ns()
         Notifier.log_timing("perfuse: collect id=$id start_ns=$start end_ns=$end gpu_us=$us")
@@ -3336,19 +3339,6 @@ priv fn collect_and_observe(
     if Notifier.timing_now_ns() > 0u64 {
         Notifier.log_timing("perfuse: step d=${work.decode} p=${work.prefill} us=$us dkv=${work.decode_kv} pkv=${work.prefill_kv()}")
     }
-}
-
-priv fn seq_matches_hint_boundary(s: SeqState, pos: u64, cache: EngineCache) -> bool {
-    let bs = cache.block_size.to_u64()
-    if pos < cache.policy.min_hint_tokens || pos <= s.cached_tokens {
-        return false
-    }
-    for h in s.prefix_hints {
-        if core.align_down_block(h, bs) == pos {
-            return true
-        }
-    }
-    false
 }
 
 priv fn drop_staged_publishes(
@@ -3393,8 +3383,13 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache, required_anchor
 
     if comp <= s.prompt_len && s.generated_count == 0u32 {
         let exact_fork = seq_exact_image_fork_target(s, cache)
+        let hint = cache.policy.plan_prefill_capture_target(
+            prev_comp, s.prompt_len, s.cached_tokens, comp - prev_comp, s.prefix_hints.view_of(), .None,
+            bs, s.last_media_end.to_u64(),
+        )
         if comp > std.num.max(published, eff_anchor) &&
-            (exact_fork == .Some(comp) || (need_anchor && seq_image_tail_boundary(s, s.cached_tokens, cache) == .Some(comp))) {
+            (exact_fork == .Some(comp) || hint == .Some(comp) ||
+                (need_anchor && seq_image_tail_boundary(s, s.cached_tokens, cache) == .Some(comp))) {
             return (comp, need_anchor, true)
         }
         // Publishing swaps duplicate pages for the cached KV. Only switch a recurrent
@@ -3404,7 +3399,7 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache, required_anchor
         }
         let eff_fork = if exact_fork.is_some() { exact_fork } else { s.fork_capture_target }
         if need_anchor && aligned_comp == comp && comp > eff_anchor {
-            if required_anchor || eff_fork == .Some(comp) || seq_matches_hint_boundary(s, comp, cache) {
+            if required_anchor || eff_fork == .Some(comp) {
                 return (comp, true, true)
             }
             if comp == s.prompt_len ||
@@ -4127,8 +4122,8 @@ priv fn seq_spec_draft_width(
 /// Pure per-sequence speculative eligibility check.
 /// Accepts both retired decoding sequences and sequences whose in-flight `pending`
 /// ticket carries a sampled token (re-checked after draining `pending`).
-priv fn spec_candidate(s: SeqState, capacity: u64) -> bool {
-    if s.adapter_id != 0u32 || is_cancelled(s.cancel) || s.pending_error.is_some() ||
+priv fn spec_candidate(s: SeqState, capacity: u64, spec: core.Speculation) -> bool {
+    if !spec.can_verify(s.adapter_id) || is_cancelled(s.cancel) || s.pending_error.is_some() ||
         s.media_pending || !s.pending_events.is_empty() ||
         s.pending_finish || s.resources_released {
         return false
@@ -4158,17 +4153,18 @@ priv fn select_speculative_members(
     cache: EngineCache,
     capacity: u64,
     cfg: Config,
+    spec: core.Speculation,
 ) -> Vec<u64> {
     if cfg.draft_steps == 0u32 || cfg.max_num_batched_tokens < 2u32 {
         return []
     }
-    let max_members = cfg.max_num_batched_tokens.to_u64() / 2u64
+    let max_members = std.num.min(spec.max_sequences.to_u64(), cfg.max_num_batched_tokens.to_u64() / 2u64)
     let members: Vec<u64> = []
     let zero_extra: Vec<u64> = []
     let total_min_extra = 0u64
     for i in 0u64..running.len() {
         let s = running[i]
-        if !s.gpu_idle() || !spec_candidate(s, capacity) { continue }
+        if !s.gpu_idle() || !spec_candidate(s, capacity, spec) { continue }
         let pos = s.num_computed.to_u64()
         if seq_spec_anchor_target(s, cache) is .Some(target) {
             if pos + 1u64 >= target { continue }
@@ -4204,7 +4200,7 @@ priv fn plan_speculative_widths(
     spec: core.Speculation,
 ) -> Vec<u32> {
     let b = members.len()
-    if b == 0u64 || cfg.draft_steps == 0u32 { return [] }
+    if b == 0u64 || b > spec.max_sequences.to_u64() || cfg.draft_steps == 0u32 { return [] }
     let per_seq_budget = cfg.max_num_batched_tokens.to_u64() / b
     // Keep at least one draft per lane when the runner limits verification work.
     if cfg.dynamic_draft && spec.ragged_verify_budget != 0u32 && b > spec.uniform_through.to_u64() {
@@ -4226,7 +4222,7 @@ priv fn plan_speculative_widths(
             return []
         }
         let s = running[idx]
-        if !s.gpu_idle() || !spec_candidate(s, capacity) {
+        if !s.gpu_idle() || !spec_candidate(s, capacity, spec) {
             return []
         }
         let pos = s.num_computed.to_u64()
@@ -4447,6 +4443,7 @@ priv fn run_speculative_round(
         }
         spec_batch.seqs.push(core.SpecSeq {
             seq_id: s.seq_id,
+            adapter_id: s.adapter_id,
             anchor: s.all_tokens[pos],
             kv_position: pos.to_u32(),
             rope_position: rope_pos,
@@ -4534,7 +4531,9 @@ priv fn run_speculative_round(
             if running[members[i]].pending_error.is_some() { continue }
             let cnt = out_counts[i]
             let acc = if cnt > 0u32 { cnt - 1u32 } else { 0u32 }
-            Notifier.draft_round(widths[i], acc)
+            Notifier.report_drafts(core.DraftReport {
+                rounds: 1u32, drafted: widths[i], accepted: acc, max_drafts: widths[i],
+            })
         }
     }
 
@@ -4853,7 +4852,7 @@ priv fn step_once(
 
     advance_vision(mut running, mut waiting, adm, capacity, mut cache, model)
     let had_pending = pending.is_some()
-    let work = next_work(running, mut waiting, adm, cache, capacity, had_pending)
+    let work = next_work(running, mut waiting, adm, cache, capacity, model.speculation, had_pending)
     let estimate = timing.at_context(work.decode_kv, work.prefill_kv)
     let cap = cfg.max_num_batched_tokens.to_u64()
     let step_budget = work_budget(work, estimate, cap)
@@ -4875,7 +4874,7 @@ priv fn step_once(
             // Wake HTTP reactor immediately so the first prefill token flushes while GPU runs round 1.
             if drained_woke || flushed { Notifier.wake() }
         }
-        let members = select_speculative_members(running, cache, capacity, cfg)
+        let members = select_speculative_members(running, cache, capacity, cfg, model.speculation)
         let widths = plan_speculative_widths(running, members.view_of(), cache, capacity, cfg, model.speculation)
         if !widths.is_empty() {
             let start = Notifier.schedule_now_ns()
@@ -4927,7 +4926,7 @@ priv fn step_once(
 
     // Path 2: Ordinary continuous batching step with 1-step CPU/GPU overlap.
     if had_pending && pending.is_none() {
-        work = next_work(running, mut waiting, adm, cache, capacity, false)
+        work = next_work(running, mut waiting, adm, cache, capacity, model.speculation, false)
         estimate = timing.at_context(work.decode_kv, work.prefill_kv)
         step_budget = work_budget(work, estimate, cap)
         wait_us = decode_wait_us(history)
@@ -5088,6 +5087,12 @@ pub fn PreparedEngine.prepare(
 
 pub fn PreparedEngine.is_healthy(p: PreparedEngine) -> bool needs { core.ModelRunner } {
     p.model.is_healthy()
+}
+
+/// Report the actual resources prepared by this runner, including fallback decisions.
+pub fn PreparedEngine.cache_settings(p: PreparedEngine) -> (bool, bool, u64) {
+    let c = p.cache
+    (c.prefix_enabled, c.vision_cache_enabled, c.radix.config.total_host_slots.to_u64() * c.block_size.to_u64())
 }
 
 pub fn PreparedEngine.close(move p: PreparedEngine) needs { core.ModelRunner } {

@@ -12,19 +12,19 @@ static_assert(candidates == 32 && beam <= 8 && depth+1 <= beam);
 
 constexpr int window = 256;
 constexpr int batch_limit(bool quantized) { return quantized ? 8 : speculative::max_batch; }
+constexpr int max_round_drafts = 3;
+constexpr int max_round_rows = (max_round_drafts+1)*speculative::max_batch;
 
 struct Shape {
     int batch, nodes, fan, levels;
-    // A single sequence can accept an entire page from a matching suffix.
-    __host__ __device__ constexpr int path_rows() const { return batch == 1 ? nodes : levels+1; }
+    // Managed rounds replay the previous accepted path even when the next draft is shorter.
+    int path_rows = batch == 1 ? nodes : levels+1;
 };
 
-// The target benefits from wider trees while projection time is dominated
-// by weight reads. Quantized verification reaches that limit earlier.
-constexpr Shape shape_for(int batch, bool quantized) {
+// Bound the number of candidate rows as the batch grows.
+constexpr Shape shape_for(int batch) {
     if (batch == 1) return {1, speculative::nodes, beam, depth};
     if (batch == 2) return {batch, 8, 4, 3};
-    if (!quantized && batch <= 8) return {batch, 8, 4, 4};
     if (batch <= 4) return {batch, 4, 2, 2};
     return {batch, 2, 1, 1};
 }
@@ -32,19 +32,20 @@ constexpr Shape shape_for(int batch, bool quantized) {
 static_assert([] {
     for (bool quantized : {false, true}) {
         for (int b = 1; b <= batch_limit(quantized); ++b) {
-            auto s = shape_for(b, quantized);
+            auto s = shape_for(b);
             if (s.nodes > speculative::nodes || s.fan > beam || s.levels > depth ||
                 s.nodes > 1+s.fan*s.levels || b*s.nodes > speculative::max_rows ||
-                b*s.path_rows() > speculative::max_rows || b*s.fan > speculative::max_rows) return false;
+                b*s.path_rows > speculative::max_rows || b*s.fan > speculative::max_rows) return false;
         }
     }
     return true;
 }(), "EAGLE3 tree exceeds its buffers");
 
 struct Inputs {
+    static constexpr int rows = std::max(speculative::max_rows, max_round_rows);
     uint32_t lengths[speculative::max_batch];
-    uint32_t positions[speculative::max_rows], tokens[speculative::max_rows];
-    int slots[speculative::max_rows];
+    uint32_t positions[rows], tokens[rows];
+    int slots[rows];
     attention::TreePath paths[speculative::max_rows];
 };
 
@@ -128,23 +129,23 @@ __global__ void accepted(State* states, Tree* trees, Inputs* inputs, StepMetadat
     int row = blockIdx.x, seq = row%shape.batch, step = row/shape.batch;
     auto* tree = trees+seq;
     // Left pad shorter accepted paths so the last row is always real.
-    int i = step + tree->count - shape.path_rows();
+    int i = step + tree->count - shape.path_rows;
     int src = tree->selected[max(0, i)];
     int n = 3*width/8;
     for (int j = threadIdx.x; j < n; j += blockDim.x) packed[row*n+j] = features[size_t(src)*n+j];
     if (threadIdx.x) return;
     int length = int(real.contexts[seq]-1-states[seq].prefix_start) + tree->pending;
-    int offset = step-shape.path_rows();
+    int offset = step-shape.path_rows;
     inputs->tokens[row] = tree->result[max(0, i)];
     inputs->positions[row] = min(max_pos-1, max(0, int(real.positions[seq])+tree->pending+offset));
     int slot = length+offset;
     if (shape.batch > 1) slot = seq*window + slot%window;
     inputs->slots[row] = i < 0 ? -1 : slot;
-    if (step == shape.path_rows()-1) {
+    if (step == shape.path_rows-1) {
         inputs->lengths[seq] = 1 + (shape.batch == 1 ? length : min(length, window));
         inputs->paths[seq].length = 0;
         states[seq].scores[0] = 0;
-        check.tokens[seq*shape.nodes] = tree->result[tree->count-1];
+        if (check.tokens) check.tokens[seq*shape.nodes] = tree->result[tree->count-1];
         tree->parent[0] = -1;
     }
 }
@@ -344,8 +345,8 @@ struct Model {
             plan(fc, speculative::chain-speculative::nodes);
             plan(qkv, speculative::chain-speculative::nodes);
         }
-        plan(fc, shape.path_rows()*shape.batch);
-        plan(qkv, shape.path_rows()*shape.batch);
+        plan(fc, shape.path_rows*shape.batch);
+        plan(qkv, shape.path_rows*shape.batch);
         plan(qkv, shape.fan*shape.batch);
         for (int rows : {shape.batch, shape.fan*shape.batch}) {
             plan(out, rows, true);
@@ -402,7 +403,7 @@ struct Model {
         auto* inputs = batch_inputs.as<Inputs>();
         int parents = level ? shape.fan : 1;
         int rows = parents*shape.batch;
-        int offset = level ? 0 : (shape.path_rows()-1)*shape.batch;
+        int offset = level ? 0 : (shape.path_rows-1)*shape.batch;
         auto* q = m.q_buf.template as<T>() + offset*heads*128;
         auto* hidden = m.hidden_buf.template as<T>() + offset*width;
         auto* normed = m.normed_buf.template as<T>();
@@ -431,7 +432,7 @@ struct Model {
         auto* s = state.as<State>();
         auto* in = batch_inputs.as<Inputs>();
         int width = m.cfg.hidden_size;
-        int rows = shape.path_rows()*shape.batch;
+        int rows = shape.path_rows*shape.batch;
         accepted<<<rows, 256, 0, m.stream>>>(s, tree, in, real, check, features.as<uint4>(),
                                              m.mlp_act_buf.template as<uint4>(), width, m.cfg.max_seq_len, shape);
         fc.project(m, rows, m.mlp_act_buf.template as<T>(), m.hidden_buf.template as<T>());
@@ -441,16 +442,20 @@ struct Model {
         predict<T>(m, 0, shape);
         rows = shape.fan*shape.batch;
         for (int level = 1; level < shape.levels; ++level) {
-            int offset = level == 1 ? (shape.path_rows()-1)*shape.batch : 0;
-            auto* parent = m.hidden_buf.template as<uint4>() + offset*width/8;
-            children<<<rows, 256, 0, m.stream>>>(s, tree, in, real, parent, m.normed_buf.template as<uint4>(),
+            int offset = level == 1 ? (shape.path_rows-1)*shape.batch : 0;
+            // A chain has one child per parent in the same order, so it can gather in place.
+            auto* hidden = m.hidden_buf.template as<uint4>();
+            auto* residual = shape.fan == 1 ? hidden : m.normed_buf.template as<uint4>();
+            children<<<rows, 256, 0, m.stream>>>(s, tree, in, real, hidden + offset*width/8, residual,
                                                  width, level, scratch, m.cfg.max_seq_len, shape);
-            check_cuda(cudaMemcpyAsync(m.hidden_buf.ptr, m.normed_buf.ptr, size_t(rows)*width*sizeof(T),
-                                       cudaMemcpyDeviceToDevice, m.stream), "gather EAGLE3 paths");
+            if (shape.fan > 1)
+                check_cuda(cudaMemcpyAsync(hidden, residual, size_t(rows)*width*sizeof(T),
+                                           cudaMemcpyDeviceToDevice, m.stream), "gather EAGLE3 paths");
             project_kv<T>(m, rows, in->tokens, in->positions, in->slots);
             predict<T>(m, level, shape);
         }
-        prune<<<shape.batch, candidates, 0, m.stream>>>(s, tree, check.tokens, shape);
+        // Managed chains consume State::tokens directly in packed sequence order.
+        if (check.tokens) prune<<<shape.batch, candidates, 0, m.stream>>>(s, tree, check.tokens, shape);
         check_cuda(cudaGetLastError(), "EAGLE3 proposal");
     }
 };

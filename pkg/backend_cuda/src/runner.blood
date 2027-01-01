@@ -28,7 +28,9 @@ shareable extern service CudaFfi {
     fn asr_cancel(handle: u64) -> i32 = "perfuse_cuda_asr_cancel"
     fn asr_destroy(handle: u64) = "perfuse_cuda_asr_destroy"
     fn create(config: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn fp8_prefix_stable(config: core.ModelConfig, block_size: u32) -> i32 = "perfuse_cuda_fp8_prefix_stable"
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
+    fn configure_eagle_rounds(handle: u64, mut max_sequences: u32) -> i32 = "perfuse_cuda_configure_eagle_rounds"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_fitq(handle: u64) -> i32 = "perfuse_cuda_configure_fitq"
@@ -124,6 +126,7 @@ shareable extern service CudaFfi {
         mut out_tokens: [u32],
     ) -> i32 = "perfuse_cuda_collect_step"
     fn last_step_gpu_us(handle: u64) -> u64 = "perfuse_cuda_last_step_gpu_us"
+    fn last_step_drafts(handle: u64, mut stats: core.DraftReport) = "perfuse_cuda_last_step_drafts"
     fn try_grouped_prefill(
         handle: u64,
         seq_id: u64,
@@ -340,6 +343,15 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         check_cuda_config(CudaFfi.configure_draft(handle, vocab_size))?
     }
 
+    fn configure_eagle_rounds(handle: u64) -> core.Speculation fails { core.EngineError } {
+        let max_sequences = 0u32
+        check_cuda_config(CudaFfi.configure_eagle_rounds(handle, mut max_sequences))?
+        core.Speculation {
+            max_drafts: 2u32, max_sequences, ragged_verify_budget: 32u32, supports_adapters: true,
+            inline_greedy: true, external_proposals: true,
+        }
+    }
+
     fn configure_qwen4_mtp_rounds(handle: u64, config: core.MtpConfig) fails { core.EngineError } {
         let size = config.ngram_size ?? 0xFFFFFFFFu32
         let blocks = config.vocab_blocks ?? 0xFFFFFFFFu32
@@ -399,12 +411,23 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
     fn destroy_model(handle: u64) { CudaFfi.destroy(handle) }
 }
 
+/// Use the same kernel capability for pre-load planning and custom page sizes.
+priv fn resolve_prefix_stability(mut meta: core.ModelMeta, block_size: u32) needs { CudaFfi } {
+    if meta.config.use_fp8 == 0u8 { return }
+    let spec = meta.arch_spec()
+    spec.prefix_stable = meta.qwen4.is_none() && CudaFfi.fp8_prefix_stable(meta.config, block_size) != 0i32
+    meta.architecture = .Some(move spec)
+}
+
 pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn inspect_model(dir: str, options: core.ModelOptions) -> core.ModelMeta fails { core.EngineError } {
-        core.inspect_model_meta(dir, options)?
+        let meta = core.inspect_model_meta(dir, options)?
+        resolve_prefix_stability(mut meta, core.KV_BLOCK_SIZE)
+        move meta
     }
 
     fn load_model(move meta: core.ModelMeta, request: core.LoadRequest) -> core.LoadedModel fails { core.EngineError } {
+        resolve_prefix_stability(mut meta, request.block_size)
         provide { QwenWeights } { core.load_qwen_model(move meta, request)? }
     }
 
@@ -469,6 +492,12 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
         check_cuda(CudaFfi.collect_step(handle, slot, mut out_tokens))?
+    }
+
+    fn last_step_drafts(handle: u64) -> core.DraftReport {
+        let stats = core.DraftReport {}
+        CudaFfi.last_step_drafts(handle, mut stats)
+        stats
     }
 
     fn last_step_gpu_us(handle: u64) -> u64 {

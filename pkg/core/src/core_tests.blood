@@ -419,7 +419,7 @@ priv fn test_qwen4_config() -> Qwen4Config {
     }
 }
 
-test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names" {
+test "kv cache dtype validates each architecture's head dimension and rejects unknown names" {
     assert KvCacheDType.parse("fp16")? == .Fp16
     assert KvCacheDType.parse("int4")? == .Int4
     assert (try KvCacheDType.parse("int8")).is_err()
@@ -443,6 +443,12 @@ test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names"
 
     let bad_dim_cfg = base_cfg
     bad_dim_cfg.head_dim = 128u32
+    let dense = ModelMeta {
+        config: bad_dim_cfg, kv_cache_dtype: .Int4, eos_token_ids: [1u32], bos_token_id: 1u32,
+    }
+    dense.validate_kv_cache_dtype()?
+    assert dense.arch_spec().kv_codec == .Int4
+    assert dense.resolve_gpu_kv_blocks(16385u32)? == TIERED_KV_AUTO_GPU_BLOCKS
     let q4_d128 = ModelMeta {
         qwen4: .Some(test_qwen4_config()), config: bad_dim_cfg, kv_cache_dtype: .Int4,
         eos_token_ids: [1u32], bos_token_id: 1u32,
@@ -467,7 +473,7 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
     assert q4_int4.resolve_gpu_kv_blocks(16385u32)? == TIERED_KV_AUTO_GPU_BLOCKS
     assert q4_int4.resolve_gpu_kv_blocks(65536u32)? == TIERED_KV_AUTO_GPU_BLOCKS
 
-    // Non-Qwen4 and FP16 Qwen4 remain non-tiered under auto even at 65,536 blocks.
+    // FP16 remains non-tiered under auto even at 65,536 blocks.
     let q4_fp16 = ModelMeta {
         qwen4: .Some(test_qwen4_config()), config: base_cfg, kv_cache_dtype: .Fp16,
         eos_token_ids: [1u32], bos_token_id: 1u32,
@@ -795,7 +801,7 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     assert s_dense == dense.arch_spec()
     assert s_dense.kv_codec == .Fp16
     assert s_dense.state_mode == .PureKv && s_dense.tail_context_tokens == 0u64
-    assert !s_dense.supports_int4_kv && !s_dense.supports_tiered_kv
+    assert s_dense.supports_int4_kv && s_dense.supports_tiered_kv
     assert !s_dense.supports_int8_prefill && !s_dense.supports_weight_offload
     assert s_dense.speculative == .None && !s_dense.has_aux_weights && !s_dense.has_vision
     let p_dense = PrefixCachePolicy.from_arch_spec(s_dense, 4194304u64)
@@ -1209,7 +1215,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     assert p_huge.host_l2_tokens == 65536u64 && p_huge.total_kv_tokens == max_active_tok + 65536u64
     assert_plan_compatible(q4_huge_pos, p_huge)?
 
-    // 12. Online FP8 disables effective prefix caching so host_l2_tokens is 0 and total_kv_tokens matches active GPU.
+    // 12. Quantization precision alone cannot authorize reuse. A certified row-wise backend can.
     let fp8_cfg = q3_cfg
     fp8_cfg.use_fp8 = 1u8
     let q3_fp8 = ModelMeta {
@@ -1228,6 +1234,15 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     assert p_fp8.active_kv_blocks == 2048u32 && p_fp8.gpu_kv_blocks_arg == 0u32
     assert p_fp8.host_l2_tokens == 0u64 && p_fp8.total_kv_tokens == 32768u64
     assert_plan_compatible(q3_fp8, p_fp8)?
+    let certified = q3_fp8.arch_spec()
+    certified.prefix_stable = true
+    q3_fp8.architecture = .Some(move certified)
+    let p_stable = q3_fp8.resolve_kv_pool_plan(KvPoolRequest {
+        kv_cache_tokens: 1048576u64, gpu_kv_tokens: 32768u64,
+    })?
+    assert p_stable.active_kv_blocks == p_fp8.active_kv_blocks
+    assert p_stable.host_l2_tokens == 1015808u64 && p_stable.total_kv_tokens == 1048576u64
+    assert_plan_compatible(q3_fp8, p_stable)?
 
     // 13. Malformed quantization_config on Qwen4 must fast-fail in resolve_kv_pool_plan.
     for bad_qcfg in ["{}", r#"{"quant_method":123}"#] {
@@ -1543,8 +1558,18 @@ priv layer DFlash2CoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<DFlash2Co
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         88u64
     }
+    fn load_lora(
+        _handle: u64, _adapter_id: u32, _name: [u8], _data: [u8],
+        _rows: u32, _cols: u32, _dtype: DType, _scale: f32,
+    ) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.events.push("load_lora") })
+    }
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("configure_eagle3") })
+    }
+    fn configure_eagle_rounds(_handle: u64) -> Speculation {
+        std.sync.Shared.with_mutex(st, { mut s => s.events.push("eagle_rounds") })
+        Speculation { max_drafts: 1u32, max_sequences: 32u32, supports_adapters: true, inline_greedy: true }
     }
     fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("configure_mtp") })
@@ -1710,13 +1735,62 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, eagle_dir.path())?
         defer LoadedModel.close(move m_eagle)
-        assert !m_eagle.speculative_rounds()
+        assert m_eagle.speculative_rounds() && m_eagle.speculation.inline_greedy
         std.sync.Shared.with_mutex(st, { s =>
             assert s.events.contains("configure_eagle3")
             assert !s.events.contains("configure_dflash2")
             assert s.target_weights.contains("draft.fc.weight")
             assert s.target_weights.contains("model.layers.0.weight")
         })
+
+        // 5. Qwen3-VL BF16 and FP8 multi-LoRA load with EAGLE3 dir; reject ngram/FP8+ngram/DFlash2/Qwen4+EAGLE3.
+        let lora_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move lora_dir)
+        std.sys.write_text(lora_dir.join("adapter_config.json")?, r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"bias":"none"}"#)?
+        let lhdr = r#"{"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#
+        let lraw = std.bytes.Bytes.new()
+        lraw.push_u64_le(lhdr.len())
+        lraw.push_str(lhdr)
+        lraw.push_u64_le(0u64)
+        std.sys.Fs.write(lora_dir.join("adapter_model.safetensors")?, std.bytes.Bytes.into_vec(move lraw))?
+        let lmods: Vec<LoraModule> = [LoraModule { name: "a", path: lora_dir.path() }]
+
+        for fp8 in [false, true] {
+            std.sync.Shared.with_mutex(st, { mut s => s.events.clear(); s.target_weights.clear() })
+            let meta = inspect_model_meta(vl_dir.path(), ModelOptions { use_fp8: fp8 })?
+            meta.lora_modules = lmods.clone()
+            let m = LoadedModel.from_meta(move meta, vl_dir.path(), 64u32, 8u32, 16u32, eagle_dir.path(),
+                if fp8 { .Int4 } else { .Fp16 })?
+            assert m.speculative_rounds() && m.speculation.can_verify(1u32) && m.meta.lora_modules.len() == 1u64
+            LoadedModel.close(move m)
+            std.sync.Shared.with_mutex(st, { s =>
+                assert s.events == ["init", "load_lora", "configure_eagle3", "eagle_rounds", "load_weight", "load_weight", "finalize"]
+                assert s.target_weights == ["draft.fc.weight", "model.layers.0.weight"]
+            })
+
+            let m_ng = inspect_model_meta(vl_dir.path(), ModelOptions { use_fp8: fp8 })?
+            m_ng.lora_modules = lmods.clone()
+            assert_load_invalid_config(try LoadedModel.from_meta(move m_ng, vl_dir.path(), 64u32, 8u32, 16u32, "ngram"))
+            let m_df_bad = inspect_model_meta(vl_dir.path(), ModelOptions { use_fp8: fp8 })?
+            m_df_bad.lora_modules = lmods.clone()
+            assert_load_invalid_config(try LoadedModel.from_meta(move m_df_bad, vl_dir.path(), 64u32, 8u32, 16u32, draft_dir.path()))
+        }
+        assert_load_invalid_config(try LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, ModelOptions { use_fp8: true }, "ngram"))
+        assert_load_invalid_config(try LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "ngram"))
+        let q4_vis = inspect_model_meta(target_dir.path(), ModelOptions {})?
+        q4_vis.vision = inspect_model_meta(vl_dir.path(), ModelOptions {})?.vision
+        assert_load_invalid_config(try LoadedModel.from_meta(move q4_vis, target_dir.path(), 64u32, 8u32, 16u32, eagle_dir.path()))
+    }
+}
+
+priv fn assert_load_invalid_config(move res: Result<LoadedModel, EngineError>) needs { ModelRunner } {
+    match move res {
+        .Ok(m) => {
+            LoadedModel.close(move m)
+            assert false
+        }
+        .Err(.InvalidConfig { .. }) => ()
+        .Err(_) => assert false
     }
 }
 

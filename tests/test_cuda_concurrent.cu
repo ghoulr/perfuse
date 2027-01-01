@@ -33,14 +33,39 @@ Build & run:
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <new>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+extern "C" int32_t perfuse_cuda_qwen4_test_copy_logits(uint64_t, uint16_t*, size_t);
+
+// Observe actual graph launches without adding counters to the inference path.
+struct GraphTrace {
+    std::unordered_map<cudaGraphExec_t, cudaGraph_t> captures;
+    cudaGraphExec_t launched = nullptr;
+};
+static thread_local GraphTrace* trace = nullptr;
+
+extern "C" cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long flags) {
+    const auto rc = cudaGraphInstantiateWithFlags(exec, graph, flags);
+    if (trace && rc == cudaSuccess) trace->captures[*exec] = graph;
+    return rc;
+}
+
+extern "C" cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream) {
+    static auto launch = reinterpret_cast<decltype(&cudaGraphLaunch)>(dlsym(RTLD_NEXT, "cudaGraphLaunch"));
+    const auto rc = launch(exec, stream);
+    if (trace && rc == cudaSuccess) trace->launched = exec;
+    return rc;
+}
 
 namespace {
 
@@ -134,6 +159,151 @@ PerfuseCudaSamplingParams greedy_sampling(bool with_penalties = false) {
         p.repetition_penalty = 1.0f;
     }
     return p;
+}
+
+void load_qwen3_weights(uint64_t handle, const PerfuseCudaModelConfig& cfg, bool exl3, bool lora) {
+    std::mt19937 rng(345);
+    std::normal_distribution<float> norm(0.f, 0.07f);
+    auto weight = [&](const std::string& name, std::vector<int64_t> shape) {
+        const size_t n = std::accumulate(shape.begin(), shape.end(), size_t{1}, std::multiplies<>());
+        std::vector<float> data(n);
+        for (float& x : data) x = (shape.size() == 1 ? 1.f : 0.f) + norm(rng);
+        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+            2, shape.data(), shape.size(), reinterpret_cast<const uint8_t*>(data.data()), n * sizeof(float)), name);
+    };
+    auto projection = [&](const std::string& name, int64_t in, int64_t out) {
+        if (exl3) load_synthetic_exl3_weight(handle, rng, name, in, out);
+        else weight(name + ".weight", {out, in});
+    };
+    const int64_t H = cfg.hidden_size, I = cfg.intermediate_size, D = cfg.head_dim;
+    const std::string p = "model.layers.0.";
+    weight("model.embed_tokens.weight", {cfg.vocab_size, H});
+    weight("model.norm.weight", {H});
+    weight(p + "input_layernorm.weight", {H});
+    weight(p + "post_attention_layernorm.weight", {H});
+    weight(p + "self_attn.q_norm.weight", {D});
+    weight(p + "self_attn.k_norm.weight", {D});
+    projection(p + "self_attn.q_proj", H, cfg.num_attention_heads * D);
+    projection(p + "self_attn.k_proj", H, cfg.num_key_value_heads * D);
+    projection(p + "self_attn.v_proj", H, cfg.num_key_value_heads * D);
+    projection(p + "self_attn.o_proj", cfg.num_attention_heads * D, H);
+    projection(p + "mlp.gate_proj", H, I);
+    projection(p + "mlp.up_proj", H, I);
+    projection(p + "mlp.down_proj", I, H);
+    projection("lm_head", H, cfg.vocab_size);
+    if (!lora) return;
+    for (uint32_t id : {1u, 2u}) {
+        auto factor = [&](const std::string& suffix, int rows, int cols) {
+            const std::string name = p + "mlp.down_proj.lora_" + suffix + ".weight";
+            std::vector<float> data(rows * cols);
+            for (auto& x : data) x = norm(rng);
+            require_api(perfuse_cuda_load_lora(handle, id, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+                reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(float), rows, cols, 2, 8.f), name);
+        };
+        factor("A", id * 4, I);
+        factor("B", H, id * 4);
+    }
+}
+
+enum class Qwen3Weights { BF16, FP8, EXL3 };
+
+void test_qwen3_decode_graphs(Qwen3Weights weights, bool lora = false) {
+    const bool fp8 = weights == Qwen3Weights::FP8;
+    const bool exl3 = weights == Qwen3Weights::EXL3;
+    const auto tag = std::string(exl3 ? "EXL3" : fp8 ? "FP8" : "BF16") + (lora ? "+LoRA" : "");
+    constexpr int V = 256, B = 3, steps = 5;
+    PerfuseCudaModelConfig cfg{V, 256, 512, 1, 2, 1, 128, 64, 1e-6f, 100000.f, 0, 0, fp8, 0};
+    uint64_t handle = 0;
+    require_api(perfuse_cuda_create(&cfg, &handle), "Qwen3 create");
+    GraphTrace graphs;
+    struct Guard {
+        uint64_t handle;
+        ~Guard() { trace = nullptr; perfuse_cuda_destroy(handle); }
+    } guard{handle};
+    if (exl3) require_api(perfuse_cuda_configure_exl3(handle), "Qwen3 EXL3");
+    load_qwen3_weights(handle, cfg, exl3, lora);
+    trace = &graphs;
+    require_api(perfuse_cuda_finalize(handle, 16, 16), "Qwen3 finalize");
+    const auto prewarmed = graphs.captures.size();
+    cudaGraphExec_t deferred = nullptr, ordinary = nullptr;
+
+    // Rotate the sequences and adapters each step. Compare explicit inputs in eager
+    // mode with two in-flight graph submissions linked by the GPU token relay.
+    std::vector<std::vector<uint32_t>> expected(steps, std::vector<uint32_t>(B));
+    std::vector<uint16_t> reference[steps];
+    for (bool eager : {true, false}) {
+        uint32_t tickets[steps]{};
+        const uint32_t stride = eager ? cfg.max_seq_len / 16 + 1 : 1;
+        std::vector<int32_t> tables(B * stride);
+        auto collect = [&](int step) {
+            std::vector<uint32_t> out(B);
+            require_api(perfuse_cuda_collect_step(handle, tickets[step], out.data(), B), tag + " collect");
+            if (eager) expected[step] = out;
+            else require(out == expected[step], tag + " relay mismatch at step " + std::to_string(step));
+        };
+        for (uint32_t t = 0; t < expected.size(); ++t) {
+            const bool mask = t == 0 || t == 2 || t == 4;
+            const bool penalty = t == 1 || t == 2;
+            const bool prefill_tail = t == 4 && weights == Qwen3Weights::BF16;
+            const bool relay = !eager && t > 0;
+            const int masked_row = t % B;
+            uint32_t input[B]{}, ids[B], pos[B], ctx[B], starts[] = {0, 1, 2, 3};
+            int32_t slots[B], prev[] = {1, 2, 0}, offsets[] = {-1, -1, -1};
+            uint64_t seq[B];
+            PerfuseCudaSamplingParams params[B];
+            for (int i = 0; i < B; ++i) {
+                ids[i] = (i + t) % B;
+                seq[i] = ids[i] + 1;
+                tables[i * stride] = ids[i];
+                slots[i] = ids[i] * 16 + t;
+                pos[i] = t;
+                ctx[i] = t + 1;
+                if (prefill_tail && i == masked_row) prev[i] = -1;
+                if (!t || prev[i] < 0) input[i] = 7;
+                else if (eager) input[i] = expected[t-1][prev[i]];
+                params[i] = greedy_sampling(penalty && ids[i] == 0);
+            }
+            const uint32_t forced = 37 + 41 * t;
+            uint32_t words[V / 32]{};
+            words[forced / 32] = 1u << (forced % 32);
+            offsets[masked_row] = 0;
+            graphs.launched = nullptr;
+            require_api(perfuse_cuda_submit_batch(handle, input, B, relay ? prev : nullptr, relay ? B : 0,
+                pos, B, slots, B, starts, B+1, ctx, B, seq, B, tables.data(), tables.size(), stride,
+                starts, B, seq, B, params, B, nullptr, 0, mask ? words : nullptr, mask ? V/32 : 0,
+                mask ? V/32 : 0, mask ? offsets : nullptr, mask ? B : 0, prefill_tail,
+                lora ? ids : nullptr, lora ? B : 0, 0, &tickets[t]), tag + " submit");
+            // A one-row cached suffix uses the same reduction and the same graph.
+            if (eager) {
+                require(!graphs.launched, tag + " padded eager layout launched a decode graph");
+            } else {
+                if (!t) deferred = graphs.launched;
+                if (!mask && !penalty) ordinary = graphs.launched;
+                require(graphs.launched && graphs.launched == (mask || penalty ? deferred : ordinary),
+                        tag + " decode graph was not replayed");
+                require(graphs.captures.size() == prewarmed + 1, tag + " expected one new logits-only graph");
+            }
+            if (eager) {
+                collect(t);
+                if (mask) require(expected[t][masked_row] == forced, tag + " forced token mismatch");
+            } else if (t) collect(t - 1);
+            if (penalty || prefill_tail) {
+                std::vector<uint16_t> logits(B * V);
+                require_api(perfuse_cuda_qwen4_test_copy_logits(handle, logits.data(), logits.size()), "Qwen3 logits");
+                if (eager) reference[t] = logits;
+                else require(logits == reference[t], tag + " deferred logits differ from eager");
+            }
+        }
+        if (!eager) collect(expected.size() - 1);
+        for (int id = 1; id <= B; ++id) perfuse_cuda_release_seq(handle, id);
+    }
+    auto nodes = [&](cudaGraphExec_t exec) {
+        size_t count = 0;
+        check_cuda(cudaGraphGetNodes(graphs.captures.at(exec), nullptr, &count), "decode graph nodes");
+        return count;
+    };
+    require(nodes(deferred) + 1 == nodes(ordinary), tag + " deferred graph must omit the sampler");
+    std::printf("[PASS] Qwen3 %s logits-only capture, mask/penalty replay, mixed rows and relay vs eager\n", tag.c_str());
 }
 
 struct StepResult {
@@ -1928,9 +2098,11 @@ void test_exl3_v3_bitrates() {
 int main(int argc, char** argv) {
     try {
         bool only_trim = false;
+        bool only_qwen3 = false;
         bool run_bench = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--only-trim") == 0) only_trim = true;
+            if (std::strcmp(argv[i], "--only-qwen3") == 0) only_qwen3 = true;
             if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
         }
         size_t free_b = 0, total_b = 0;
@@ -1944,6 +2116,17 @@ int main(int argc, char** argv) {
             std::printf("\nWORKING POOL TRIM TEST PASSED!\n");
             return 0;
         }
+
+        test_qwen3_decode_graphs(Qwen3Weights::BF16);
+        test_qwen3_decode_graphs(Qwen3Weights::BF16, true);
+        cudaDeviceProp prop{};
+        check_cuda(cudaGetDeviceProperties(&prop, 0), "GPU capabilities");
+        if (prop.major * 10 + prop.minor >= 89) {
+            test_qwen3_decode_graphs(Qwen3Weights::FP8);
+            test_qwen3_decode_graphs(Qwen3Weights::FP8, true);
+        }
+        test_qwen3_decode_graphs(Qwen3Weights::EXL3);
+        if (only_qwen3) return 0;
 
         test_decode_graphs_bit_exact();
         test_decode_graphs_h2048_geometry();

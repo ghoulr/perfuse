@@ -131,12 +131,17 @@ typedef struct PerfuseCudaSamplingParams {
 
 uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap);
 
+// Shape check for online FP8 prefix reuse. Does not initialize CUDA.
+int32_t perfuse_cuda_fp8_prefix_stable(const PerfuseCudaModelConfig* cfg, uint32_t block_size);
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle);
 
 #define PERFUSE_CUDA_KV_CACHE_FP16 0u
 #define PERFUSE_CUDA_KV_CACHE_INT4 1u
 
 int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
+// Opt into explicit rounds after configuring a dense EAGLE3 model.
+// Ordinary greedy steps retain the tree graph. Drain all tickets before switching.
+int32_t perfuse_cuda_configure_eagle_rounds(uint64_t handle, uint32_t* max_sequences);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
@@ -182,9 +187,9 @@ int32_t perfuse_cuda_load_dflash2_weight(
     size_t data_len
 );
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
-/* Optional GPU hot-block budget for Qwen4 INT4 tiered KV cache.
+/* Optional GPU hot-block budget for INT4 tiered KV cache.
  * 0 = auto (non-tiered up to 16,384 blocks; auto-tiered with 4,096 GPU hot blocks above 16,384).
- * Explicit N > 0 requires Qwen4 INT4 KV and 1024 <= N <= num_kv_blocks. */
+ * Explicit N > 0 requires INT4 KV and 1024 <= N <= num_kv_blocks. */
 int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_blocks);
 int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_ids_ptr, size_t eos_ids_len);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
@@ -319,6 +324,11 @@ int32_t perfuse_cuda_collect_step(
 
 uint64_t perfuse_cuda_last_step_gpu_us(uint64_t handle);
 
+typedef struct {
+    uint32_t rounds, drafted, accepted, max_drafts;
+} PerfuseCudaDraftStats;
+void perfuse_cuda_last_step_drafts(uint64_t handle, PerfuseCudaDraftStats* stats);
+
 int32_t perfuse_cuda_execute_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr,
@@ -451,8 +461,8 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
  * lossless rejection sampling T > 0, post-vision pure-text decode via explicit rope_position,
  * and caller-supplied parallel block proposals for DFlash2).
  *
- * When num_seqs == 1 and proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO, automatically uses
- * the pure CUDA Graph fast path.
+ * Dense EAGLE3 accepts 1..32 sequences with 1..3 AUTO or BLOCK drafts per sequence.
+ * Qwen4 may select the single-sequence CUDA Graph fast path for AUTO.
  */
 #define PERFUSE_CUDA_SPEC_PROPOSER_AUTO  0u
 #define PERFUSE_CUDA_SPEC_PROPOSER_MTP   1u
@@ -469,6 +479,11 @@ typedef struct PerfuseCudaSpecSeq {
     uint32_t block_count;
     uint32_t proposal_offset;
     PerfuseCudaSamplingParams sampling;
+#ifdef __cplusplus
+    uint32_t adapter_id = 0;
+#else
+    uint32_t adapter_id;
+#endif
 } PerfuseCudaSpecSeq;
 
 int32_t perfuse_cuda_submit_speculative_round(

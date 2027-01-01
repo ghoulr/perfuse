@@ -675,20 +675,23 @@ priv fn load_draft_dir(
     dir: str,
     target: ModelMeta,
     mtp_config: MtpConfig,
-) -> u32 needs { std.sys.Fs, QwenLoader } fails { EngineError } {
+) -> (Speculation, str) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let path = std.path.join(dir, "config.json")
     let text = read_json(path)?
     if parse_is_dflash2(text, path)? {
         let df_cfg = parse_dflash2_config(text, path, target)?
         QwenLoader.configure_dflash2(handle, df_cfg, mtp_config)?
         load_weights_dir(handle, dir, .DFlash2)?
-        return df_cfg.block_size - 1u32
+        return (qwen_speculation(false, df_cfg.block_size - 1u32, mtp_config), "spec=dflash2(block=${df_cfg.block_size})")
     }
-    if target.vision.is_none() {
+    if target.vision.is_none() || target.qwen4.is_some() {
         fail EngineError.InvalidConfig { msg: "EAGLE3 requires a Qwen3-VL target" }
     }
     let vocab = eagle_vocab(text, target.config)?
     QwenLoader.configure_draft(handle, vocab)?
+    let rounds = if parse_quantization_config(target.quantization_config)? is .None {
+        QwenLoader.configure_eagle_rounds(handle)?
+    } else { Speculation {} }
     let file = SafetensorsFile.open(std.path.join(dir, "model.safetensors"))?
     defer SafetensorsFile.close(move file)
     for entry in file.tensors {
@@ -696,7 +699,8 @@ priv fn load_draft_dir(
         let name = "draft.${entry.name}"
         QwenLoader.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
     }
-    0u32
+    let label = if rounds.max_drafts > 0u32 { "spec=eagle3(rounds=${rounds.max_drafts})" } else { "spec=eagle3(inline)" }
+    (rounds, label)
 }
 
 priv fn vision_config(

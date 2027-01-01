@@ -42,11 +42,15 @@ extern "C" cudaError_t CUDARTAPI cudaMemGetInfo(size_t* available, size_t* total
     return status;
 }
 
-// Fail one selected graph instantiation without exhausting the device.
+// Fail one selected graph instantiation without exhausting the device, and count
+// successful graph instantiations for replay checks.
 static thread_local int graph_oom_countdown = 0;
+static thread_local uint64_t graph_instantiate_count = 0;
 extern "C" cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long flags) {
     if (graph_oom_countdown > 0 && --graph_oom_countdown == 0) return cudaErrorMemoryAllocation;
-    return cudaGraphInstantiateWithFlags(exec, graph, flags);
+    const cudaError_t rc = cudaGraphInstantiateWithFlags(exec, graph, flags);
+    if (rc == cudaSuccess) ++graph_instantiate_count;
+    return rc;
 }
 
 // Fail one selected device allocation without exhausting the device, and optionally
@@ -2755,16 +2759,205 @@ void test_c1_c2_i4_regressions() {
 }
 
 // ============================================================================
+// Shared Dense Qwen3 / Qwen3-VL Fixture Helpers & Test 9
+// ============================================================================
+static bool gpu_supports_fp8() {
+    int dev = 0, major = 0, minor = 0;
+    check_cuda(cudaGetDevice(&dev), "fp8 test device");
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "fp8 test cc major");
+    check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "fp8 test cc minor");
+    return major > 8 || (major == 8 && minor >= 9);
+}
+
+static void load_dense_bf16(uint64_t handle, const std::string& name, std::initializer_list<int64_t> shape,
+                            std::mt19937& rng, std::normal_distribution<float>& norm, float bias = 0.0f) {
+    std::vector<int64_t> sh(shape);
+    int64_t n = 1;
+    for (int64_t d : sh) n *= d;
+    std::vector<uint16_t> data(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        data[i] = perfuse_test::bf16_to_bits(__float2bfloat16(bias + norm(rng)));
+    }
+    require_api(perfuse_cuda_load_weight(
+        handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+        0u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
+        "dense load " + name);
+}
+
+static void load_dense_qwen3_layers(uint64_t handle, const PerfuseCudaModelConfig& cfg,
+                                    std::mt19937& rng, std::normal_distribution<float>& norm) {
+    const int64_t H = cfg.hidden_size, I = cfg.intermediate_size, D = cfg.head_dim;
+    const int64_t Q = static_cast<int64_t>(cfg.num_attention_heads) * D;
+    const int64_t KV = static_cast<int64_t>(cfg.num_key_value_heads) * D;
+    load_dense_bf16(handle, "model.norm.weight", {H}, rng, norm, 1.0f);
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        std::string p = "model.layers." + std::to_string(l) + ".";
+        load_dense_bf16(handle, p + "input_layernorm.weight", {H}, rng, norm, 1.0f);
+        load_dense_bf16(handle, p + "post_attention_layernorm.weight", {H}, rng, norm, 1.0f);
+        load_dense_bf16(handle, p + "self_attn.q_norm.weight", {D}, rng, norm, 1.0f);
+        load_dense_bf16(handle, p + "self_attn.k_norm.weight", {D}, rng, norm, 1.0f);
+        load_dense_bf16(handle, p + "self_attn.q_proj.weight", {Q, H}, rng, norm);
+        load_dense_bf16(handle, p + "self_attn.k_proj.weight", {KV, H}, rng, norm);
+        load_dense_bf16(handle, p + "self_attn.v_proj.weight", {KV, H}, rng, norm);
+        load_dense_bf16(handle, p + "self_attn.o_proj.weight", {H, Q}, rng, norm);
+        load_dense_bf16(handle, p + "mlp.gate_proj.weight", {I, H}, rng, norm);
+        load_dense_bf16(handle, p + "mlp.up_proj.weight", {I, H}, rng, norm);
+        load_dense_bf16(handle, p + "mlp.down_proj.weight", {H, I}, rng, norm);
+    }
+}
+
+static void load_dense_qwen3_lora(uint64_t handle, const PerfuseCudaModelConfig& cfg,
+                                  const std::vector<uint32_t>& layers, std::mt19937& rng,
+                                  std::normal_distribution<float>& norm, bool include_o_proj = false) {
+    const uint32_t H = cfg.hidden_size, I = cfg.intermediate_size, D = cfg.head_dim;
+    const uint32_t Q = cfg.num_attention_heads * D, KV = cfg.num_key_value_heads * D;
+    for (uint32_t id : {1u, 2u}) {
+        for (uint32_t l : layers) {
+            auto factor = [&](const std::string& suffix, uint32_t rows, uint32_t cols) {
+                std::string name = "model.language_model.layers." + std::to_string(l) + "." + suffix + ".weight";
+                std::vector<float> data(static_cast<size_t>(rows) * cols);
+                for (auto& x : data) x = norm(rng);
+                require_api(perfuse_cuda_load_lora(handle, id, reinterpret_cast<const uint8_t*>(name.data()),
+                    name.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(float),
+                    rows, cols, 2, 8.f), "dense LoRA factor");
+            };
+            auto pair = [&](const std::string& name, uint32_t in, uint32_t out) {
+                factor(name + ".lora_A", id * 4, in);
+                factor(name + ".lora_B", out, id * 4);
+            };
+            pair("mlp.down_proj", I, H);
+            if (D == 128) {
+                pair("self_attn.q_proj", H, Q);
+                if (id == 2) pair("self_attn.k_proj", H, KV);
+                pair("self_attn.v_proj", H, KV);
+                if (include_o_proj) pair("self_attn.o_proj", Q, H);
+                pair("mlp.gate_proj", H, I);
+                pair("mlp.up_proj", H, I);
+            }
+        }
+    }
+}
+
+// Compare both attention paths and the physical KV pool across codecs and placements.
+void test_dense_int4_kv() {
+    constexpr uint32_t blocks = 2053, hot = 1024;
+    PerfuseCudaModelConfig cfg{};
+    cfg.vocab_size = 256;
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 384;
+    cfg.num_hidden_layers = 1;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.max_seq_len = (hot + 2) * 16;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 1000000.f;
+    cfg.tie_word_embeddings = 1;
+
+    auto run = [&](bool int4, bool tiered) {
+        uint64_t model;
+        require_api(perfuse_cuda_create(&cfg, &model), "create dense KV model");
+        struct Guard {
+            uint64_t model;
+            ~Guard() { perfuse_cuda_destroy(model); }
+        } guard{model};
+        if (int4) require_api(perfuse_cuda_configure_kv_cache_dtype(model, PERFUSE_CUDA_KV_CACHE_INT4), "INT4 KV");
+        if (tiered) require_api(perfuse_cuda_configure_gpu_kv_blocks(model, hot), "dense hot KV");
+        std::mt19937 rng(1709);
+        std::normal_distribution<float> norm(0.f, 0.055f);
+        load_dense_bf16(model, "model.embed_tokens.weight", {cfg.vocab_size, cfg.hidden_size}, rng, norm);
+        load_dense_qwen3_layers(model, cfg, rng, norm);
+        malloc_watch_hits = 0;
+        malloc_watch_bytes = size_t(blocks) * 16 * cfg.num_key_value_heads * (tiered ? 72 : 256);
+        require_api(perfuse_cuda_finalize(model, blocks, 16), "finalize dense KV model");
+        malloc_watch_bytes = 0;
+        require(malloc_watch_hits == (int4 ? 0 : 2), "unexpected full-size KV allocation");
+        require_api(perfuse_cuda_state_pool_configure(model, 64, 0, 0), "dense KV host capacity");
+        PerfuseCudaStatePoolInfo info{};
+        require_api(perfuse_cuda_state_pool_info(model, &info), "dense KV pool info");
+        const size_t bytes = 2 * 16 * cfg.num_key_value_heads * (int4 ? 72 : 256);
+        require(info.kv_page_bytes_host == bytes, "incorrect dense migration geometry");
+        require(tiered ? info.kv_page_bytes_gpu < bytes * 3 / 4 : info.kv_page_bytes_gpu == bytes,
+                "incorrect dense GPU footprint");
+
+        auto step = [&](const std::vector<int32_t>& table, uint32_t start, uint32_t count, uint32_t salt = 0) {
+            std::vector<uint32_t> tokens(count), pos(count);
+            std::vector<int32_t> slots(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                pos[i] = start + i;
+                tokens[i] = (pos[i] * 73 + salt) % cfg.vocab_size;
+                slots[i] = table[pos[i] / 16] * 16 + pos[i] % 16;
+            }
+            uint32_t starts[] = {0, count}, ctx = start + count, index = count - 1, ticket, tok;
+            uint64_t id = 1;
+            require_api(perfuse_cuda_submit_batch(
+                model, tokens.data(), count, nullptr, 0, pos.data(), count, slots.data(), count,
+                starts, 2, &ctx, 1, &id, 1, table.data(), table.size(), table.size(),
+                &index, 1, &id, 1, &kGreedyParams, 1, nullptr, 0, nullptr, 0, 0, nullptr, 0,
+                count > 1, nullptr, 0, 0, &ticket), "dense KV step");
+            require_api(perfuse_cuda_collect_step(model, ticket, &tok, 1), "dense KV collect");
+            std::vector<uint16_t> result(cfg.vocab_size);
+            require_api(perfuse_cuda_qwen4_test_copy_logits(model, result.data(), result.size()), "dense KV logits");
+            return result;
+        };
+
+        const std::vector<int32_t> src = {2049, 2046, 2052, 2050, 2048};
+        auto prefill = step(src, 0, 75);
+        auto decode = step(src, 64, 1);
+        const uint32_t pages[] = {2049, 2046, 2052, 2050}, host[] = {0, 1, 2, 3}, dest[] = {2, 5, 0, 3};
+        const std::vector<int32_t> dst = {2, 5, 0, 3, 4};
+        uint64_t generations[4], op;
+        require_api(perfuse_cuda_kv_offload_async(model, pages, 4, host, 4, generations, 4, &op), "dense KV offload");
+        require(perfuse_cuda_kv_transfer_sync(model, op) == 1, "dense KV offload sync");
+        for (bool reload : {false, true}) {
+            step(dst, 0, 64, 37);
+            require(step(dst, 64, 1) != decode, "dense prefix must influence decode");
+            if (reload) {
+                require_api(perfuse_cuda_kv_load_async(model, host, 4, generations, 4, dest, 4, &op), "dense KV reload");
+                require(perfuse_cuda_kv_transfer_sync(model, op) == 1, "dense KV reload sync");
+            } else {
+                require_api(perfuse_cuda_kv_copy_blocks(model, pages, 4, dest, 4), "dense KV CoW");
+            }
+            require(step(dst, 64, 1) == decode, "stale dense KV after page replacement");
+            require(step(dst, 64, 11) == prefill, "dense chunked prefill diverged");
+        }
+
+        // Populate a context larger than the hot pool without a quadratic prefill.
+        std::vector<uint32_t> from(hot + 1), to(from.size());
+        for (size_t i = 0; i < from.size(); ++i) {
+            from[i] = pages[i % 4];
+            to[i] = i;
+        }
+        require_api(perfuse_cuda_kv_copy_blocks(model, from.data(), from.size(), to.data(), to.size()), "dense long KV");
+        std::vector<int32_t> table(hot + 2);
+        std::iota(table.rbegin(), table.rend(), 0);
+        table[0] = 2049;
+        auto cold = step(table, (hot + 1) * 16, 1);
+        require(step(table, (hot + 1) * 16, 1) == cold, "dense long graph replay diverged");
+        return std::vector<std::vector<uint16_t>>{prefill, decode, cold};
+    };
+
+    auto native = run(false, false), packed = run(true, false);
+    require(run(true, true) == packed, "tiered INT4 KV diverged from GPU-resident INT4 KV");
+    for (size_t i = 0; i < native.size(); ++i) {
+        double error = 0, norm = 0;
+        for (size_t j = 0; j < native[i].size(); ++j) {
+            float ref = __bfloat162float(bits_to_bf16(native[i][j]));
+            float diff = __bfloat162float(bits_to_bf16(packed[i][j])) - ref;
+            error += diff * diff;
+            norm += ref * ref;
+        }
+        require(error > 0 && error < 0.09 * norm, "dense INT4 logits outside error budget");
+        std::printf("[INFO] Dense INT4 KV relative logits error [%zu] = %.5f\n", i, std::sqrt(error / norm));
+    }
+    std::printf("[PASS] Dense INT4 KV size, tiering, paged prefill, graph replay, CoW and host reload\n");
+}
+
+// ============================================================================
 // Test 9: Dense Qwen3 Penalty Slot Reuse (C3), Pure KV Hit Seeding (C3), & Preemption gen_counts (I1)
 // ============================================================================
 void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false, bool lora = false, bool fp8 = false) {
-    if (fp8) {
-        int dev = 0, major = 0, minor = 0;
-        check_cuda(cudaGetDevice(&dev), "fp8 test device");
-        check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "fp8 test cc major");
-        check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "fp8 test cc minor");
-        if (major < 8 || (major == 8 && minor < 9)) return;
-    }
+    if (fp8 && !gpu_supports_fp8()) return;
     PerfuseCudaModelConfig cfg{};
     cfg.vocab_size = 256;
     // Include full-size BF16 projections: tiny matrices can miss the GEMV dispatch.
@@ -2790,62 +2983,13 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false, boo
 
     std::mt19937 rng(98765);
     std::normal_distribution<float> norm(0.0f, 0.25f);
-    auto load_bf16 = [&](const std::string& name, std::initializer_list<int64_t> shape, float bias = 0.0f) {
-        std::vector<int64_t> sh(shape);
-        int64_t n = 1;
-        for (int64_t d : sh) n *= d;
-        std::vector<uint16_t> data(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; ++i) {
-            data[i] = perfuse_test::bf16_to_bits(__float2bfloat16(bias + norm(rng)));
-        }
-        require_api(perfuse_cuda_load_weight(
-            handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
-            0u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
-            "dense load " + name);
-    };
-
-    const int64_t V = cfg.vocab_size, H = cfg.hidden_size, I = cfg.intermediate_size, D = cfg.head_dim;
-    const int64_t Q = cfg.num_attention_heads * D, KV = cfg.num_key_value_heads * D;
-    load_bf16("model.embed_tokens.weight", {V, H});
-    load_bf16("model.norm.weight", {H}, 1.0f);
-    load_bf16("model.layers.0.input_layernorm.weight", {H}, 1.0f);
-    load_bf16("model.layers.0.post_attention_layernorm.weight", {H}, 1.0f);
-    load_bf16("model.layers.0.self_attn.q_norm.weight", {D}, 1.0f);
-    load_bf16("model.layers.0.self_attn.k_norm.weight", {D}, 1.0f);
-    load_bf16("model.layers.0.self_attn.q_proj.weight", {Q, H});
-    load_bf16("model.layers.0.self_attn.k_proj.weight", {KV, H});
-    load_bf16("model.layers.0.self_attn.v_proj.weight", {KV, H});
-    load_bf16("model.layers.0.self_attn.o_proj.weight", {H, Q});
-    load_bf16("model.layers.0.mlp.gate_proj.weight", {I, H});
-    load_bf16("model.layers.0.mlp.up_proj.weight", {I, H});
-    load_bf16("model.layers.0.mlp.down_proj.weight", {H, I});
+    const int64_t V = cfg.vocab_size, H = cfg.hidden_size;
+    load_dense_bf16(handle, "model.embed_tokens.weight", {V, H}, rng, norm);
+    load_dense_qwen3_layers(handle, cfg, rng, norm);
 
     constexpr uint32_t BLOCK_SIZE = 16;
     constexpr uint32_t NUM_BLOCKS = 16;
-    if (lora) {
-        for (uint32_t id : {1u, 2u}) {
-            auto factor = [&](const std::string& suffix, uint32_t rows, uint32_t cols) {
-                std::string name = "model.language_model.layers.0." + suffix + ".weight";
-                std::vector<float> data(rows * cols);
-                for (auto& x : data) x = norm(rng);
-                require_api(perfuse_cuda_load_lora(handle, id, reinterpret_cast<const uint8_t*>(name.data()),
-                    name.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size()*sizeof(float),
-                    rows, cols, 2, 8.f), "dense LoRA factor");
-            };
-            auto pair = [&](const std::string& name, int in, int out) {
-                factor(name + ".lora_A", id * 4, in);
-                factor(name + ".lora_B", out, id * 4);
-            };
-            pair("mlp.down_proj", I, H);
-            if (head_dim == 128) {
-                pair("self_attn.q_proj", H, Q);
-                if (id == 2) pair("self_attn.k_proj", H, KV);
-                pair("self_attn.v_proj", H, KV);
-                pair("mlp.gate_proj", H, I);
-                pair("mlp.up_proj", H, I);
-            }
-        }
-    }
+    if (lora) load_dense_qwen3_lora(handle, cfg, {0u}, rng, norm, false);
     require_api(perfuse_cuda_finalize(handle, NUM_BLOCKS, BLOCK_SIZE), "dense finalize");
 
     if (lora) {
@@ -3080,6 +3224,689 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false, boo
     }
     std::printf("[PASS] Test 9 (D=%u): Dense prefix logits, penalty seeding & preemption gen_counts exact\n", head_dim);
 }
+
+#if CUDART_VERSION >= 12080
+// ============================================================================
+// Test 9b: Qwen3-VL BF16/FP8 EAGLE3 + Multi-LoRA Speculative Decoding Regression
+// ============================================================================
+void test_qwen3_eagle3_lora_speculative(bool fp8, bool int4 = false) {
+    if (fp8 && !gpu_supports_fp8()) return;
+    const std::string tag = std::string(fp8 ? "FP8" : "BF16") + (int4 ? "+INT4" : "");
+
+    constexpr uint32_t BLOCK_SIZE = 16;
+    constexpr uint32_t NUM_BLOCKS = 32;
+    constexpr uint32_t MAX_BLKS = 9;
+    constexpr uint32_t DRAFT_VOCAB = 8;  // One full beam covers every active target ID.
+    constexpr uint32_t STEPS = 16;
+
+    auto make_cfg = [&](uint32_t layers) {
+        PerfuseCudaModelConfig cfg{};
+        cfg.vocab_size = 256;
+        cfg.hidden_size = 512;
+        cfg.intermediate_size = 1536;
+        cfg.num_hidden_layers = layers;
+        cfg.num_attention_heads = 8;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 128;
+        cfg.max_seq_len = MAX_BLKS*BLOCK_SIZE;
+        cfg.rms_norm_eps = 1e-6f;
+        cfg.rope_theta = 100000.0f;
+        cfg.tie_word_embeddings = 1;
+        cfg.use_fp8 = fp8 ? 1u : 0u;
+        return cfg;
+    };
+
+    // 1) Contract check: ngram (vocab_size == 0) + LoRA must remain unsupported.
+    {
+        PerfuseCudaModelConfig ncfg = make_cfg(1);
+        uint64_t nh = 0;
+        require_api(perfuse_cuda_create(&ncfg, &nh), tag + " ngram+LoRA create");
+        struct Guard {
+            uint64_t h;
+            ~Guard() { if (h) perfuse_cuda_destroy(h); }
+        } guard{nh};
+        const int32_t rc = perfuse_cuda_configure_draft(nh, 0);
+        if (fp8) {
+            require(rc != 0, tag + " ngram must be rejected");
+        } else {
+            require_api(rc, tag + " configure ngram");
+            const std::string name = "model.language_model.layers.0.mlp.down_proj.lora_A.weight";
+            std::vector<float> a(4u * ncfg.intermediate_size, 0.02f);
+            require(perfuse_cuda_load_lora(nh, 1u, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+                                           reinterpret_cast<const uint8_t*>(a.data()), a.size() * sizeof(float),
+                                           4u, ncfg.intermediate_size, 2u, 8.f) != 0,
+                    tag + " ngram+LoRA must be rejected");
+        }
+    }
+
+    // Active d2t target subset: ids[i] = 4 + 8*i (non-trivial offset mapping).
+    std::vector<int64_t> d2t_offsets(DRAFT_VOCAB);
+    std::vector<uint8_t> in_d2t(256, 0u);
+    for (uint32_t i = 0; i < DRAFT_VOCAB; ++i) {
+        uint32_t tid = 4u + 8u * i;
+        d2t_offsets[i] = static_cast<int64_t>(tid) - static_cast<int64_t>(i);
+        in_d2t[tid] = 1u;
+    }
+
+    const PerfuseCudaModelConfig cfg = make_cfg(10);
+    const std::vector<uint32_t> lora_layers = {0u, 2u, 5u, 7u, 9u};
+
+    auto build_model = [&](bool with_eagle, bool managed = false, bool adapters = true) -> uint64_t {
+        uint64_t handle = 0;
+        require_api(perfuse_cuda_create(&cfg, &handle), tag + " eagle3+LoRA create");
+        try {
+            if (int4) require_api(perfuse_cuda_configure_kv_cache_dtype(handle, PERFUSE_CUDA_KV_CACHE_INT4), tag);
+            if (int4 && with_eagle) require_api(perfuse_cuda_configure_gpu_kv_blocks(handle, 1024), tag);
+            if (with_eagle) {
+                require_api(perfuse_cuda_configure_draft(handle, DRAFT_VOCAB), tag + " configure EAGLE3 draft");
+                if (managed) {
+                    uint32_t limit = 0;
+                    require_api(perfuse_cuda_configure_eagle_rounds(handle, &limit), tag + " configure rounds");
+                    require(limit == 32, tag + " wrong EAGLE3 batch limit");
+                }
+            }
+            std::mt19937 rng(246810);
+            std::normal_distribution<float> wnorm(0.0f, 0.05f);
+            std::normal_distribution<float> active_emb(0.0f, 0.35f);
+            std::normal_distribution<float> quiet_emb(0.0f, 0.02f);
+
+            const int64_t V = cfg.vocab_size, H = cfg.hidden_size, I = cfg.intermediate_size, D = cfg.head_dim;
+            const int64_t Q = static_cast<int64_t>(cfg.num_attention_heads) * D;
+            const int64_t KV = static_cast<int64_t>(cfg.num_key_value_heads) * D;
+
+            // Concentrate target logit variance on the d2t subset so EAGLE3 proposals achieve
+            // regular multi-token acceptance while preserving distinct adapter trajectories.
+            std::vector<uint16_t> emb(static_cast<size_t>(V * H));
+            for (int64_t r = 0; r < V; ++r) {
+                auto& dist = in_d2t[static_cast<size_t>(r)] ? active_emb : quiet_emb;
+                for (int64_t c = 0; c < H; ++c) {
+                    emb[static_cast<size_t>(r * H + c)] = perfuse_test::bf16_to_bits(__float2bfloat16(dist(rng)));
+                }
+            }
+            const int64_t emb_shape[2] = {V, H};
+            const std::string emb_name = "model.embed_tokens.weight";
+            require_api(perfuse_cuda_load_weight(
+                handle, reinterpret_cast<const uint8_t*>(emb_name.data()), emb_name.size(),
+                0u, emb_shape, 2, reinterpret_cast<const uint8_t*>(emb.data()), emb.size() * 2),
+                tag + " load embed_tokens");
+
+            load_dense_qwen3_layers(handle, cfg, rng, wnorm);
+
+            std::normal_distribution<float> lora_norm(0.0f, 0.06f);
+            if (adapters) load_dense_qwen3_lora(handle, cfg, lora_layers, rng, lora_norm, true);
+
+            if (with_eagle) {
+                const int64_t d2t_shape[1] = {static_cast<int64_t>(DRAFT_VOCAB)};
+                const std::string d2t_name = "draft.d2t";
+                require_api(perfuse_cuda_load_weight(
+                    handle, reinterpret_cast<const uint8_t*>(d2t_name.data()), d2t_name.size(),
+                    11u, d2t_shape, 1, reinterpret_cast<const uint8_t*>(d2t_offsets.data()),
+                    d2t_offsets.size() * sizeof(int64_t)),
+                    tag + " load draft.d2t");
+                std::mt19937 drng(97531);
+                std::normal_distribution<float> dnorm(0.0f, 0.05f);
+                load_dense_bf16(handle, "draft.midlayer.input_layernorm.weight", {H}, drng, dnorm, 1.0f);
+                load_dense_bf16(handle, "draft.midlayer.hidden_norm.weight", {H}, drng, dnorm, 1.0f);
+                load_dense_bf16(handle, "draft.midlayer.post_attention_layernorm.weight", {H}, drng, dnorm, 1.0f);
+                load_dense_bf16(handle, "draft.norm.weight", {H}, drng, dnorm, 1.0f);
+                load_dense_bf16(handle, "draft.fc.weight", {H, 3 * H}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.self_attn.q_proj.weight", {Q, 2 * H}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.self_attn.k_proj.weight", {KV, 2 * H}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.self_attn.v_proj.weight", {KV, 2 * H}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.self_attn.o_proj.weight", {H, Q}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.mlp.gate_proj.weight", {I, H}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.mlp.up_proj.weight", {I, H}, drng, dnorm);
+                load_dense_bf16(handle, "draft.midlayer.mlp.down_proj.weight", {H, I}, drng, dnorm);
+                // Keep all first-level proposals ahead of deeper branches during pruning.
+                std::normal_distribution<float> head_norm(0.0f, 0.001f);
+                load_dense_bf16(handle, "draft.lm_head.weight", {DRAFT_VOCAB, H}, drng, head_norm);
+            }
+
+            require_api(perfuse_cuda_finalize(handle, int4 && with_eagle ? 1025 : NUM_BLOCKS, BLOCK_SIZE),
+                        tag + (with_eagle ? " eagle3+LoRA finalize" : " baseline+LoRA finalize"));
+            return handle;
+        } catch (...) {
+            perfuse_cuda_destroy(handle);
+            throw;
+        }
+    };
+
+    struct SpecProbe {
+        uint32_t row_begin = 0u, row_end = 0u;
+        uint32_t total_skips = 0u, eagle_skips = 0u, tail_changes = 0u;
+    };
+    auto has_suffix_match = [](const std::vector<uint32_t>& hist, uint32_t thresh) {
+        if (hist.size() <= thresh) return false;
+        const size_t last = hist.size() - 1;
+        for (size_t end = thresh - 1; end < last; ++end) {
+            bool match = true;
+            for (uint32_t k = 0; k < thresh; ++k) {
+                if (hist[end - k] != hist[last - k]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+
+    uint64_t next_seq_id = 100u;
+    auto run_greedy = [&](uint64_t handle, const std::vector<std::vector<uint32_t>>& prompts,
+                          const std::vector<uint32_t>& ids, bool use_prev_slots,
+                          SpecProbe* probe = nullptr) {
+        const size_t B = prompts.size();
+        require(B > 0 && B * MAX_BLKS <= NUM_BLOCKS, "eagle3+LoRA batch exceeds KV blocks");
+        std::vector<int32_t> bt(B * MAX_BLKS);
+        for (size_t s = 0; s < B; ++s) {
+            for (uint32_t b = 0; b < MAX_BLKS; ++b) {
+                bt[s * MAX_BLKS + b] = static_cast<int32_t>(s * MAX_BLKS + b);
+            }
+        }
+        std::vector<uint32_t> toks, pos, qs = {0u}, ctx(B), si(B);
+        std::vector<int32_t> slots;
+        std::vector<uint64_t> sids(B);
+        std::vector<PerfuseCudaSamplingParams> params(B, kGreedyParams);
+        for (size_t s = 0; s < B; ++s) {
+            sids[s] = next_seq_id++;
+            const uint32_t P = static_cast<uint32_t>(prompts[s].size());
+            ctx[s] = P;
+            for (uint32_t j = 0; j < P; ++j) {
+                toks.push_back(prompts[s][j]);
+                pos.push_back(j);
+                slots.push_back(bt[s * MAX_BLKS + j / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) +
+                                static_cast<int32_t>(j % BLOCK_SIZE));
+            }
+            qs.push_back(static_cast<uint32_t>(toks.size()));
+            si[s] = static_cast<uint32_t>(toks.size() - 1);
+        }
+
+        const uint32_t* id_ptr = ids.empty() ? nullptr : ids.data();
+        std::vector<std::vector<uint32_t>> out(B, std::vector<uint32_t>(STEPS));
+        std::vector<uint32_t> cur(B);
+        uint32_t ticket = 0;
+        require_api(perfuse_cuda_submit_batch(
+            handle, toks.data(), toks.size(), nullptr, 0, pos.data(), pos.size(), slots.data(), slots.size(),
+            qs.data(), qs.size(), ctx.data(), B, sids.data(), B, bt.data(), bt.size(), MAX_BLKS,
+            si.data(), B, sids.data(), B, params.data(), B, nullptr, 0,
+            nullptr, 0, 0, nullptr, 0, 1u, id_ptr, ids.size(), 0u, &ticket), tag + " prefill submit");
+        require_api(perfuse_cuda_collect_step(handle, ticket, cur.data(), B), tag + " prefill collect");
+        for (size_t s = 0; s < B; ++s) out[s][0] = cur[s];
+
+        const size_t V = cfg.vocab_size;
+        std::vector<uint16_t> prev_logits, cur_logits;
+        std::vector<uint32_t> b1_hist;
+        bool ever_copied = false, prev_verify_eagle = false;
+        if (probe) {
+            probe->total_skips = probe->eagle_skips = probe->tail_changes = 0u;
+            const size_t rows = std::max<size_t>(1u, probe->row_end);
+            prev_logits.resize(rows * V);
+            cur_logits.resize(rows * V);
+            require_api(perfuse_cuda_qwen4_test_copy_logits(handle, prev_logits.data(), prev_logits.size()),
+                        tag + " copy prefill logits");
+            if (B == 1) b1_hist = prompts[0];
+        }
+
+        std::vector<int32_t> prev_slots(B);
+        std::iota(prev_slots.begin(), prev_slots.end(), 0);
+        std::vector<uint32_t> d_pos(B), d_ctx(B), d_qs(B + 1), d_si(B);
+        std::iota(d_qs.begin(), d_qs.end(), 0u);
+        std::iota(d_si.begin(), d_si.end(), 0u);
+        std::vector<int32_t> d_slots(B);
+
+        for (uint32_t step = 1; step < STEPS; ++step) {
+            if (probe && B == 1) b1_hist.push_back(cur[0]);
+            for (size_t s = 0; s < B; ++s) {
+                uint32_t p = static_cast<uint32_t>(prompts[s].size()) + step - 1u;
+                d_pos[s] = p;
+                d_ctx[s] = p + 1u;
+                d_slots[s] = bt[s * MAX_BLKS + p / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) +
+                             static_cast<int32_t>(p % BLOCK_SIZE);
+            }
+            require_api(perfuse_cuda_submit_batch(
+                handle, cur.data(), B,
+                use_prev_slots ? prev_slots.data() : nullptr, use_prev_slots ? B : 0,
+                d_pos.data(), B, d_slots.data(), B, d_qs.data(), B + 1, d_ctx.data(), B,
+                sids.data(), B, bt.data(), bt.size(), MAX_BLKS,
+                d_si.data(), B, sids.data(), B, params.data(), B, nullptr, 0,
+                nullptr, 0, 0, nullptr, 0, 0u, id_ptr, ids.size(), 0u, &ticket), tag + " decode submit");
+            require_api(perfuse_cuda_collect_step(handle, ticket, cur.data(), B), tag + " decode collect");
+            for (size_t s = 0; s < B; ++s) out[s][step] = cur[s];
+            if (probe) {
+                require_api(perfuse_cuda_qwen4_test_copy_logits(handle, cur_logits.data(), cur_logits.size()),
+                            tag + " copy decode logits");
+                const bool row0_same = std::equal(cur_logits.begin(), cur_logits.begin() + V, prev_logits.begin());
+                if (row0_same) {
+                    ++probe->total_skips;
+                    if (prev_verify_eagle) ++probe->eagle_skips;
+                } else {
+                    if (B == 1) {
+                        const bool copied = has_suffix_match(b1_hist, ever_copied ? 2u : 4u);
+                        if (copied) ever_copied = true;
+                        prev_verify_eagle = !copied;
+                    }
+                    if (probe->row_end > probe->row_begin &&
+                        !std::equal(cur_logits.begin() + probe->row_begin * V,
+                                    cur_logits.begin() + probe->row_end * V,
+                                    prev_logits.begin() + probe->row_begin * V)) {
+                        ++probe->tail_changes;
+                    }
+                    prev_logits.swap(cur_logits);
+                }
+            }
+        }
+        for (uint64_t sid : sids) perfuse_cuda_release_seq(handle, sid);
+        return out;
+    };
+
+    const std::vector<uint32_t> prompt = {4u, 12u, 20u, 28u, 36u, 44u};
+
+    // 2) Normal greedy baseline (no speculative drafter).
+    std::vector<uint32_t> ref[3];
+    {
+        uint64_t base_h = build_model(false);
+        struct Guard {
+            uint64_t h;
+            ~Guard() { if (h) perfuse_cuda_destroy(h); }
+        } guard{base_h};
+        uint32_t base_skips = 0;
+        for (uint32_t id = 0; id < 3; ++id) {
+            SpecProbe p{};
+            ref[id] = run_greedy(base_h, {prompt}, {id}, false, &p)[0];
+            base_skips += p.total_skips;
+        }
+        require(base_skips == 0u, tag + " normal greedy baseline unexpectedly repeated identical logits");
+        require(ref[0] != ref[1] && ref[0] != ref[2] && ref[1] != ref[2],
+                tag + " baseline LoRA adapters must produce distinct sequences");
+        auto ref_mixed = run_greedy(base_h, {prompt, prompt, prompt}, {0u, 1u, 2u}, false);
+        for (uint32_t id = 0; id < 3; ++id) {
+            require(ref_mixed[id] == ref[id], tag + " baseline mixed-batch diverged from singleton");
+        }
+    }
+
+    // 3) EAGLE3 + multi-LoRA speculative execution: B=1/B=3 mixed batch, switching & graph replay.
+    uint64_t spec_h = build_model(true);
+    struct Guard {
+        uint64_t h;
+        ~Guard() { if (h) perfuse_cuda_destroy(h); }
+    } guard{spec_h};
+
+    auto run_spec_checked = [&](const std::vector<std::vector<uint32_t>>& prompts,
+                                const std::vector<uint32_t>& ids,
+                                const std::vector<std::vector<uint32_t>>& expected,
+                                bool expect_replay, const std::string& label,
+                                SpecProbe* out_probe = nullptr) {
+        const size_t B = prompts.size();
+        SpecProbe local{};
+        SpecProbe& p = out_probe ? *out_probe : local;
+        // Rows beyond the active batch remain constant in ordinary greedy decode.
+        p.row_begin = B;
+        p.row_end = (B == 1) ? 16u : 12u;
+        const uint64_t inst0 = graph_instantiate_count;
+        auto got = run_greedy(spec_h, prompts, ids, true, &p);
+        if (expect_replay) {
+            require(graph_instantiate_count == inst0,
+                    tag + " " + label + ": unexpected graph re-instantiation on replay");
+        }
+        require(p.tail_changes > 0u,
+                tag + " " + label + ": verifier-exclusive logits rows never updated (fell back to normal decode)");
+        require(got == expected, tag + " " + label + ": speculative output diverged from normal greedy");
+    };
+
+    // B=1: adapter switching {1} -> {2} -> {0} -> {}, graph replay, and real EAGLE3 acceptance.
+    uint32_t b1_eagle[3] = {0u, 0u, 0u};
+    SpecProbe p{};
+    run_spec_checked({prompt}, {1u}, {ref[1]}, false, "B=1 adapter 1", &p);
+    b1_eagle[1] += p.eagle_skips;
+    run_spec_checked({prompt}, {2u}, {ref[2]}, true, "B=1 switch adapter 2", &p);
+    b1_eagle[2] += p.eagle_skips;
+    run_spec_checked({prompt}, {0u}, {ref[0]}, true, "B=1 switch adapter 0", &p);
+    b1_eagle[0] += p.eagle_skips;
+    run_spec_checked({prompt}, {}, {ref[0]}, true, "B=1 base reset empty ids", &p);
+    b1_eagle[0] += p.eagle_skips;
+    for (uint32_t id = 0; id < 3; ++id) {
+        require(b1_eagle[id] > 0u,
+                tag + " B=1 adapter " + std::to_string(id) + " accepted zero non-copy EAGLE3 draft tokens");
+    }
+
+    // B=3: mixed adapters {0, 1, 2}, permuted replay {2, 0, 1}, base reset {}, and B=3->B=1 switch.
+    const uint64_t inst_before_b3 = graph_instantiate_count;
+    run_spec_checked({prompt, prompt, prompt}, {0u, 1u, 2u}, {ref[0], ref[1], ref[2]},
+                     false, "B=3 mixed {0,1,2}");
+    require(graph_instantiate_count > inst_before_b3,
+            tag + " B=3 mixed batch did not instantiate speculative graph");
+    run_spec_checked({prompt, prompt, prompt}, {2u, 0u, 1u}, {ref[2], ref[0], ref[1]},
+                     true, "B=3 permuted replay {2,0,1}");
+    run_spec_checked({prompt, prompt, prompt}, {}, {ref[0], ref[0], ref[0]},
+                     true, "B=3 base reset empty ids");
+    run_spec_checked({prompt}, {2u}, {ref[2]}, true, "B=3->B=1 switch adapter 2", &p);
+    require(p.eagle_skips > 0u, tag + " B=3->B=1 switch accepted zero non-copy EAGLE3 draft tokens");
+
+    std::printf("[PASS] Test 9b (%s, EAGLE3+multi-LoRA): ngram rejected, B=1/B=3 mixed batch, switch, graph replay & greedy parity (B=1 eagle skips=%u/%u/%u)\n",
+                tag.c_str(), b1_eagle[0], b1_eagle[1], b1_eagle[2]);
+
+    // 4) Compare every emitted row against one ordinary target step, including
+    // the full penalized, masked logits and the seeded draw after a rejection.
+    Guard managed{build_model(true, true)};
+    Guard dense{build_model(true, true, false)};
+    constexpr int V = 256, WORDS = V/32;
+    uint64_t sid[] = {1201, 1202, 1203};
+    uint32_t anchor[3]{}, kv[3]{};
+    std::vector<uint32_t> generated[3];
+    const PerfuseCudaSamplingParams sampling[] = {
+        kGreedyParams, {1.7f, 0.89f, 5u, 53u, 1.5f, 0.75f, 1.4f},
+        {0.0f, 1.0f, 0u, 0u, -0.5f, 1.0f, 1.2f}
+    };
+    std::vector<int32_t> tables(3*MAX_BLKS);
+    std::iota(tables.rbegin(), tables.rend(), 0);
+    auto step = [&](uint64_t handle, uint32_t lane, const std::vector<uint32_t>& input,
+                    PerfuseCudaSamplingParams sp, const uint32_t* mask = nullptr, bool relay = false) {
+        uint32_t len = input.size(), starts[] = {0, len}, ctx = kv[lane]+len, index = len-1;
+        int32_t offset = 0;
+        const int32_t* table = tables.data()+lane*MAX_BLKS;
+        std::vector<int32_t> slots(len);
+        std::vector<uint32_t> positions(len);
+        for (uint32_t j = 0; j < len; ++j) {
+            uint32_t p = kv[lane]+j;
+            slots[j] = table[p/BLOCK_SIZE]*BLOCK_SIZE + p%BLOCK_SIZE;
+            positions[j] = p-std::min(p, 2u); // Post-vision rotary offset.
+        }
+        uint32_t ticket = 0, token = 0;
+        require_api(perfuse_cuda_submit_batch(handle, input.data(), len, relay ? &offset : nullptr, relay,
+            positions.data(), len, slots.data(), len, starts, 2, &ctx, 1, sid+lane, 1, table, MAX_BLKS, MAX_BLKS,
+            &index, 1, sid+lane, 1, &sp, 1, nullptr, 0, mask, mask ? WORDS : 0, mask ? WORDS : 0,
+            mask ? &offset : nullptr, mask != nullptr, len > 1, &lane, handle != dense.h, 0, &ticket), tag+" ordinary submit");
+        require_api(perfuse_cuda_collect_step(handle, ticket, &token, 1), tag+" ordinary collect");
+        return token;
+    };
+    auto ordinary = [&](uint32_t lane, const std::vector<uint32_t>& input, bool relay) {
+        auto token = step(managed.h, lane, input, kGreedyParams, nullptr, relay);
+        PerfuseCudaDraftStats stats{};
+        perfuse_cuda_last_step_drafts(managed.h, &stats);
+        require(stats.rounds == uint32_t(relay) && (stats.drafted > 0) == relay &&
+                stats.accepted <= stats.drafted && stats.max_drafts == stats.drafted,
+                tag+" inline verification counters");
+        require(token == step(spec_h, lane, input, kGreedyParams), tag+" tree transition drift");
+        kv[lane] += input.size();
+        anchor[lane] = token;
+        generated[lane].push_back(token);
+    };
+    // Enter from an implicit tree at the page boundary with unused verified tokens.
+    const std::vector<uint32_t> prefix = {4,12,20,28,36,44,52,60,4,20,36,52,12,28};
+    for (uint32_t lane = 0; lane < 3; ++lane) {
+        ordinary(lane, prefix, false);
+        ordinary(lane, {anchor[lane]}, true);
+    }
+    std::vector<uint8_t> learned(V);
+    auto round = [&](std::vector<uint32_t> lanes, bool masked, bool forced, std::vector<uint32_t> widths = {}) {
+        const int batch = lanes.size();
+        if (widths.empty()) widths.assign(batch, 1);
+        const int rows = std::accumulate(widths.begin(), widths.end(), batch);
+        std::vector<PerfuseCudaSpecSeq> seqs;
+        for (int i = 0; i < batch; ++i) {
+            auto l = lanes[i];
+            bool block = forced && l == 1;
+            seqs.push_back({sid[l], anchor[l], kv[l], kv[l]-2, widths[i],
+                block ? PERFUSE_CUDA_SPEC_PROPOSER_BLOCK : PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                l*MAX_BLKS, MAX_BLKS, block ? 1u : 0u, sampling[l], l});
+        }
+        uint32_t ticket = 0, ext[] = {0, 19, 19, 37};
+        std::vector<uint32_t> drafts(rows-batch), out(rows, UINT32_MAX), counts(batch), suffix(batch, 1u);
+        std::vector<uint32_t> masks(rows*WORDS, UINT32_MAX);
+        auto submit = [&] {
+            return perfuse_cuda_submit_speculative_round_masked(managed.h, seqs.data(), batch,
+                tables.data(), tables.size(), ext, 4, drafts.data(), masked ? drafts.size() : 0, &ticket);
+        };
+        if (masked) {
+            seqs[0].adapter_id = (lanes[0]+1)%3;
+            require(submit() != 0, tag+" accepted wrong adapter for live KV");
+            seqs[0].adapter_id = lanes[0];
+        }
+        require_api(submit(), tag+" managed submit");
+        auto allow = [&](int row, std::initializer_list<uint32_t> tokens) {
+            auto* p = masks.data()+row*WORDS;
+            std::fill_n(p, WORDS, 0u);
+            for (auto token : tokens) p[token/32] |= 1u << (token%32);
+        };
+        if (masked) {
+            for (int i = 0, d = 0; i < batch; ++i) {
+                const int row = d+i, width = widths[i];
+                for (int k = 0; k < width; ++k) {
+                    auto token = drafts[d+k];
+                    if (seqs[i].proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_BLOCK) {
+                        require(token == ext[1+k], tag+" external draft mismatch");
+                    } else {
+                        require(token < V && in_d2t[token], tag+" draft missing d2t mapping");
+                        learned[token] = 1;
+                    }
+                    if (lanes[i] != 2) allow(row+k, {token});
+                }
+                if (lanes[i] == 0) {
+                    int reject = width/2;
+                    allow(row+reject, {(drafts[d+reject]+1)%V});
+                    std::fill_n(masks.data()+(row+reject+1)*WORDS, (width-reject)*WORDS, 0u);
+                } else if (lanes[i] == 1 && forced) {
+                    // Reject the last proposal after two repeated tokens with frequency penalties.
+                    if (width == 3) allow(row+2, {19,77,78});
+                    else allow(row+width, {77});
+                }
+                d += width;
+            }
+            require(submit() != 0, tag+" overlapping rounds accepted");
+            require(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, masks.data(), WORDS,
+                out.data(), rows, counts.data(), batch, nullptr, 0) != 0, tag+" truncated mask accepted");
+        }
+        require_api(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, masks.data(),
+            masked ? masks.size() : 0, out.data(), rows, counts.data(), batch, suffix.data(), batch),
+            tag+" managed collect");
+        std::vector<uint16_t> logits(rows*V), reference(V);
+        require_api(perfuse_cuda_qwen4_test_copy_logits(managed.h, logits.data(), logits.size()), "verify logits");
+        for (int i = 0, row = 0; i < batch; ++i) {
+            uint32_t l = lanes[i];
+            require(!suffix[i] && counts[i] && counts[i] <= widths[i]+1, tag+" invalid count");
+            for (uint32_t k = counts[i]; k <= widths[i]; ++k)
+                require(!out[row+k], tag+" nonzero rejected tail");
+            for (uint32_t k = 0; k < counts[i]; ++k) {
+                int r = row+k;
+                auto expected = step(spec_h, l, {anchor[l]}, sampling[l], masked ? masks.data()+r*WORDS : nullptr);
+                require_api(perfuse_cuda_qwen4_test_copy_logits(spec_h, reference.data(), V), "reference logits");
+                require(std::equal(reference.begin(), reference.end(), logits.begin()+r*V),
+                        tag+" managed logits drift lane="+std::to_string(l)+" kv="+std::to_string(kv[l]));
+                require(out[r] == expected, tag+" managed draw drift");
+                if (masked && k < widths[i])
+                    require((counts[i] > k+1) == (drafts[r-i] == expected), tag+" acceptance mismatch");
+                uint32_t history[BLOCK_SIZE];
+                require_api(perfuse_cuda_test_copy_token_page(managed.h, tables[l*MAX_BLKS+kv[l]/BLOCK_SIZE],
+                    history, BLOCK_SIZE), "EAGLE3 token history");
+                require(history[kv[l]%BLOCK_SIZE] == anchor[l], tag+" committed history drift");
+                anchor[l] = expected;
+                generated[l].push_back(expected);
+                ++kv[l];
+            }
+            row += widths[i]+1;
+        }
+    };
+    round({0,1,2}, true, false);
+    round({0,1,2}, false, false);
+    round({2,0}, true, false);
+    round({1}, true, true);
+    perfuse_cuda_preempt_seq(managed.h, sid[1]);
+    require_api(perfuse_cuda_seed_penalty_state(managed.h, sid[1], prefix.data(), prefix.size(),
+        generated[1].data(), generated[1].size(), true), "restore dense penalty state");
+    round({1}, false, false);
+    round({2,1,0}, true, true);
+    ordinary(1, {anchor[1]}, false);
+    ordinary(1, {anchor[1]}, true);
+    round({1,0,2}, false, false);
+    round({0,2,1}, true, false);
+    // Continue after a partial rejection, then narrow the same lanes and reorder them.
+    round({0,2,1}, true, false, {3,1,2});
+    round({0,2,1}, true, true, {2,1,3});
+    round({0,2,1}, true, false);
+    round({2,1,0}, true, false, {1,3,2});
+    round({2,1,0}, true, false);
+    round({2,1,0}, false, false, {3,2,1});
+    // The row offsets are device inputs. Swapping widths must reuse the same target graph.
+    const auto before_mixed = graph_instantiate_count;
+    round({0,2}, true, false, {2,1});
+    const auto after_mixed = graph_instantiate_count;
+    require(after_mixed > before_mixed, tag+" mixed-width target graph missing");
+    round({0,2}, true, false, {1,2});
+    require(graph_instantiate_count == after_mixed, tag+" mixed-width target graph recaptured");
+    require(std::accumulate(learned.begin(), learned.end(), 0) > 1, tag+" constant learned proposal");
+    for (auto id : sid) {
+        perfuse_cuda_release_seq(managed.h, id);
+        perfuse_cuda_release_seq(spec_h, id);
+    }
+    std::printf("[PASS] Test 9c (%s): managed EAGLE3 mixed widths, masks, sampling, penalties, rollback and tree transitions\n",
+                tag.c_str());
+
+    // Output parity alone cannot tell if changing peers erased the draft's context.
+    // Compare proposals after alternating rejections and acceptances, with and
+    // without intervening prompts that overwrite the shared draft buffers.
+    auto proposals = [&](bool interleave) {
+        std::vector<uint32_t> result;
+        kv[0] = 0;
+        auto token = step(managed.h, 0, prefix, kGreedyParams);
+        kv[0] = prefix.size();
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (interleave) {
+                kv[1] = 0;
+                step(managed.h, 1, prompt, kGreedyParams);
+                perfuse_cuda_release_seq(managed.h, sid[1]);
+            }
+            PerfuseCudaSpecSeq seq{sid[0], token, kv[0], kv[0]-2, 1,
+                PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, MAX_BLKS, 0, kGreedyParams, 0};
+            uint32_t ticket, draft, count, out[2], masks[2*WORDS]{};
+            require_api(perfuse_cuda_submit_speculative_round_masked(managed.h, &seq, 1, tables.data(),
+                tables.size(), nullptr, 0, &draft, 1, &ticket), "reordered draft");
+            result.push_back(draft);
+            uint32_t accept = i%2;
+            if (accept) masks[draft/32] = 1u << (draft%32);
+            masks[accept*WORDS+2] = 1u << i; // Outside the draft vocabulary.
+            require_api(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, masks, 2*WORDS,
+                out, 2, &count, 1, nullptr, 0), "reordered collect");
+            require(count == 1+accept && out[accept] == 64+i, tag+" forced draft path");
+            token = out[accept];
+            kv[0] += count;
+        }
+        perfuse_cuda_release_seq(managed.h, sid[0]);
+        return result;
+    };
+    require(proposals(false) == proposals(true), tag+" peer prefill erased committed draft KV");
+
+    // Replay ordinary draws as external drafts to compare every unmasked logit, including the bonus.
+    if (!fp8) for (uint32_t batch : {3u, 1u}) for (uint32_t stride : {2u, 4u}) {
+        uint32_t length = batch == 3 ? 14 : 137;
+        std::vector<uint32_t> prompt_ids(length);
+        std::iota(prompt_ids.begin(), prompt_ids.end(), 4u);
+        std::vector<uint32_t> expected(stride*batch), actual(stride*batch), counts(batch);
+        std::vector<uint16_t> reference(stride*batch*V), logits(reference.size());
+        std::vector<PerfuseCudaSpecSeq> seqs;
+        for (uint32_t l = 0; l < batch; ++l) {
+            kv[l] = 0;
+            auto token = step(dense.h, l, prompt_ids, kGreedyParams);
+            kv[l] = length;
+            for (uint32_t r = stride*l; r < stride*(l+1); ++r) {
+                token = expected[r] = step(dense.h, l, {token}, sampling[1]);
+                require_api(perfuse_cuda_qwen4_test_copy_logits(dense.h, reference.data()+r*V, V), "dense logits");
+                ++kv[l];
+            }
+            perfuse_cuda_release_seq(dense.h, sid[l]);
+            kv[l] = 0;
+            auto first = step(dense.h, l, prompt_ids, kGreedyParams);
+            seqs.push_back({sid[l], first, length, length-2, stride-1, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK,
+                            l*MAX_BLKS, MAX_BLKS, stride*l, sampling[1]});
+        }
+        uint32_t ticket = 0;
+        require_api(perfuse_cuda_submit_speculative_round(dense.h, seqs.data(), batch, tables.data(), tables.size(),
+            expected.data(), expected.size(), &ticket), "dense round");
+        require_api(perfuse_cuda_collect_speculative_round(dense.h, ticket, actual.data(), actual.size(),
+            counts.data(), batch, nullptr, 0), "dense collect");
+        require_api(perfuse_cuda_qwen4_test_copy_logits(dense.h, logits.data(), logits.size()), "dense verify logits");
+        require(logits == reference && actual == expected && counts == std::vector<uint32_t>(batch, stride),
+                "dense BF16 EAGLE3 target drift batch="+std::to_string(batch));
+        for (const auto& s : seqs) perfuse_cuda_release_seq(dense.h, s.seq_id);
+    }
+
+    // 5) Hit both 32-lane limits: tree storage and 128 target rows. Use one
+    // physical page per lane so the final lane touches the end of the pool.
+    auto full_batch = [&](uint64_t handle, uint32_t final_width, bool replay = false) {
+        constexpr int B = 32;
+        const bool adapters = handle == managed.h;
+        uint64_t ids[B];
+        int32_t blocks[B], slots[B];
+        uint32_t input[B], pos[B]{}, starts[B+1], ctx[B], lora[B], ticket = 0;
+        PerfuseCudaSamplingParams params[B];
+        std::iota(starts, starts+B+1, 0u);
+        for (int i = 0; i < B; ++i) {
+            ids[i] = 1900+i;
+            blocks[i] = i;
+            slots[i] = i*BLOCK_SIZE;
+            input[i] = i+4;
+            ctx[i] = 1;
+            lora[i] = adapters ? i%3 : 0;
+            params[i] = sampling[i%3];
+        }
+        auto submit_step = [&] {
+            return perfuse_cuda_submit_batch(handle, input, B, nullptr, 0, pos, B, slots, B, starts, B+1,
+                ctx, B, ids, B, blocks, B, 1, starts, B, ids, B, params, B, nullptr, 0,
+                nullptr, 0, 0, nullptr, 0, 1, lora, adapters ? B : 0, 0, &ticket);
+        };
+        uint32_t eos = 251u;
+        require_api(perfuse_cuda_configure_eos_tokens(handle, &eos, 1), "configure EAGLE3 EOS");
+        require_api(submit_step(), "full EAGLE3 prefill");
+        require_api(perfuse_cuda_collect_step(handle, ticket, input, B), "full EAGLE3 prefill collect");
+        uint32_t position = 1;
+        std::vector<uint32_t> first;
+        auto verify = [&](uint32_t width, bool last) {
+            PerfuseCudaSpecSeq seqs[B];
+            const uint32_t stride = width+1, stop = last ? width/2 : width;
+            std::vector<uint32_t> ext(width, 19), drafts(B*width), masks(B*stride*WORDS), out(B*stride, UINT32_MAX);
+            if (last) ext[stop] = eos;
+            uint32_t counts[B];
+            for (uint32_t i = 0; i < B; ++i)
+                seqs[i] = {ids[i], input[i], position, position, width, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                           i, 1, 0, params[i], lora[i]};
+            seqs[0].proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_BLOCK;
+            require_api(perfuse_cuda_submit_speculative_round_masked(handle, seqs, B, blocks, B,
+                ext.data(), width, drafts.data(), drafts.size(), &ticket), "full EAGLE3 round");
+            require(submit_step() != 0, tag+" ordinary step overlapped a managed round");
+            for (int i = 0; i < B; ++i) {
+                for (uint32_t k = 0; k < width; ++k) {
+                    auto token = drafts[i*width+k];
+                    require(i == 0 ? token == ext[k] : token < V && in_d2t[token], tag+" invalid full batch proposal");
+                    masks[(i*stride+k)*WORDS+token/32] = 1u << (token%32);
+                }
+                masks[(i*stride+width)*WORDS+2] = 1u << i;
+            }
+            require_api(perfuse_cuda_collect_speculative_round_masked(handle, ticket, masks.data(), masks.size(),
+                out.data(), out.size(), counts, B, nullptr, 0), "full EAGLE3 collect");
+            for (int i = 0; i < B; ++i) {
+                require(counts[i] == (i ? stride : stop+1), tag+" full batch or EOS count");
+                if (last && i) first.push_back(drafts[i*width]);
+                for (uint32_t k = 0; k < stride; ++k) {
+                    auto expected = k >= counts[i] ? 0u : k == width ? 64u+i : drafts[i*width+k];
+                    require(out[i*stride+k] == expected, tag+" full batch or EOS drift");
+                }
+                input[i] = out[i*stride+counts[i]-1];
+            }
+            position += stride;
+        };
+        if (replay) verify(3, false);
+        verify(final_width, true);
+        for (auto id : ids) perfuse_cuda_release_seq(handle, id);
+        uint64_t freed = 0;
+        require_api(perfuse_cuda_trim_working_pool(handle, 4, &freed), "trim EAGLE3 working pool");
+        require(freed >= uint64_t(B-4)*3*cfg.hidden_size*2, tag+" committed features not reclaimed");
+        return first;
+    };
+    for (auto handle : {managed.h, dense.h}) {
+        full_batch(handle, 1);
+        // Narrowing after 128 accepted rows must preserve every AUTO lane's first proposal.
+        auto wide = full_batch(handle, 3, true);
+        require(full_batch(handle, 1, true) == wide, tag+" narrow EAGLE3 replay drift");
+    }
+    std::printf("[PASS] Test 9d (%s): managed EAGLE3 32 lanes, 128-row replay and EOS with and without LoRA\n", tag.c_str());
+}
+#endif
 
 // ============================================================================
 // Test 7: Micro-Benchmark at Qwen4 Scale (V = 248,320, top_k = 20, top_p = 0.95, T = 0.6)
@@ -7768,6 +8595,7 @@ int main(int argc, char** argv) {
     bool only_sparse_verify = false;
     bool only_dflash2_e2e = false;
     bool only_masked_spec = false;
+    bool only_eagle3_lora = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--only-sparse-verify") == 0) {
             only_sparse_verify = true;
@@ -7775,11 +8603,29 @@ int main(int argc, char** argv) {
             only_dflash2_e2e = true;
         } else if (std::strcmp(argv[i], "--only-masked-spec") == 0) {
             only_masked_spec = true;
+        } else if (std::strcmp(argv[i], "--only-eagle3-lora") == 0) {
+            only_eagle3_lora = true;
         } else if (std::strcmp(argv[i], "--bench") == 0) {
             run_bench = true;
         }
     }
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--only-dense-kv") == 0) {
+            test_dense_int4_kv();
+#if CUDART_VERSION >= 12080
+            test_qwen3_eagle3_lora_speculative(false, true);
+            test_qwen3_eagle3_lora_speculative(true, true);
+#endif
+            return 0;
+        }
+        if (only_eagle3_lora) {
+#if CUDART_VERSION >= 12080
+            test_qwen3_eagle3_lora_speculative(false);
+            test_qwen3_eagle3_lora_speculative(true);
+#endif
+            std::printf("ALL EAGLE3+LORA SPECULATIVE TESTS PASSED\n");
+            return 0;
+        }
         if (only_masked_spec) {
             test_masked_speculative_rounds();
             std::printf("ALL MASKED SPECULATIVE TESTS PASSED\n");
@@ -7803,6 +8649,7 @@ int main(int argc, char** argv) {
         test_fast_topk_exact_equivalence();
         test_gpu_penalties_kernels();
         test_c1_c2_i4_regressions();
+        test_dense_int4_kv();
         test_dense_prefill_and_penalties(32);
         test_dense_prefill_and_penalties(32, false, true);
         test_dense_prefill_and_penalties(32, false, true, true);
@@ -7811,6 +8658,10 @@ int main(int argc, char** argv) {
         test_dense_prefill_and_penalties(128, false, true, true);
 #if CUDART_VERSION >= 12080
         test_dense_prefill_and_penalties(128, true);
+        test_qwen3_eagle3_lora_speculative(false);
+        test_qwen3_eagle3_lora_speculative(true);
+        test_qwen3_eagle3_lora_speculative(false, true);
+        test_qwen3_eagle3_lora_speculative(true, true);
 #endif
         test_batched_subset_draft_head_lossless();
         test_batched_subset_and_graphs_end_to_end();

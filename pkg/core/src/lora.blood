@@ -268,10 +268,10 @@ pub fn ModelMeta.validate_lora(meta: ModelMeta, request: LoadRequest) fails { En
     validate_lora_modules(meta.lora_modules.view_of())?
     if meta.vision.is_none() || meta.qwen4.is_some() ||
         !(parse_quantization_config(meta.quantization_config)? is .None) ||
-        request.prefill != .Native || meta.kv_cache_dtype != .Fp16 || request.offload != .Fixed(0u32) {
-        fail EngineError.InvalidConfig { msg: "--lora-modules requires unquantized Qwen3-VL (BF16 or --fp8) with FP16 KV and no offload" }
+        request.prefill != .Native || request.offload != .Fixed(0u32) {
+        fail EngineError.InvalidConfig { msg: "--lora-modules requires unquantized Qwen3-VL (BF16 or --fp8) with no offload" }
     }
-    if !request.draft_model.is_empty() {
-        fail EngineError.InvalidConfig { msg: "--lora-modules conflicts with --draft-model and --mtp" }
+    if request.draft_model == "mtp" || request.draft_model == "ngram" {
+        fail EngineError.InvalidConfig { msg: "--lora-modules conflicts with --mtp and --draft-model ngram" }
     }
 }

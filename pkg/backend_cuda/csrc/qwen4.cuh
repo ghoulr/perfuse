@@ -5613,10 +5613,8 @@ struct Engine {
     template <typename State>
     void forward(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
                  uint32_t max_ctx_len, uint32_t max_q_len, const vision::Batch& media,
-                 bool skip_sample = false) {
+                 bool can_graph, bool skip_sample) {
         const bool sparse = qsa_active && max_ctx_len > static_cast<uint32_t>(qsa_sparse_threshold);
-        const bool can_graph = T == num_seqs && NS == num_seqs && media.count == 0 &&
-            T >= 1 && T <= MAX_DECODE_GRAPH_BATCH && max_blocks_stride == st.graph_max_blocks;
         if (!can_graph) {
             launch(st, slot_idx, T, num_seqs, max_blocks_stride, NS, sparse, max_q_len, false, nullptr,
                    media.count ? &media : nullptr, skip_sample);

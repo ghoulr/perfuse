@@ -151,40 +151,42 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
         r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#,
     ]
 
-    // 1. No system message and no tools -> empty prefix_hints.
+    // 1. First-turn replay starts before the generation prompt.
     let no_sys: Vec<PartMessage> = [
         PartMessage { role: "user", parts: [ContentPart.Text { text: "hello" }] },
     ]
     let r_no_sys = encode_chat_qwen4_cached_with_hints(cache, tok, no_sys.view_of(), no_tools.view_of(), opts)?
     assert r_no_sys.token_ids == encode_chat_qwen4(tok, no_sys.view_of(), no_tools.view_of(), opts)?
-    assert r_no_sys.prefix_hints.is_empty()
+    assert r_no_sys.prefix_hints.len() == 1u64
+    assert tok.decode(r_no_sys.token_ids.view_of()[r_no_sys.prefix_hints[0]..r_no_sys.token_ids.len()], false)
+        == "<|im_start|>assistant\n<think></think>"
 
-    // 2. System-only (no tools) -> 1 hint right after explicit system turn.
+    // 2. Keep the explicit system boundary before the replay boundary.
     let sys_only: Vec<PartMessage> = [
         PartMessage { role: "system", parts: [ContentPart.Text { text: "Be brief and accurate." }] },
         PartMessage { role: "user", parts: [ContentPart.Text { text: "hello" }] },
     ]
     let r_sys = encode_chat_qwen4_cached_with_hints(cache, tok, sys_only.view_of(), no_tools.view_of(), opts)?
-    assert r_sys.prefix_hints.len() == 1u64
+    assert r_sys.prefix_hints.len() == 2u64
     let h_sys = r_sys.prefix_hints[0]
     assert tok.decode(r_sys.token_ids.view_of()[0u64..h_sys], false)
         == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief and accurate.<|im_end|>\n"
 
-    // 3. Tools-only (no explicit system message) -> 1 hint right after synthetic system+tools turn.
+    // 3. Tools are part of the synthetic system turn.
     let r_tools_only = encode_chat_qwen4_cached_with_hints(cache, tok, no_sys.view_of(), tools.view_of(), opts)?
-    assert r_tools_only.prefix_hints.len() == 1u64
+    assert r_tools_only.prefix_hints.len() == 2u64
     let h_tools = r_tools_only.prefix_hints[0]
     let tools_prefix = tok.decode(r_tools_only.token_ids.view_of()[0u64..h_tools], false)
     assert tools_prefix.starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools")
     assert tools_prefix.ends_with("</tool_call><|im_end|>\n")
 
-    // 4. System + tools -> 2 hints: after synthetic tools turn, then after explicit developer/system turn.
+    // 4. Preserve both preamble boundaries.
     let sys_and_tools: Vec<PartMessage> = [
         PartMessage { role: "developer", parts: [ContentPart.Text { text: "Always use tools when helpful." }] },
         PartMessage { role: "user", parts: [ContentPart.Text { text: "Weather in Tokyo?" }] },
     ]
     let r_both = encode_chat_qwen4_cached_with_hints(cache, tok, sys_and_tools.view_of(), tools.view_of(), opts)?
-    assert r_both.prefix_hints.len() == 2u64
+    assert r_both.prefix_hints.len() == 3u64
     assert r_both.prefix_hints[0] == h_tools
     let h_both_sys = r_both.prefix_hints[1]
     assert h_both_sys > h_tools && h_both_sys < r_both.token_ids.len()

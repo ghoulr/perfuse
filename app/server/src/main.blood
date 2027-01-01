@@ -11,10 +11,11 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --gpu-kv-tokens SIZE       GPU hot KV budget (auto: full GPU <=256K, else 64K), K/M suffix
   --active-kv-tokens SIZE    Active tiered KV pool size (auto: max-seq-len, or up to 8M with --no-prefix-caching), K/M suffix
   --max-batched-tokens SIZE  Scheduler token budget per step, K/M suffix (default 2048)
-  --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
-  --no-prefix-caching        Disable cross-request prefix reuse
+  --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for supported 128- or 256-dim KV heads)
+  --no-prefix-caching        Disable cross-request KV prefix reuse
+  --no-vision-caching        Disable image feature reuse and in-flight deduplication
   --mtp [N|auto]             Qwen4 defaults to adaptive MTP unless --draft-model is set (1-7=fixed drafts, 0=off)
-  --draft-model ngram|DIR    Draft model (Qwen4 DFlash2 dir; Qwen3-VL EAGLE3 dir or Qwen3 ngram, greedy-only)
+  --draft-model ngram|DIR    Qwen4 DFlash2 or Qwen3-VL EAGLE3 directory, or greedy Qwen3 ngram
   --vision                   Enable Qwen4 image input
   --image-min-pixels N       Minimum image area before encoding (default 65536)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
@@ -76,6 +77,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_queue = 64u64
     let queue_set = false
     let kv_pool_req = core.KvPoolRequest {}
+    let vision_caching = true
     let explicit_concurrent: Option<u32> = .None
     let offload = core.OffloadPolicy.Fixed(0u32)
     let image_min_pixels = 65536u64
@@ -150,6 +152,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             max_batched_tokens = v.to_u32()
         } else if arg == "--no-prefix-caching" {
             kv_pool_req.prefix_caching = false
+            i += 1u64
+        } else if arg == "--no-vision-caching" {
+            vision_caching = false
             i += 1u64
         } else if arg == "--mtp" && (i + 1u64 == args.len() || args[i + 1u64].starts_with("-")) {
             mtp = .Some(.Auto)
@@ -227,6 +232,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         max_concurrent,
         host_cache_tokens: 0u64,
         prefix_caching: kv_pool_req.prefix_caching,
+        vision_caching,
         max_num_batched_tokens: max_batched_tokens,
         draft_steps,
         dynamic_draft: !(mode is .Fixed(_)),

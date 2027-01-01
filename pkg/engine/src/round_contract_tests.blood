@@ -1,0 +1,101 @@
+namespace engine
+
+// A plain greedy row shares a batch with a peer whose eligibility and sampling
+// can change independently. Use the actual selector, width planner and relay policy.
+@derive(Copy, Eq, Hash)
+priv struct PeerCase {
+    adapter: bool = false
+    supported: bool = false
+    masked: bool = false
+    penalty: bool = false
+    cancelled: bool = false
+    last_token: bool = false
+    single: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PeerChange { Adapter, Support, Mask, Penalty, Cancel, Tail, Limit }
+
+@derive(Copy)
+priv struct RoundContract {}
+
+priv fn check_peer(s: PeerCase, mut broken: Vec<verify.FailureId>) fails { core.EngineError } {
+    let st = std.sync.Shared.new_mutex(SpecMockState {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
+        let model = test_model(8u32, 16u32, 128u32)?
+        defer core.LoadedModel.close(move model)
+        let spec = core.Speculation {
+            max_drafts: 2u32, max_sequences: if s.single { 1u32 } else { 2u32 },
+            ragged_verify_budget: 6u32,
+            supports_adapters: s.supported, inline_greedy: true,
+        }
+        let cfg = Config { prefix_caching: false, max_concurrent: 2u32 }
+        let ch = std.sync.Channel.new<TokenEvent>(8u64)
+        defer std.sync.Channel.release(move ch)
+        let cache = cache_init(model, cfg)?
+        defer cache_close(move cache, model)
+        let running = Vec.new_linear<SeqState>()
+        defer std.Vec.drain_with(move running, { move seq => seq_drop(move seq, mut cache, model, false) })
+        let waiting = Vec.new_linear<SeqState>()
+        defer std.Vec.drain_with(move waiting, { move seq => seq_drop(move seq, mut cache, model, false) })
+        running.push_linear(make_spec_decoding_seq(1, 15, 8, false, mut cache, model, ch.sink()))
+        // A peer with two tokens left can verify only one draft. Keep the base row wide.
+        let peer = make_spec_decoding_seq(2, 15, if s.last_token { 2u32 } else { 3u32 }, false, mut cache, model, ch.sink())
+        if s.adapter { peer.adapter_id = 1u32 }
+        if s.penalty { peer.sampling.frequency_penalty = 0.1f32 }
+        if s.cancelled {
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(peer.cancel, { a => a.store(true, std.sync.Ordering.Release) })
+        }
+        running.push_linear(move peer)
+        if s.masked {
+            let vocab = make_byte_vocab()?
+            defer std.sync.Shared.release(move vocab)
+            let old = std.mem.replace(mut running[1].grammar, Option<grammar.Matcher>.Some(dead_matcher(vocab)))
+            if move old is .Some(m) { grammar.Matcher.close(move m) }
+        }
+        let members = select_speculative_members(running, cache, 128u64, cfg, spec)
+        let widths = plan_speculative_widths(running, members.view_of(), cache, 128u64, cfg, spec)
+        let both = !s.cancelled && !s.last_token && !s.single && (!s.adapter || s.supported)
+        if members != (if both { [0u64, 1u64] } else { [0u64] }) ||
+            widths != (if both { [2u32, 1u32] } else { [2u32] }) {
+            broken.push(verify.FailureId.invariant("members", .Custom("unsafe peer or lost base row")))
+        }
+        let work = next_work(running, mut waiting, .{ first: .None, limit: 2u64 }, cache, 128u64, spec, false)
+        if !s.cancelled && (s.masked || s.penalty || s.single) && work.candidates == 0u64 {
+            broken.push(verify.FailureId.invariant("relay", .Custom("peer disabled verification of the base row")))
+        }
+    }
+}
+
+impl verify.Model<PeerCase, PeerChange> for RoundContract {
+    fn init(_m: Self, mut out: Vec<PeerCase>) { out.push(PeerCase {}) }
+    fn actions(_m: Self, _s: PeerCase, mut out: Vec<PeerChange>) {
+        for c in [PeerChange.Adapter, PeerChange.Support, PeerChange.Mask, PeerChange.Penalty,
+            PeerChange.Cancel, PeerChange.Tail, PeerChange.Limit] { out.push(c) }
+    }
+    fn step(_m: Self, s: PeerCase, c: PeerChange) -> Option<PeerCase> {
+        let n = s
+        match c {
+            .Adapter => n.adapter = !s.adapter
+            .Support => n.supported = !s.supported
+            .Mask => n.masked = !s.masked
+            .Penalty => n.penalty = !s.penalty
+            .Cancel => n.cancelled = !s.cancelled
+            .Tail => n.last_token = !s.last_token
+            .Limit => n.single = !s.single
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: PeerCase, mut broken: Vec<verify.FailureId>) {
+        if (try check_peer(s, mut broken)) is .Err(e) {
+            broken.push(verify.FailureId.invariant("setup", .Custom("$e")))
+        }
+    }
+}
+
+test "verification selection isolates constrained peers from the greedy relay" {
+    let model = verify.spec<RoundContract, PeerCase, PeerChange>(RoundContract {})
+    let space = model.explore(.{ name: "mixed verification" })
+    assert space.is_exhausted() && space.states_len() == 128 && space.generated_edges() == 896
+}

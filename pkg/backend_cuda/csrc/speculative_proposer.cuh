@@ -66,6 +66,9 @@ struct RoundGraphCache {
     }
 };
 
+} // namespace qwen4_spec
+
+namespace speculative {
 // The host matcher needs only the proposals. Reuse the round's output staging
 // until the verifier has masks, then launch sampling and commit in stream order.
 struct MaskedVerify {
@@ -83,7 +86,7 @@ struct MaskedVerify {
         check_cuda(cudaEventRecord(ready, st.copy_stream), "record proposal copy");
     }
 
-    template<class State>
+    template<class Scalar = __half, class State>
     void resume(State& st, const uint32_t* masks, size_t words, int rows, int vocab, bool& poisoned) {
         if (!finish && !words) return;
         if (!finish || !masks || words != static_cast<size_t>(rows) * ((vocab + 31) / 32)) {
@@ -96,8 +99,8 @@ struct MaskedVerify {
         try {
             check_cuda(cudaMemcpyAsync(st.d_logit_masks.ptr, host, bytes, cudaMemcpyHostToDevice,
                                        st.stream), "upload verification masks");
-            perfuse_logit_mask::apply_logit_mask_kernel<fp16><<<rows, 256, 0, st.stream>>>(
-                st.logits_buf.template as<fp16>(), st.d_logit_masks.template as<uint32_t>(),
+            perfuse_logit_mask::apply_logit_mask_kernel<Scalar><<<rows, 256, 0, st.stream>>>(
+                st.logits_buf.template as<Scalar>(), st.d_logit_masks.template as<uint32_t>(),
                 nullptr, rows, vocab);
             check_cuda(cudaGetLastError(), "mask verification rows");
             finish();
@@ -109,6 +112,9 @@ struct MaskedVerify {
         finish = {};
     }
 };
+} // namespace speculative
+
+namespace qwen4_spec {
 
 static constexpr uint32_t MAX_MTP_DRAFTS = 7;
 static constexpr uint32_t MAX_SPEC_DRAFTS = 32;

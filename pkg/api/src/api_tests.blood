@@ -390,7 +390,10 @@ priv fn loopback_run_server(
     defer cache.release()
     provide { tokenizer.Encoding.CachedBpe(tok, cache) } {
         match opts.protocol {
-            .Qwen3ChatML => provide { PromptFormatter.Qwen3(opts.image_input.is_some()), OutputCodec.Text } {
+            .Qwen3ChatML if opts.image_input.is_some() => provide { PromptFormatter.Qwen3(true), OutputCodec.Qwen3Vl } {
+                loopback_run_with_adapters(fix, opts, tok.vocab)
+            }
+            .Qwen3ChatML => provide { PromptFormatter.Qwen3(false), OutputCodec.Text } {
                 loopback_run_with_adapters(fix, opts, tok.vocab)
             }
             .Qwen4XmlTools => provide { PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
@@ -957,7 +960,7 @@ test "Qwen adapters preserve chat boundaries, stream parsing and structured matc
     let enc_q4 = provide { tokenizer.Encoding.CachedBpe(tok_q4, cache), PromptFormatter.Qwen4 } {
         PromptFormatter.format(q4_req, [q4_req.tools[0].schema_json.clone()])?
     }
-    assert enc_q4.prefix_hints.len() == 2u64
+    assert enc_q4.prefix_hints.len() == 3u64
     assert tok_q4.decode(enc_q4.token_ids.view_of()[0u64..enc_q4.prefix_hints[0]], false).ends_with("</tool_call><|im_end|>\n")
     assert tok_q4.decode(enc_q4.token_ids.view_of()[0u64..enc_q4.prefix_hints[1]], false).ends_with("<|im_start|>system\nBe crisp.<|im_end|>\n")
 
@@ -1037,6 +1040,38 @@ test "Qwen adapters preserve chat boundaries, stream parsing and structured matc
         )?
         let .Some(mq4t) = move m_q4_think_json else { assert false; return }
         grammar.Matcher.close(move mq4t)
+    }
+}
+
+test "Qwen4 first-turn image prompts checkpoint the input before the sampling tail" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let cache = tokenizer.TokenCache.new()
+    defer cache.release()
+    let vocab = vocab_cache_new(320u32, [301u32])
+    defer vocab_cache_drop(move vocab)
+    let cfg = LlmPreprocConfig {
+        image_input: .Some(ImageInput { token: 307u32, limit: core.ImageLimit.model_default() }),
+        image_dir: "", model_id: "base", max_seq_len: 1024u32, defaults: GenerationDefaults {},
+    }
+    let uri = make_test_png_data_uri(256u32, 256u32)
+    let body = """
+    {"model":"base","messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"$uri"}},
+        {"type":"text","text":"List the visible objects and their colors."}
+    ]}],"response_format":{"type":"json_object"},"temperature":0}
+    """
+    provide { std.sys.Host, tokenizer.Encoding.CachedBpe(tok, cache), PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
+        let req = prepare_chat_request(body, cfg, tok.vocab, vocab)?
+        let PreparedGeneration { prompt_ids, prefix_hints, images, matcher, .. } = move req
+        defer close_opt_matcher(move matcher)
+        let n = prompt_ids.len()
+        let policy = core.PrefixCachePolicy { mode: .RecurrentAnchor }
+        let img = images[0]
+        let end = (img.start + img.rows * img.cols).to_u64()
+        let .Some(at) = policy.plan_prefill_capture_target(0, n, 0, n, prefix_hints.view_of(), .None, 16, end)
+            else { assert false; return }
+        let tail = tok.decode(prompt_ids.view_of()[at..n], false)
+        assert at >= end && tail.contains("<|im_start|>assistant\n")
     }
 }
 
@@ -1132,11 +1167,13 @@ test "HTTP worker path forwards encoded prefix_hints into engine.Request" {
             (c.ok, c.ids.clone(), c.hints.clone())
         })
         assert got_ok
-        assert got_hints.len() == 1u64
+        assert got_hints.len() == 2u64
         let h = got_hints[0]
         assert h > 0u64 && h < got_ids.len()
         assert tok.decode(got_ids.view_of()[0u64..h], false)
             .ends_with("<|im_start|>system\nbe concise<|im_end|>\n")
+        assert tok.decode(got_ids.view_of()[0u64..got_hints[1]], false)
+            .ends_with("<|im_start|>user\nhello<|im_end|>\n")
     }
 }
 
