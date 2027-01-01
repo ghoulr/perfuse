@@ -18,4 +18,4 @@
 
 ## GLM-5.3-Flash
 
-[Mia EXL3 2.5 bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) 支持文本聊天和工具调用。已在 Radeon 8060S、128 GiB 统一内存上验证。模型使用按需分配的缓存，不支持跨请求前缀复用。主快照不含 NextN，启用 NextN 需另备[官方草稿层](../benchmarks/results.md#智谱-nextn-草稿层的-bf16-基准)。
+[Mia EXL3 2.5 bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) 支持文本聊天和工具调用。已在 Radeon 8060S、128 GiB 统一内存上验证。默认最多 4 路共享 256K token 的 FP16 缓存，每页 16 个 token。无草稿时默认跨请求复用前缀，可用 `--no-prefix-caching` 关闭。NextN 和 ngram 使用连续缓存，不跨请求复用前缀。主快照不含 NextN，启用 NextN 需另备[官方草稿层](../benchmarks/results.md#智谱-nextn-草稿层的-bf16-基准)。

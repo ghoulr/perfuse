@@ -374,6 +374,7 @@ inline int multiply(cudaStream_t stream, const Matrix& m, int rows, int inputs, 
     return count;
 }
 
+template<bool RoundHad = false>
 __device__ __forceinline__ void transform_to_smem(const fp16* __restrict__ x_row,
                                                   const fp16* __restrict__ suh_k,
                                                   fp16* dst, int lane) {
@@ -383,6 +384,13 @@ __device__ __forceinline__ void transform_to_smem(const fp16* __restrict__ x_row
     #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(a.v[j], w.v[j]));
     had128(v, lane);
+#if defined(__HIP_PLATFORM_AMD__)
+    // Keep the FP32 Hadamard scale rounding before conversion to FP16, as in write_tile.
+    if constexpr (RoundHad) {
+        #pragma unroll
+        for (float& a : v) asm volatile("" : "+v"(a));
+    }
+#endif
     Pack<fp16> result;
     #pragma unroll
     for (int j = 0; j < 4; ++j) result.v[j] = fp16(v[j]);
@@ -1493,7 +1501,7 @@ __global__ void finish_pair(const float* partial, const fp16* svh0, const fp16* 
 
 #include "exl3_prefill.cuh"
 
-template<class Output>
+template<int PrefillRows = 33, class Output>
 void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride, const fp16* x,
              Output* y, const Workspace& scratch, bool residual, const Matrix* gate = nullptr) {
     if (m.fitq.data) {
@@ -1543,7 +1551,7 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         }
         return;
     }
-    if (mul1 && total > 32 && is_mul1_dense(m.rate2)) {
+    if (mul1 && total >= PrefillRows && is_mul1_dense(m.rate2)) {
         dispatch_mul1_dense(m.rate2, [&](auto rate_tag) {
             prefill::project_prefill_mul1<decltype(rate_tag)::value>(
                 stream, m, total, inputs, stride, x, y, transformed, partial, residual);

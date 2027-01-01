@@ -1409,6 +1409,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         let m_mtp = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp")?
         defer LoadedModel.close(move m_mtp)
         assert !m_mtp.speculation.full_width_single && m_mtp.speculative_rounds()
+        assert m_mtp.meta.arch_spec().reuse_prefix(true) && m_df.meta.arch_spec().reuse_prefix(true)
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
         })
@@ -1450,6 +1451,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, eagle_dir.path())?
         defer LoadedModel.close(move m_eagle)
         assert m_eagle.speculative_rounds() && m_eagle.speculation.inline_greedy
+        assert m_eagle.meta.arch_spec().reuse_prefix(true)
         std.sync.Shared.with_mutex(st, { s =>
             assert s.events.contains("configure_eagle3")
             assert !s.events.contains("configure_dflash2")
@@ -1949,7 +1951,8 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
     }
 }
 
-test "GLM-5.3 Flash keeps recurrent pages private and loads only EXL3 text weights" {
+@tag("architecture")
+test "GLM-5.3 Flash reuses prefixes only without drafts and loads only EXL3 text weights" {
     let st = std.sync.Shared.new_mutex(DFlash2CoreState {})
     defer std.sync.Shared.release_mutex(move st)
     provide { std.sys.Host, DFlash2CoreRunnerWeights(st), FakeRunner } {
@@ -1968,12 +1971,19 @@ test "GLM-5.3 Flash keeps recurrent pages private and loads only EXL3 text weigh
         assert meta.capabilities().chat_protocol == .Some(.Glm5) && meta.arch_spec().max_concurrent == 4
         assert meta.arch_spec().speculative == .ExternalMtp(3)
         assert (try meta.resolve_kv_pool_plan(.{ max_seq_len: meta.max_position_embeddings + 1 })).is_err()
-        assert meta.capabilities().requires_recurrent_state && !meta.arch_spec().reuse_prefix(true)
+        assert meta.capabilities().requires_recurrent_state && meta.arch_spec().reuse_prefix(true)
         assert meta.eos_token_ids == [154820u32,154827u32,154829u32]
         assert meta.resolve_kv_pool_plan(.{})?.max_seq_len == 262144
         let plan = meta.resolve_kv_pool_plan(.{ kv_cache_tokens: 524288 })?
         assert plan.max_seq_len == 524288 && plan.gpu_kv_tokens == 524288 && plan.host_l2_tokens == 0
         assert plan.active_kv_blocks == 32768 && plan.gpu_kv_blocks_arg == 0
+        let split = KvPoolRequest { kv_cache_tokens: 524288, gpu_kv_tokens: 262144 }
+        assert meta.resolve_kv_pool_plan(split)?.host_l2_tokens == 262144
+        for draft in ["ngram", "nextn"] {
+            assert meta.resolve_kv_pool_plan(split, draft)?.host_l2_tokens == 0
+        }
+        split.prefix_caching = false
+        assert meta.resolve_kv_pool_plan(split)?.host_l2_tokens == 0
         assert (try inspect_model_meta(dir.path(), .{ enable_vision: true })).is_err()
         meta.kv_cache_dtype = .Int4
         assert (try meta.resolve_kv_pool_plan(.{})).is_err()
@@ -1985,12 +1995,16 @@ test "GLM-5.3 Flash keeps recurrent pages private and loads only EXL3 text weigh
             "lm_head.trellis":{"dtype":"I16","shape":[1],"data_offsets":[8,10]}
         }"#, Vec.filled(10, 0u8))?
         let plain = LoadedModel.from_dir(dir.path(), 524288, 32768)?
-        assert !plain.speculative_rounds()
+        assert !plain.speculative_rounds() && plain.meta.arch_spec().reuse_prefix(true)
         LoadedModel.close(move plain)
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights == ["model.embed_tokens.weight", "hc_head.scale", "lm_head.trellis"]
         })
+        let custom = LoadedModel.from_dir(dir.path(), 4096, 512, 8)?
+        assert !custom.meta.arch_spec().reuse_prefix(true)
+        LoadedModel.close(move custom)
         let ngram = LoadedModel.from_dir(dir.path(), 4096, 256, 16, .{}, "ngram")?
+        assert !ngram.meta.arch_spec().reuse_prefix(true)
         assert ngram.speculation == Speculation { max_drafts: 3, max_sequences: 1, greedy_only: true }
         LoadedModel.close(move ngram)
         assert_load_invalid_config(try LoadedModel.from_dir(dir.path(), 4096, 256, 16, .{}, "mtp"))
@@ -2005,6 +2019,7 @@ test "GLM-5.3 Flash keeps recurrent pages private and loads only EXL3 text weigh
             "model.language_model.layers.45.eh_proj.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}
         }"#, Vec.filled(2, 0u8))?
         let nextn = LoadedModel.from_dir(dir.path(), 4096, 256, 16, .{}, draft_dir.path())?
+        assert !nextn.meta.arch_spec().reuse_prefix(true)
         assert nextn.draft_label == "spec=glm-mtp" && nextn.speculation.greedy_only && nextn.speculation.adapt_by_rate
         LoadedModel.close(move nextn)
         std.sync.Shared.with_mutex(st, { s =>

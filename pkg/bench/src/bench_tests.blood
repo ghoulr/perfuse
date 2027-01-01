@@ -73,6 +73,53 @@ test "passkey recall requires standalone text" {
     assert recalled("PK-ABCD-1234X, PK-ABCD-1234.", "PK-ABCD-1234")
 }
 
+test "model defaults omit sampling and thinking without changing long inputs" {
+    let legacy = parse(.Long, ["--output", "out"])?
+    let cfg = parse(.Long, ["--output", "out", "--model-defaults", "--endpoint", "completions"])?
+    let blocks: Vec<str> = ["First paragraph.", "Second paragraph."]
+    let (turns, key) = long_prompt(legacy, blocks, 1024, "run", 1, 0, 0.5)
+    let (same, passkey) = long_prompt(cfg, blocks, 1024, "run", 1, 0, 0.5)
+    assert same[1].content == turns[1].content && passkey == key
+    let original = sampled(legacy, turns, 128, key)?
+    let body = std.json.Cursor.new(original.body)
+    assert body.field("seed")?.as_u64()? == 42
+    assert body.field("temperature")?.as_f64()? == 0.0
+    assert body.field("top_p")?.as_f64()? == 1.0
+    assert !body.field("enable_thinking")?.as_bool()?
+    assert !body.field("chat_template_kwargs")?.field("enable_thinking")?.as_bool()?
+    let solo = parse(.Solo, ["--model-defaults", "--output", "out"])?
+    for job in [sampled(solo, turns, 128, "")?, sampled(cfg, same, 128, key)?] {
+        let fields = std.json.decode<Map<str, std.json.Value>>(job.body)?
+        assert fields.len() == 5
+        assert fields.contains(if job.completions { "prompt" } else { "messages" })
+        assert fields.contains("model") && fields.contains("max_tokens")
+        assert fields.contains("stream") && fields.contains("stream_options")
+    }
+}
+
+test "model defaults reject conflicting options in either order" {
+    let conflicts: Vec<Vec<str>> = [
+        ["solo", "--seed", "42", "--model-defaults"],
+        ["long", "--model-defaults", "--temperature", "0"],
+        ["long", "--top-p", "1", "--model-defaults"],
+        ["solo", "--model-defaults", "--thinking-mode", "off"],
+        ["solo", "--extra-body", r#"{"top_k":1}"#, "--model-defaults"],
+        ["prefix", "--model-defaults"],
+    ]
+    for args in mut conflicts {
+        args.push("--output")
+        args.push("out")
+        let reason = try {
+            let _ = plan(args)?
+            ""
+        } catch {
+            Invalid { reason } => reason
+            _ => ?
+        }
+        assert reason.starts_with("Cannot combine --model-defaults with ") || reason == "Unexpected benchmark option: --model-defaults"
+    }
+}
+
 test "sampled extra-body honors max_completion_tokens precedence like the server" {
     let turns: Vec<Turn> = [Turn { role: "user", content: "hi" }]
     let cfg = Config { extra: r#"{"max_completion_tokens":32}"# }

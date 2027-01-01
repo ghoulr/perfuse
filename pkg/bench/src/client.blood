@@ -8,6 +8,7 @@ priv struct Job {
     needle: str = ""
     completions: bool = false
     allow_reasoning: bool = false
+    timeout_ms: u64 = 600000
 }
 
 @derive(std.Json)
@@ -177,7 +178,7 @@ priv fn burst(url: str, jobs: Vec<Job>) -> Vec<Row>
         let path = if job.completions { "completions" } else { "chat/completions" }
         let req = http.ClientRequest.post("$url/v1/$path")
             .with_json_body(job.body)
-            .with_timeout(.{ total_ms: 600000, headers_ms: 600000, idle_ms: 600000 })
+            .with_timeout(.{ total_ms: job.timeout_ms, headers_ms: job.timeout_ms, idle_ms: job.timeout_ms })
         if std.sys.Env.var("BENCH_API_KEY") is .Some(key) { req = req.with_bearer(key)? }
         requests.push(move req)
     }

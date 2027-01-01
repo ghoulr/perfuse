@@ -107,6 +107,7 @@ struct Layer {
 
 struct Segment {
     int slot, pos, start, rows;
+    const int32_t* tables = nullptr;
 };
 
 struct Engine {
@@ -118,6 +119,14 @@ struct Engine {
     FfnScratch ffn_scratch;
     DeviceBuf streams_buf, input, output, selected;
     int length[max_sequences]{};
+
+    template<class Layout>
+    void init_pages(Layout& layout, int blocks, int block_size) {
+        if (block_size != mla::page)
+            throw std::runtime_error("GLM MLA requires 16-token pages");
+        for (int i = 3; i < layer_count; i += 4)
+            layers[i].mla.init_pages(layout, blocks);
+    }
 
     bool release(int slot, cudaStream_t stream) {
         length[slot] = 0;
@@ -174,7 +183,7 @@ struct Engine {
             for (int j = 0; j < count; ++j) {
                 const auto& s = segments[j];
                 const size_t off = size_t(s.start) * width;
-                if (i % 4 == 3) l.mla.forward(st, x + off, y + off, s.rows, s.slot, s.pos);
+                if (i % 4 == 3) l.mla.forward(st, x + off, y + off, s.rows, s.slot, s.pos, false, s.tables);
                 else l.kda.forward(st, x + off, y + off, s.rows, s.slot, s.pos);
             }
             l.attention.post(st, streams, y, rows);

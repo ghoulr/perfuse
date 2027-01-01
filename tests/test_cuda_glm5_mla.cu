@@ -87,7 +87,8 @@ std::vector<float> pool(const __half* x) {
 }
 
 // Independent causal selection and expanded K/V attention, before output projection.
-void check_row(const __half* x, int n, const __half* y) {
+void check_row(const __half* x, int n, const __half* y,
+               std::initializer_list<int> heads = {0, 5, 15}) {
     const __half* last = x + (n - 1) * 4096;
     auto q = normalize(last, 1536);
     std::vector<std::pair<double, int>> scores;
@@ -110,7 +111,7 @@ void check_row(const __half* x, int n, const __half* y) {
         kv.push_back(normalize(x + 4096 * t + 1536, 512));
     }
     float error = 0;
-    for (int h : {0, 5, 15}) {
+    for (int h : heads) {
         std::vector<double> logits;
         for (auto& latent : kv) {
             double s = 0;
@@ -162,7 +163,10 @@ void check_cache_growth(cudaStream_t stream) {
             size_t old = c.kv.bytes;
             c.ensure(pos, batch, limit, stream, i);
             if (old != c.kv.bytes) ++growing;
-            if (!pos) check_cuda(cudaMemsetAsync(c.kv.ptr, i + 1, 1, stream), "seed MLA prefix");
+            if (!pos) {
+                check_cuda(cudaMemsetAsync(c.kv.ptr, i + 1, 1024, stream), "seed MLA prefix");
+                check_cuda(cudaMemsetAsync(c.pools.ptr, i + 1, 256, stream), "seed index prefix");
+            }
         }
         if (pos >= 65536) require(growing <= 1, "concurrent long-context MLA reallocations");
         check_cuda(cudaStreamSynchronize(stream), "finish prefill batch");
@@ -170,10 +174,71 @@ void check_cache_growth(cudaStream_t stream) {
     for (int i = 0; i < 12; ++i) {
         auto& c = caches[i];
         require(c.kv.bytes == size_t(limit) * glm5::mla::latent * 2, "MLA cache capacity");
-        require(c.kv.download<uint8_t>(1, stream)[0] == i + 1, "lost MLA prefix during growth");
+        require(c.kv.download<uint8_t>(1024, stream) == std::vector<uint8_t>(1024, i + 1), "lost MLA prefix during growth");
+        require(c.pools.download<uint8_t>(256, stream) == std::vector<uint8_t>(256, i + 1), "lost index prefix during growth");
         require(c.release(stream), "release grown MLA cache");
     }
     std::puts("256K staggered MLA cache growth passed");
+}
+
+void check_pages(State& s, DeviceBuf& input, DeviceBuf& out, const std::vector<__half>& first,
+                 const std::vector<__half>& crossing) {
+    struct Layout {
+        std::vector<std::pair<DeviceBuf*, size_t>> planes;
+        void add(DeviceBuf& buf, size_t bytes) { planes.emplace_back(&buf, bytes); }
+    } layout;
+    constexpr int blocks = 277, page = 16;
+    const int split = first.size() / 4096, count = split + crossing.size() / 4096;
+    auto& layer = s.layer;
+    layer.init_pages(layout, blocks);
+    require(layout.planes.size() == 2 && layout.planes[0].second == 16384 &&
+            layout.planes[1].second == 1024, "MLA page layout");
+    constexpr size_t recent_bytes = glm5::Mla::recent_bytes;
+    require(layer.paged_recent.bytes == 4 * recent_bytes, "MLA checkpoint slots");
+    std::vector<int32_t> ids(blocks);
+    for (int i = 0; i < blocks; ++i) ids[i] = (97 * i + 11) % blocks;
+    DeviceBuf table;
+    table.upload(ids, s.stream);
+    auto forward = [&](int slot, int pos, int rows, int src) {
+        layer.forward(s, input.as<__half>() + src * 4096, out.as<__half>(), rows, slot, pos,
+                      false, table.as<int32_t>());
+        return out.download<__half>(rows * 4096, s.stream);
+    };
+    require(forward(2, 0, split, 0) == first, "paged dense MLA mismatch");
+
+    // Fork at 2047. Share the full pages and copy the partial page and unfinished index group.
+    const int tail = split / page;
+    for (auto [buf, bytes] : layout.planes) {
+        auto* base = buf->as<uint8_t>();
+        check_cuda(cudaMemcpyAsync(base + ids.back() * bytes, base + ids[tail] * bytes, bytes,
+                                   cudaMemcpyDeviceToDevice, s.stream), "fork MLA page");
+    }
+    auto* recent = layer.paged_recent.as<uint8_t>();
+    check_cuda(cudaMemcpyAsync(recent + recent_bytes, recent + 2 * recent_bytes, recent_bytes,
+                               cudaMemcpyDeviceToDevice, s.stream), "restore MLA index tail");
+    forward(2, split, 1, 0);
+    std::swap(ids[tail], ids.back());
+    table.upload(ids, s.stream);
+    require(forward(1, split, count - split, split) == crossing, "restored sparse MLA mismatch");
+    const auto& cache = layer.slots[3];
+    auto history = layer.paged_recent.download<uint8_t>(2 * recent_bytes, s.stream);
+    auto expected_history = cache.recent.download<uint8_t>(recent_bytes, s.stream);
+    require(!std::memcmp(history.data() + recent_bytes, expected_history.data(), recent_bytes),
+            "restored MLA index history mismatch");
+    auto compare = [&](DeviceBuf& buf, const DeviceBuf& ref, int rows, int width, int per_page) {
+        auto data = buf.download<uint16_t>(buf.bytes / 2, s.stream);
+        auto expected = ref.download<uint16_t>(rows * width, s.stream);
+        for (int i = 0; i < rows; ++i) {
+            int row = ids[i / per_page] * per_page + i % per_page;
+            require(!std::memcmp(&data[row * width], &expected[i * width], width * 2), "MLA page content");
+        }
+    };
+    compare(layer.paged_kv, cache.kv, count, 512, page);
+    compare(layer.paged_pools, cache.pools, count / 4, 128, page / 4);
+    auto decode = forward(1, count, 1, 0);
+    layer.forward(s, input.as<__half>(), out.as<__half>(), 1, 3, count);
+    require(decode == out.download<__half>(4096, s.stream), "paged MLA decode mismatch");
+    std::puts("MLA shuffled pages, partial-page fork and sparse decode passed");
 }
 
 void run() {
@@ -193,9 +258,21 @@ void run() {
         return out.download<__half>(rows * 4096, s.stream);
     };
     auto first = forward(3, 0, 2047);
-    for (int n : {1, 13, 2047}) check_row(x.data(), n, first.data() + (n - 1) * 4096);
+    for (int n : {1, 13, 256, 257, 2047}) check_row(x.data(), n, first.data() + (n - 1) * 4096);
     auto crossing = forward(3, 2047, count - 2047);
     for (int n : {2051, 2052, count}) check_row(x.data(), n, crossing.data() + (n - 2048) * 4096);
+    // The mock output projection exposes only the first 16 heads. Check every other
+    // head tile before projection, including the incomplete group after sparse selection.
+    constexpr int width = glm5::mla::heads * glm5::mla::dim;
+    std::vector<__half> projected(width);
+    check_cuda(cudaMemcpy(projected.data(), s.glm.mla_scratch.q + (count - 2048) * width,
+                          width * sizeof(__half), cudaMemcpyDeviceToHost), "read MLA head tiles");
+    check_row(x.data(), count, projected.data(), {16, 31, 32, 47, 48, 63});
+    check_pages(s, input, out, first, crossing);
+    auto short_prefill = forward(0, 0, 9);
+    check_row(x.data(), 9, short_prefill.data() + 8 * 4096);
+    auto short_decode = forward(0, 9, 8);
+    check_row(x.data(), 17, short_decode.data() + 7 * 4096);
     forward(0, 0, 6);
     for (int i = 2050 * 4096; i < count * 4096; ++i) x[i] = __float2half(dist(rng));
     input.upload(x, s.stream);

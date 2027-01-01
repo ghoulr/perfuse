@@ -11220,7 +11220,7 @@ test "GLM-5.3 cold replay keeps four recurrent slots contiguous and releases the
         let meta = dense_meta(16, false)
         meta.glm5 = true
         let loaded = core.ModelRunner.load_model(move meta, .{ num_kv_blocks: 4, block_size: 4 })?
-        let prepared = PreparedEngine.prepare(move loaded, .{ max_num_batched_tokens: 8 })?
+        let prepared = PreparedEngine.prepare(move loaded, .{ max_num_batched_tokens: 8, prefix_caching: false })?
         defer PreparedEngine.close(move prepared)
         let cfg = prepared.cfg
         let model = prepared.model
@@ -11250,5 +11250,53 @@ test "GLM-5.3 cold replay keeps four recurrent slots contiguous and releases the
         std.sync.Shared.with_mutex(st, { s =>
             assert s.seq_len.is_empty() && s.ckpt_saves == 0 && s.ckpt_restores == 0 && s.kv_copies == 0
         })
+    }
+}
+
+@tag("architecture")
+test "GLM-5.3 prefix reuse restores partial pages and keeps a sampling tail" {
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let meta = dense_meta(128, false)
+        meta.glm5 = true
+        let model = core.LoadedModel.from_meta(move meta, "", 128, 16)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 1, host_cache_tokens: 0 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+        let (cold, miss) = d.run_single(model, cfg, make_prompt(10, 91), 1, [], greedy, [77])
+        let (repeat, hit) = d.run_single(model, cfg, make_prompt(10, 91), 1, [], greedy, [77])
+        assert miss == 0 && hit == 77 && repeat == cold
+        let (extended, exact) = d.run_single(model, cfg, make_prompt(10, 100), 1)
+        assert exact == 91
+        assert extended == cold_reference_tokens(model, cfg, make_prompt(10, 100), 1, [])?
+    }
+}
+
+@tag("architecture")
+test "recurrent checkpoint pressure retains the latest prompt replay boundary" {
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let meta = dense_meta(16384, false)
+        meta.glm5 = true
+        meta.config.vocab_size = 65536
+        let model = core.LoadedModel.from_meta(move meta, "", 16384, 4096)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 4, max_num_batched_tokens: 2048, host_cache_tokens: 0 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let sampling = core.SamplingParams { temperature: 1.0f32, top_p: 0.95f32 }
+        for base in [1000u32, 11000u32, 21000u32] {
+            let (cold, miss) = d.run_single(model, cfg, make_prompt(base, 8192), 16, [], sampling)
+            let (replay, hit) = d.run_single(model, cfg, make_prompt(base, 8192), 16, [], sampling)
+            assert miss == 0 && hit >= 6144 && replay == cold
+            let (_, extended) = d.run_single(model, cfg, make_prompt(base, 9216), 16, [], sampling)
+            assert extended >= 8192
+            let (_, again) = d.run_single(model, cfg, make_prompt(base, 8192), 16, [], sampling)
+            assert again >= 6144
+        }
     }
 }

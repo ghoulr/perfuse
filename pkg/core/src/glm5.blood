@@ -7,7 +7,7 @@ priv fn glm5_arch_spec() -> ArchSpec {
         resident_kv_default: .Some(262144u64),
         chat_protocol: .Some(.Glm5),
         state_mode: .RecurrentAnchor,
-        prefix_stable: false,
+        prefix_stable: true,
         has_aux_weights: true,
         speculative: .ExternalMtp(3u32),
     }
@@ -25,7 +25,7 @@ priv fn validate_glm5(cur: std.json.Cursor, cfg: ModelConfig) fails { std.json.B
 }
 
 priv fn load_glm5(
-    move meta: ModelMeta, request: LoadRequest, caps: ModelCapabilities,
+    move base_meta: ModelMeta, request: LoadRequest, caps: ModelCapabilities,
 ) -> LoadedModel needs { std.sys.Fs, WeightLoader } fails { EngineError } {
     let .ExternalMtp(limit) = caps.speculative else {
         fail EngineError.InvalidConfig { msg: "missing GLM-5.3 NextN capabilities" }
@@ -36,6 +36,8 @@ priv fn load_glm5(
     if nextn && !file_exists(std.path.join(draft, "model.safetensors.index.json"))? {
         fail EngineError.InvalidConfig { msg: "GLM-5.3 requires indexed NextN weights in --draft DIR" }
     }
+    let meta = move base_meta
+    meta.architecture = .Some(execution_spec(meta, draft, request.block_size)?)
     let handle = WeightLoader.init_model(meta, false)?
     errdefer WeightLoader.destroy_model(handle)
     let (speculation, label) = if draft.is_empty() { (Speculation {}, "") } else {

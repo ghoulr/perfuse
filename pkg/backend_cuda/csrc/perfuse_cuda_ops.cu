@@ -2407,7 +2407,7 @@ struct PenaltyStatePool {
     DeviceBuf gen_counts;  // [capacity, vocab_size] uint32_t
     DeviceBuf prompt_seen; // [capacity, mask_words] uint32_t
 
-    // Standalone slot pool used when qwen4 is not active (dense models).
+    // GLM also uses these slots for its fixed-size recurrent state.
     std::unordered_map<uint64_t, int> standalone_seq_map;
     std::vector<int> standalone_free_slots;
     // Sequences explicitly seeded via perfuse_cuda_seed_penalty_state; consumed on pos-0 submit_step.
@@ -2628,6 +2628,8 @@ struct Qwen3CudaState {
     bool stable_rows() const {
         return adapters.max_rank || (!use_exl3 && !qwen4 && fixed_attention_layout(cfg, block_size));
     }
+
+    bool glm_paged() const { return use_glm5 && !glm_rounds && block_size == glm5::mla::page; }
 
     bool stable_bf16() const { return stable_rows() && !cfg.use_fp8; }
 
@@ -3091,9 +3093,14 @@ struct Qwen3CudaState {
 
     void glm_linear(const Linear& w, const __half* x, __half* y, int rows) {
         if (w.weight.ptr) return glm_dense(w.weight.as<__half>(), x, y, rows, w.inputs, w.outputs);
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int prefill_rows = 9;
+#else
+        constexpr int prefill_rows = 33;
+#endif
         int offset = 0;
         for (const auto& m : w.quantized) {
-            exl3::project(stream, m, rows, w.inputs, w.outputs, x, y + offset, exl_scratch, false);
+            exl3::project<prefill_rows>(stream, m, rows, w.inputs, w.outputs, x, y + offset, exl_scratch, false);
             offset += m.outputs;
         }
         check_cuda(cudaGetLastError(), "GLM EXL3 projection");
@@ -4933,6 +4940,7 @@ struct Qwen3CudaState {
                 glm.length[seg.slot] = 0;
                 if (glm_rounds) glm_rounds->remember(*this, device.tokens + seg.start, seg.rows,
                                                       seg.slot, seg.pos, out_tokens_dev.as<uint32_t>());
+                if (glm_paged()) segments[s].tables = device.tables + s * stride;
             }
             glm.forward(*this, device.tokens, T, segments, num_seqs, device.indices, NS, logits_buf.as<__half>());
             if (glm_rounds && glm_rounds->mtp) {
@@ -5547,6 +5555,12 @@ struct Qwen3CudaState {
         }
     }
 
+    int find_seq_slot(uint64_t seq_id) const {
+        if (qwen4) return qwen4->find_seq_slot(seq_id);
+        auto it = penalty_state.standalone_seq_map.find(seq_id);
+        return it == penalty_state.standalone_seq_map.end() ? -1 : it->second;
+    }
+
     void seed_penalty_state(
         uint64_t seq_id,
         const uint32_t* seen_tokens_ptr,
@@ -5623,18 +5637,26 @@ struct Qwen3CudaState {
     // Revisit live buffers after pool growth; never retain device addresses in the checkpoint layout.
     template <typename Visit>
     void checkpoint_segments(Visit visit) {
-        if (!qwen4) return;
-        qwen4->checkpoint_segments(visit);
-        if (qwen4_mtp) {
-            qwen4_mtp->checkpoint_segments(qwen4->cfg.hc_count * cfg.hidden_size, visit);
-            if (qwen4_mtp_rounds) qwen4_mtp_rounds->draft_head.checkpoint_segments(visit);
-        }
+        if (glm_paged()) {
+            for (auto& layer : glm.layers) {
+                if (layer.kda.slots.ptr) visit(layer.kda.slots, glm5::Kda::slot_bytes);
+                else visit(layer.mla.paged_recent, glm5::Mla::recent_bytes);
+            }
+        } else if (qwen4) {
+            qwen4->checkpoint_segments(visit);
+            if (qwen4_mtp) {
+                qwen4_mtp->checkpoint_segments(qwen4->cfg.hc_count * cfg.hidden_size, visit);
+                if (qwen4_mtp_rounds) qwen4_mtp_rounds->draft_head.checkpoint_segments(visit);
+            }
+        } else return;
         if (penalty_state.mask_words) visit(penalty_state.prompt_seen, penalty_state.mask_words * sizeof(uint32_t));
     }
 
     void init_state_pools() {
         KvLayout layout{num_kv_blocks, block_size, {}, {}};
-        if (qwen4) {
+        if (glm_paged()) {
+            glm.init_pages(layout, num_kv_blocks, block_size);
+        } else if (qwen4) {
             qwen4->append_planes(layout, k_cache, v_cache);
             if (qwen4_mtp) qwen4_mtp->append_planes(layout, *qwen4);
         } else if (!dense_tiered.empty()) {
@@ -5690,16 +5712,15 @@ struct Qwen3CudaState {
 
     void transfer_checkpoint_payload(int slot, void* ckpt_gpu_buf, bool restore) {
         const auto& lay = ckpt_pool.layout;
-        const bool with_mtp = (qwen4_mtp && qwen4_mtp->initialized);
-        const int flat_dim = static_cast<int>(qwen4->cfg.hc_count * cfg.hidden_size);
-        auto* head = (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->draft_head.enabled)
-            ? &qwen4_mtp_rounds->draft_head : nullptr;
-
-        if (with_mtp) qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, flat_dim, stream);
-        if (head) head->ensure_capacity(qwen4->pool_capacity, stream);
-        if (penalty_state.mask_words) {
-            penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
-            if (restore) penalty_state.zero_gen_counts_slot_gpu(slot, stream);
+        if (qwen4) {
+            if (qwen4_mtp && qwen4_mtp->initialized)
+                qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, qwen4->cfg.hc_count * cfg.hidden_size, stream);
+            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->draft_head.enabled)
+                qwen4_mtp_rounds->draft_head.ensure_capacity(qwen4->pool_capacity, stream);
+            if (penalty_state.mask_words) {
+                penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
+                if (restore) penalty_state.zero_gen_counts_slot_gpu(slot, stream);
+            }
         }
 
         auto* cursor = static_cast<uint8_t*>(ckpt_gpu_buf);
@@ -5750,8 +5771,8 @@ struct Qwen3CudaState {
         const uint32_t* tail_tokens_ptr,
         size_t tail_tokens_len
     ) {
-        if (!finalized || !qwen4) {
-            throw std::runtime_error("checkpoint_save requires a finalized Qwen4 model");
+        if (!finalized || !ckpt_pool.layout.total_bytes) {
+            throw std::runtime_error("checkpoint_save requires a finalized model with checkpoint support");
         }
         if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
             (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
@@ -5764,12 +5785,12 @@ struct Qwen3CudaState {
         if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
             throw std::runtime_error("prefix_len out of range for checkpoint_save");
         }
-        const int slot = qwen4->find_seq_slot(seq_id);
+        const int slot = find_seq_slot(seq_id);
         if (slot < 0) {
             throw std::runtime_error("checkpoint_save unknown sequence id");
         }
-        const bool seq_vision = qwen4->seq_has_vision(seq_id);
-        if (qwen4->committed_len(seq_id) != prefix_len) {
+        const uint32_t committed = qwen4 ? qwen4->committed_len(seq_id) : glm.length[slot];
+        if (committed != prefix_len) {
             throw std::runtime_error("checkpoint_save prefix_len does not match committed sequence length");
         }
         state_io::CheckpointEntry entry;
@@ -5785,7 +5806,7 @@ struct Qwen3CudaState {
             if (token_history.ptr) entry.mtp_progress_period = pr.period;
         }
 
-        if (qwen4->has_ple && qwen4->cfg.ngram_size > 1) {
+        if (qwen4 && qwen4->has_ple && qwen4->cfg.ngram_size > 1) {
             if (qwen4->ple_stream)
                 check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple for checkpoint_save");
             entry.ple_hist = qwen4->ple_hist_pool[slot];
@@ -5793,7 +5814,7 @@ struct Qwen3CudaState {
         }
 
         entry.prefix_len = prefix_len;
-        entry.has_vision = seq_vision;
+        entry.has_vision = qwen4 && qwen4->seq_has_vision(seq_id);
         if (qwen4_mtp && qwen4_mtp->initialized &&
             static_cast<size_t>(slot) < qwen4_mtp->carry_valid.size()) {
             entry.carry_valid = (qwen4_mtp->carry_valid[slot] != 0);
@@ -5817,8 +5838,8 @@ struct Qwen3CudaState {
         const uint32_t* tail_tokens_ptr,
         size_t tail_tokens_len
     ) {
-        if (!finalized || !qwen4) {
-            throw std::runtime_error("checkpoint_restore requires a finalized Qwen4 model");
+        if (!finalized || !ckpt_pool.layout.total_bytes) {
+            throw std::runtime_error("checkpoint_restore requires a finalized model with checkpoint support");
         }
         if (slots[0].pending || slots[1].pending ||
             (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
@@ -5840,26 +5861,30 @@ struct Qwen3CudaState {
         if (entry.prefix_len != prefix_len || entry.layout_hash != ckpt_pool.layout.layout_hash) {
             throw std::runtime_error("checkpoint_restore prefix_len or layout mismatch");
         }
-        if (qwen4->find_seq_slot(seq_id) >= 0) {
+        if (find_seq_slot(seq_id) >= 0) {
             throw std::runtime_error("cannot restore checkpoint into an active sequence");
         }
 
         std::vector<int64_t> replay_ple_hist = entry.ple_hist;
-        if (qwen4->has_ple && qwen4->cfg.ngram_size > 1)
+        if (qwen4 && qwen4->has_ple && qwen4->cfg.ngram_size > 1)
             validate_ple_history(replay_ple_hist, tail_tokens_ptr, tail_tokens_len, true);
 
-        if (qwen4->ple_stream) {
+        if (qwen4 && qwen4->ple_stream) {
             check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple before checkpoint_restore");
         }
 
-        qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
-        rec.has_vision = entry.has_vision;
-        const int slot = rec.slot_idx;
+        auto* rec = qwen4 ? &qwen4->get_or_alloc_seq(seq_id, stream) : nullptr;
+        const int slot = rec ? rec->slot_idx : penalty_state.get_or_alloc_standalone_slot(seq_id, stream);
 
         try {
             transfer_checkpoint_payload(slot, entry.gpu_buf, true);
             // Track async GPU read completion before this checkpoint can be offloaded or freed.
             entry.record_restore_use(stream);
+            if (!rec) {
+                glm.length[slot] = prefix_len;
+                return;
+            }
+            rec->has_vision = entry.has_vision;
             if (qwen4->has_ple) qwen4->ple_hist_pool[slot] = std::move(replay_ple_hist);
             if (qwen4_mtp && qwen4_mtp->initialized) {
                 qwen4_mtp->carry_valid[slot] = entry.carry_valid ? 1 : 0;
@@ -5880,11 +5905,12 @@ struct Qwen3CudaState {
                     token_history.ptr ? entry.mtp_progress_period : 0u
                 };
             }
-            rec.committed_len = prefix_len;
+            rec->committed_len = prefix_len;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             invalidate_spec_slot(slot);
-            qwen4->release_seq(seq_id);
+            if (qwen4) qwen4->release_seq(seq_id);
+            else penalty_state.release_seq(seq_id, false);
             throw;
         }
     }

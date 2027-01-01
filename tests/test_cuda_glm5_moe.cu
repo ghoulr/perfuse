@@ -53,7 +53,7 @@ struct TestState {
                 check_cuda(cudaMemcpy(w.buf.ptr, bytes.data(), bytes.size(), cudaMemcpyHostToDevice), "load test weight");
             }
         }
-        scratch.ensure(stream, 128 * DenseI, 128 * DenseI);
+        scratch.ensure(stream, exl3::chunk_rows * H, exl3::chunk_rows * H);
     }
 
     DeviceBuf take_weight(const std::string& name, std::vector<int64_t> shape, uint32_t dtype) {
@@ -129,38 +129,180 @@ std::vector<float> reference(TestState& st, const glm5::Ffn& f, const __half* x)
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+void verify_router(const glm5::Ffn& f) {
+    std::mt19937 rng(53);
+    std::normal_distribution<float> normal;
+    std::vector<__half> data(Chunk * H);
+    for (auto& v : data) v = __float2half(normal(rng));
+    perfuse_test::DevBuf x, ref, got;
+    x.upload(data);
+    for (int rows : {1, 8, 9, 10, 11, 12, 287, 288, 512, Chunk - 1, Chunk}) {
+        // Guard the final partial tile against extra stores.
+        const int count = (rows + 3) * E;
+        ref.alloc(count * sizeof(float));
+        got.alloc(count * sizeof(float));
+        check_cuda(cudaMemset(ref.ptr, 0xff, ref.bytes), "clear reference");
+        check_cuda(cudaMemset(got.ptr, 0xff, got.bytes), "clear result");
+        auto kernel = rows == 1 ? qwen4::moe_router_logits_kernel<1> : qwen4::moe_router_logits_kernel<8>;
+        kernel<<<dim3(E, (rows + 7) / 8), 128>>>(x.as<__half>(), f.router.as<__half>(), ref.as<float>(), rows, H, E);
+        check_cuda(cudaGetLastError(), "reference router");
+        launch_router(nullptr, x.as<__half>(), f.router.as<__half>(), got.as<float>(), rows);
+        check_cuda(cudaGetLastError(), "GLM5 router");
+        perfuse_test::require(ref.download<uint32_t>(count) == got.download<uint32_t>(count),
+                              "router logits differ at rows=" + std::to_string(rows));
+    }
+}
+
+// Compute each output independently from the cyclic bitstream. Preserve both
+// K halves, the two dot products per lane and the four-lane reduction tree.
+template<int Inputs, int Outputs>
+__global__ void reference_decode(const __half* x, const int* ids, const uint32_t* const* trellis,
+                          const __half* const* scales, float* output) {
+    using Pair = _Float16 __attribute__((ext_vector_type(2)));
+    const int m = blockIdx.y, e = ids[m], lane = threadIdx.x;
+    const int col = blockIdx.x * 128 + lane * 4;
+    float v[4];
+    for (int j = 0; j < 4; ++j) {
+        const int c = col + j;
+        float halves[2];
+        for (int split = 0; split < 2; ++split) {
+            float sum[4] = {};
+            for (int l = 0; l < 4; ++l) {
+                const int start = ((c & 7) * 4 + l) * 20 + ((c & 8) ? 10 : 0);
+                for (int k = split * Inputs / 2; k < (split + 1) * Inputs / 2; k += 16) {
+                    const auto* tile = trellis[e] + (k / 16 * (Outputs / 16) + c / 16) * 20;
+                    for (int i = 0; i < 2; ++i) {
+                        const int end = start + (i + 1) * 5;
+                        const int word = (end - 1) / 32;
+                        const auto window = __funnelshift_r(tile[word], tile[(word + 19) % 20], -end & 31);
+                        const auto bits = qwen4::moe_decode_pair_mul1_amd(window, 3);
+                        const auto a = *reinterpret_cast<const Pair*>(x + m * Inputs + k + i * 8 + l * 2);
+                        sum[l] = __builtin_amdgcn_fdot2(a, __builtin_bit_cast(Pair, bits), sum[l], false);
+                    }
+                }
+            }
+            halves[split] = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+        }
+        v[j] = halves[0] + halves[1];
+    }
+    exl3::had128(v, lane);
+    for (int j = 0; j < 4; ++j)
+        output[m * Outputs + col + j] = v[j] * __half2float(scales[e][col + j]);
+}
+
+using perfuse_test::DevBuf;
+
+void verify_decode(const glm5::Ffn& f, int rows) {
+    const auto& gate = f.routed_gate.table;
+    const auto& up = f.routed_up.table;
+    const auto& down = f.routed_down.table;
+    const int count = rows * K;
+    std::mt19937 rng(53 + rows);
+    std::vector<__half> src(rows * H);
+    for (auto& a : src) a = __float2half(std::normal_distribution<float>()(rng));
+    std::vector<int> routes(count);
+    for (int i = 0; i < count; ++i) routes[i] = (i % K == 0) ? 0 : 1 + (i * 73 + rows) % (E - 1);
+
+    DevBuf input, indices, tmp, actual, expected;
+    input.upload(src);
+    indices.upload(routes);
+    tmp.alloc(2 * count * H * sizeof(__half));
+    actual.alloc(count * H * sizeof(float));
+    expected.alloc(actual.bytes);
+    auto* x = input.as<__half>();
+    auto* ids = indices.as<int>();
+    auto* rotated = tmp.as<__half>();
+    auto* y = actual.as<float>();
+    auto* ref = expected.as<float>();
+    auto compare = [&](const char* stage) {
+        const auto a = actual.download<float>(count * H);
+        const auto b = expected.download<float>(count * H);
+        require(!std::memcmp(a.data(), b.data(), actual.bytes), stage);
+    };
+
+    rotate_decode<<<dim3(H / 128, count, 2), 32>>>(
+        x, ids, gate.suh.as<const __half*>(), up.suh.as<const __half*>(), rotated);
+    decode<H, I><<<dim3(I / 128, count, 2), 128>>>(
+        rotated, ids, gate.trellis.as<const uint32_t*>(), gate.svh.as<const __half*>(), y,
+        up.trellis.as<const uint32_t*>(), up.svh.as<const __half*>());
+    for (const auto* w : {&gate, &up}) {
+        rotate<false><<<dim3(H / 128, count), 32>>>(x, nullptr, nullptr, ids, nullptr,
+            w->suh.as<const __half*>(), rotated);
+        reference_decode<H, I><<<dim3(I / 128, count), 32>>>(rotated, ids, w->trellis.as<const uint32_t*>(),
+            w->svh.as<const __half*>(), ref + (w == &up ? count * I : 0));
+    }
+    compare("gate/up decode mismatch");
+
+    rotate<true><<<dim3(I / 128, count), 32>>>(x, y, y + count * I, ids, nullptr,
+        down.suh.as<const __half*>(), rotated);
+    decode<I, H><<<dim3(H / 128, count), 128>>>(
+        rotated, ids, down.trellis.as<const uint32_t*>(), down.svh.as<const __half*>(), y);
+    reference_decode<I, H><<<dim3(H / 128, count), 32>>>(
+        rotated, ids, down.trellis.as<const uint32_t*>(), down.svh.as<const __half*>(), ref);
+    compare("down decode mismatch");
+    std::printf("rows=%d gate/up/down bitwise match\n", rows);
+}
+
 __global__ void init_prefill(__half* x) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     x[i] = __float2half(float(int((i * 2654435761u) >> 20) - 2048) / 2048.f);
 }
 
 // Compare every routed output against the original grouped WMMA implementation.
-void verify_prefill(TestState& st, const glm5::Ffn& f) {
+void verify_prefill(TestState& st, const glm5::Ffn& f, int rows) {
     auto& ws = st.glm.ffn_scratch;
-    ws.ensure(Chunk);
-    const int count = Chunk * K;
+    ws.ensure(rows);
+    const int count = rows * K;
     auto& groups = ws.groups;
     std::vector<int> ids(count);
     std::mt19937 rng(5);
     for (auto& id : ids) id = rng() % E;
+    // Include a full tile and a partial second tile in the short projection path.
+    if (rows < E) std::fill_n(ids.begin(), 49, 0);
     check_cuda(cudaMemcpy(ws.ids.ptr, ids.data(), count * sizeof(int), cudaMemcpyHostToDevice), "upload ids");
     qwen4::launch_moe_buckets(st.stream, groups, ws.ids.as<int>(), count, 0, E);
     auto* x = ws.input.as<__half>();
-    auto* y = ws.projected.as<float>();
     init_prefill<<<count * H / 256, 256, 0, st.stream>>>(x);
-    auto compare = [&](const qwen4::ExpertPtrTable& table, int inputs, int outputs) {
+    auto compare = [&](const qwen4::ExpertPtrTable& table, int inputs, int outputs, float* y) {
         qwen4::launch_moe_grouped_down_slice(st.stream, x, groups, table, y,
             qwen4::moe_grouped_max_tiles(count, E), inputs, outputs, 0, outputs);
         auto ref = read_gpu(y, count * outputs);
         check_cuda(cudaMemsetAsync(y, 0xff, count * outputs * sizeof(float), st.stream), "poison prefill output");
-        launch_prefill(st.stream, x, groups, table, y, count, inputs, outputs);
+        if (rows >= E) {
+            launch_prefill(st.stream, x, groups, table, y, count, inputs, outputs);
+        } else {
+            short_prefill<<<dim3(outputs / 128, qwen4::moe_grouped_max_tiles(count, E)), 256, 0, st.stream>>>(
+                x, groups.sorted_m.as<int>(), groups.tile_expert.as<int>(), groups.tile_start.as<int>(),
+                groups.tile_count.as<int>(), groups.num_tiles.as<int>(), table.trellis.as<const uint32_t*>(),
+                table.svh.as<const __half*>(), y, inputs, outputs);
+            check_cuda(cudaGetLastError(), "short prefill projection");
+        }
         auto got = read_gpu(y, count * outputs);
+        if (rows < E)
+            require(!std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)), "short prefill mismatch");
         const double rel = relative_l2(ref, got.data());
-        std::printf("prefill rows=%d %d->%d relative_l2=%.6g\n", Chunk, inputs, outputs, rel);
+        std::printf("prefill rows=%d %d->%d relative_l2=%.6g\n", rows, inputs, outputs, rel);
         require(rel < 0.0001, "grouped prefill mismatch");
     };
-    compare(f.routed_gate.table, H, I);
-    compare(f.routed_down.table, I, H);
+    auto* gate = ws.projected.as<float>();
+    auto* up = gate + count * I;
+    compare(f.routed_down.table, I, H, gate);
+    compare(f.routed_gate.table, H, I, gate);
+    compare(f.routed_up.table, H, I, up);
+
+    if (rows < E) return;
+
+    // Compare the entire fused Down input with the separate FP32 projection and rotation.
+    DeviceBuf fused;
+    fused.ensure(count * I * sizeof(__half));
+    const auto* scales = f.routed_down.table.suh.as<const __half*>();
+    launch_prefill<true>(st.stream, x, groups, f.routed_up.table, gate, count, H, I, scales, fused.as<__half>());
+    rotate<true><<<dim3(I / 128, count), 32, 0, st.stream>>>(
+        nullptr, gate, up, ws.ids.as<int>(), groups.sorted_m.as<int>(), scales, x);
+    check_cuda(cudaGetLastError(), "rotate reference Down input");
+    auto ref = read_gpu(x, count * I);
+    auto got = read_gpu(fused.as<__half>(), count * I);
+    require(std::memcmp(ref.data(), got.data(), fused.bytes) == 0, "fused Down input mismatch");
 }
 #endif
 
@@ -168,11 +310,15 @@ void verify(TestState& st, int layer) {
     glm5::Ffn f;
     f.load(st, "model.language_model.layers." + std::to_string(layer) + ".", layer);
 #if defined(__HIP_PLATFORM_AMD__)
-    if (layer == 3) verify_prefill(st, f);
+    if (layer == 3) {
+        verify_router(f);
+        for (int rows = 1; rows <= DecodeRows; ++rows) verify_decode(f, rows);
+        for (int rows : {9, 32, 79, 128, 287, 288, 512, 1024, Chunk}) verify_prefill(st, f, rows);
+    }
 #endif
     std::mt19937 rng(53);
     std::normal_distribution<float> normal;
-    const int max_rows = layer == 3 ? 289 : 65;
+    const int max_rows = layer == 3 ? Chunk + 9 : 65;
     std::vector<__half> input(max_rows * H);
     for (int i = 0; i < max_rows * H; ++i) input[i] = __float2half(normal(rng) * (i < H ? 8.f : 1.f));
     // Exercise a multi-tile expert and routing to other experts in the same chunk.
@@ -183,12 +329,12 @@ void verify(TestState& st, int layer) {
     check_cuda(cudaMemcpy(x.ptr, input.data(), x.bytes, cudaMemcpyHostToDevice), "upload input");
     auto first = reference(st, f, x.as<__half>());
     auto second = reference(st, f, x.as<__half>() + H);
-    for (int rows : {1, 2, 9, 65, 289}) {
+    for (int rows : {1, 2, 8, 9, 16, 32, 33, 64, 65, 128, 256, 287, 288, 289, 512, 1024, Chunk, Chunk + 9}) {
         if (rows > max_rows) continue;
         check_cuda(cudaMemsetAsync(y.ptr, 0xff, rows * H * sizeof(__half), st.stream), "poison FFN output");
         f.forward(st, x.as<__half>(), y.as<__half>(), rows, 0, 0);
         auto output = read_gpu(y.as<__half>(), rows * H);
-        for (int t : {0, 1, 64, 288}) {
+        for (int t : {0, 1, 64, 286, 288, 510, 1022, Chunk - 2, Chunk, Chunk + 8}) {
             if (t >= rows) continue;
             const double rel = relative_l2(t == 1 ? second : first, output.data() + t * H);
             std::printf("layer=%d rows=%d token=%d relative_l2=%.6g\n", layer, rows, t, rel);

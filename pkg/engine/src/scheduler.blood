@@ -3340,9 +3340,12 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache, required_anchor
             if required_anchor || eff_fork == .Some(comp) {
                 return (comp, true, true)
             }
-            if comp == s.prompt_len ||
-                want_chunk_anchor(s, cache, comp, eff_anchor) {
-                return (comp, true, false)
+            if comp == s.prompt_len { return (comp, true, false) }
+            if want_chunk_anchor(s, cache, comp, eff_anchor) {
+                // Without Host backing, eviction loses the strict prefix needed for replay.
+                let replay = cache.policy.max_host_anchors == 0u32 &&
+                    s.prompt_len - comp <= cache.config.max_num_batched_tokens.to_u64()
+                return (comp, true, replay)
             }
         }
     } else if comp > s.prompt_len {

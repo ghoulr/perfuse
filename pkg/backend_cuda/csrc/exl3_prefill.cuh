@@ -1,6 +1,6 @@
 #pragma once
 
-// Prefill (rows > 32) bit-exact FP32 Tensor Core GEMM for EXL3 4/5/6-bit mul1 projections
+// FP32-accumulating prefill GEMM for EXL3 4/5/6-bit mul1 projections
 // (rate2 in {8, 10, 12}, codebook == 2).
 //
 // Included inside namespace exl3 from exl3.cuh.
@@ -11,8 +11,8 @@
 // (WK in {2, 4, 8}), an 8-warp in-CTA split-K kernel keeps all splits in shared memory
 // and fuses the ordered reduction + Hadamard + svh epilogue without global partial I/O;
 // larger split counts fall back to the 4-warp coalesced split-K reduction. Matches
-// baseline chunking and split-K reduction boundaries so outputs are bit-identical to the
-// generic FP32 path.
+// baseline chunking and split-K reduction boundaries. Short GLM prefill also preserves the
+// input transform rounding of the generic path.
 
 namespace prefill {
 
@@ -207,6 +207,7 @@ __device__ __forceinline__ void finish_row_had128(float (&v)[4], Pack<fp16> scal
 }
 
 // Coalesced row-major input Hadamard transform (4 warps/CTA = 4 rows/CTA).
+template<bool RoundHad = false>
 __global__ void transform_rowmajor_kernel(const fp16* __restrict__ x,
                                           const fp16* __restrict__ suh,
                                           fp16* __restrict__ y,
@@ -217,7 +218,7 @@ __global__ void transform_rowmajor_kernel(const fp16* __restrict__ x,
     const int row = blockIdx.y * 4 + wid;
     if (row >= rows) return;
     const size_t row_off = size_t(row) * width + col_base;
-    transform_to_smem(x + row_off, suh + col_base, y + row_off, lane);
+    transform_to_smem<RoundHad>(x + row_off, suh + col_base, y + row_off, lane);
 }
 
 // 4-warp coalesced split-K reduction + Hadamard + svh epilogue (bit-identical to exl3::finish).
@@ -1054,6 +1055,7 @@ template<int Rate, class Output>
 inline void project_prefill_mul1(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride,
                                  const fp16* x, Output* y, fp16* transformed, float* partial, bool residual) {
     const int n128 = m.outputs >> 7;
+    auto transform = total <= 32 ? transform_rowmajor_kernel<true> : transform_rowmajor_kernel<false>;
     const int full_sp = splits(chunk_rows, inputs, m.outputs);
     const bool full_no_partial = (full_sp == 1) || use_incta_splitk(full_sp, inputs, m.outputs);
 
@@ -1085,7 +1087,7 @@ inline void project_prefill_mul1(cudaStream_t stream, const Matrix& m, int total
             sp = splits(rows, inputs, m.outputs);
         }
 
-        transform_rowmajor_kernel<<<dim3(inputs >> 7, (rows + 3) >> 2), 128, 0, stream>>>(
+        transform<<<dim3(inputs >> 7, (rows + 3) >> 2), 128, 0, stream>>>(
             x, m.suh.as<fp16>(), xbuf, inputs, rows);
 
         if (sp == 1) {

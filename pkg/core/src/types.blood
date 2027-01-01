@@ -323,6 +323,15 @@ pub fn ModelMeta.resolve_arch_spec(m: ModelMeta) -> ArchSpec fails { EngineError
     resolve_codec(m.kv_cache_dtype, resolve_qwen_arch_spec(m)?)
 }
 
+/// Narrow the inspected guarantee for the same execution configuration at planning and load.
+priv fn execution_spec(m: ModelMeta, draft_model: str, block_size: u32) -> ArchSpec fails { EngineError } {
+    let spec = m.resolve_arch_spec()?
+    if m.glm5 && (!draft_model.is_empty() || block_size != KV_BLOCK_SIZE) {
+        spec.prefix_stable = false
+    }
+    spec
+}
+
 /// Only shape-derived traits are available if an uninspected Qwen weight format is invalid.
 pub fn ModelMeta.arch_spec(m: ModelMeta) -> ArchSpec {
     m.resolve_arch_spec() ?? resolve_codec(m.kv_cache_dtype, qwen_arch_spec(m))
@@ -409,8 +418,8 @@ pub struct KvPoolPlan {
 }
 
 /// Resolve model policy once. The placement algorithm sees only capacities and permissions.
-pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoolPlan fails { EngineError } {
-    let spec = m.resolve_arch_spec()?
+pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest, draft_model: str = "") -> KvPoolPlan fails { EngineError } {
+    let spec = execution_spec(m, draft_model, KV_BLOCK_SIZE)?
     let storage = kv_storage(spec, m.kv_cache_dtype)?
     if req.max_seq_len > 0u32 { let _ = context_blocks(req.max_seq_len)? }
     let budget = req
@@ -419,7 +428,6 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
             fail EngineError.InvalidConfig { msg: "--context exceeds model limit ${m.max_position_embeddings}" }
         }
         if req.kv_cache_tokens == 0 && req.max_seq_len == 0 { budget.kv_cache_tokens = tokens }
-        // On-demand storage keeps the whole active pool resident.
         if req.gpu_kv_tokens == 0 {
             budget.gpu_kv_tokens = std.num.min(budget.kv_cache_tokens, MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64())
         }
