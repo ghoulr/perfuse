@@ -1531,6 +1531,7 @@ __global__ void gdn_gated_rmsnorm_warp_d128_kernel(
 // Full Attention (Interleaved Q/Gate, +1 QK-Norm, Partial MRoPE, Output Gate)
 // ============================================================================
 
+template<bool HeadFast = false>
 __global__ void qwen4_qk_norm_rope_cache_kernel(
     const fp16* __restrict__ qg_buf, // [T, NH * 2 * D]
     const fp16* __restrict__ k_raw,  // [T, NKV * D]
@@ -1548,8 +1549,8 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
     int NH, int NKV, int D, int rotary_dim, int block_size, float eps,
     const ushort2* __restrict__ image_grid, uint8_t mrope_h, uint8_t mrope_w
 ) {
-    int t = blockIdx.x;
-    int h = blockIdx.y; // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
+    const int t = HeadFast ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
+    const int h = HeadFast ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.y); // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
     int d = threadIdx.x;
     const bool active = (d < D);
 
@@ -4283,38 +4284,20 @@ struct Engine {
         if (model_cfg.int8_prefill && !st.use_fitq) {
             const int H_i = static_cast<int>(H);
             const int Q_in = static_cast<int>(NH * D);
-            auto for_each_dense = [&](auto&& fn) {
-                for (auto& ly : layers) {
-                    if (ly.is_full) {
-                        fn(ly.q_proj, H_i);
-                        fn(ly.o_proj, Q_in);
-                    } else {
-                        fn(ly.gdn_qkv, H_i);
-                        fn(ly.gdn_z, H_i);
-                        fn(ly.gdn_out, v_dim);
-                    }
-                    fn(ly.sh_gate_proj, H_i);
-                    fn(ly.sh_up_proj, H_i);
-                }
-            };
+            const int SH_I_i = static_cast<int>(cfg.shared_expert_intermediate_size);
+            const int KV_out = static_cast<int>(model_cfg.num_key_value_heads * D);
+            const bool has_offload = st.qwen4_offload != nullptr;
+            const bool has_expert_offload = st.qwen4_offload && st.qwen4_offload->placement.experts > 0;
+
             size_t free_b = 0, total_b = 0;
             check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(AMD INT8 DualView)");
-            size_t dense_need = 0;
-            for_each_dense([&](exl3::Matrix& m, int in_dim) {
-                dense_need += int8_prefill::prepack_dense_bytes(m, in_dim);
-            });
-            constexpr size_t kDenseHeadroom = 4ULL << 30;
-            if (dense_need > 0 && free_b >= dense_need + kDenseHeadroom) {
-                for_each_dense([&](exl3::Matrix& m, int in_dim) {
-                    int8_prefill::prepack_dense_matrix(st.stream, m, in_dim);
-                });
-                free_b -= dense_need;
-            }
-            const bool has_offload = st.qwen4_offload && st.qwen4_offload->placement.experts > 0;
+
+            // Priority 1: Allocate MoE INT8 DualView (~30 GiB on 35B) first so
+            // optional dense W_eff views can never crowd out MoE INT8 prepacking.
             const int E_i = static_cast<int>(cfg.num_experts);
             const int MOE_I_i = static_cast<int>(cfg.moe_intermediate_size);
             const int K_i = static_cast<int>(cfg.num_experts_per_tok);
-            if (moe_int8_supported && !has_offload && H_i == 2048 && MOE_I_i == 512 && K_i == 8) {
+            if (moe_int8_supported && !has_expert_offload && H_i == 2048 && MOE_I_i == 512 && K_i == 8) {
                 size_t moe_need = 0;
                 for (auto& ly : layers) {
                     if (moe_int8_compatible(ly.direct.gate) &&
@@ -4338,6 +4321,71 @@ struct Engine {
                             prepack_moe_int8_table(st.stream, ly.direct.gate, E_i, H_i, MOE_I_i);
                             prepack_moe_int8_table(st.stream, ly.direct.up, E_i, H_i, MOE_I_i);
                             prepack_moe_int8_table(st.stream, ly.direct.down, E_i, MOE_I_i, H_i);
+                        }
+                    }
+                    check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(post-MoE INT8)");
+                }
+            }
+
+            // Priority 2: Prepack dense INT8 DualViews.
+            auto for_each_dense = [&](auto&& fn) {
+                for (auto& ly : layers) {
+                    if (ly.is_full) {
+                        fn(ly.q_proj, H_i);
+                        fn(ly.o_proj, Q_in);
+                    } else {
+                        fn(ly.gdn_qkv, H_i);
+                        fn(ly.gdn_z, H_i);
+                        fn(ly.gdn_out, v_dim);
+                    }
+                    fn(ly.sh_gate_proj, H_i);
+                    fn(ly.sh_up_proj, H_i);
+                }
+            };
+            size_t dense_need = 0;
+            for_each_dense([&](exl3::Matrix& m, int in_dim) {
+                dense_need += int8_prefill::prepack_dense_bytes(m, in_dim);
+            });
+            constexpr size_t kDenseHeadroom = 4ULL << 30;
+            if (dense_need > 0 && free_b >= dense_need + kDenseHeadroom) {
+                for_each_dense([&](exl3::Matrix& m, int in_dim) {
+                    int8_prefill::prepack_dense_matrix(st.stream, m, in_dim);
+                });
+                check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(post-dense INT8)");
+            }
+
+            // Priority 3: Selective folded FP16 W_eff companion views (~120 MiB on 35B)
+            // for narrow projections that otherwise fall back to online EXL3 (sh_down,
+            // k_proj, v_proj), gated on zero-offload, full-model shape, and 8 GiB headroom.
+            if (!has_offload && H_i == 2048 && SH_I_i == 512) {
+                const bool kv_weff_shape_ok = KV_out > 0 && KV_out <= 512 && (KV_out & 127) == 0;
+                size_t weff_need = 0;
+                for (auto& ly : layers) {
+                    if (int8_prefill::weff_supported(ly.sh_down_proj, SH_I_i) &&
+                        ly.sh_down_proj.outputs == H_i) {
+                        weff_need += int8_prefill::weff_bytes(ly.sh_down_proj, SH_I_i);
+                    }
+                    if (ly.is_full && kv_weff_shape_ok &&
+                        int8_prefill::weff_supported(ly.k_proj, H_i) &&
+                        int8_prefill::weff_supported(ly.v_proj, H_i) &&
+                        ly.k_proj.outputs == KV_out && ly.v_proj.outputs == KV_out) {
+                        weff_need += int8_prefill::weff_bytes(ly.k_proj, H_i);
+                        weff_need += int8_prefill::weff_bytes(ly.v_proj, H_i);
+                    }
+                }
+                constexpr size_t kWeffHeadroom = 8ULL << 30;
+                if (weff_need > 0 && free_b >= weff_need + kWeffHeadroom) {
+                    for (auto& ly : layers) {
+                        if (int8_prefill::weff_supported(ly.sh_down_proj, SH_I_i) &&
+                            ly.sh_down_proj.outputs == H_i) {
+                            int8_prefill::prepack_weff_matrix(st.stream, ly.sh_down_proj, SH_I_i);
+                        }
+                        if (ly.is_full && kv_weff_shape_ok &&
+                            int8_prefill::weff_supported(ly.k_proj, H_i) &&
+                            int8_prefill::weff_supported(ly.v_proj, H_i) &&
+                            ly.k_proj.outputs == KV_out && ly.v_proj.outputs == KV_out) {
+                            int8_prefill::prepack_weff_matrix(st.stream, ly.k_proj, H_i);
+                            int8_prefill::prepack_weff_matrix(st.stream, ly.v_proj, H_i);
                         }
                     }
                 }
@@ -4869,7 +4917,32 @@ struct Engine {
             auto* v_fp16 = static_cast<fp16*>(layer_v_cache);
             // Round up to a whole warp count so every lane participates in warp_reduce_sum.
             const int threads = (D + 31) & ~31;
-            qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
+#if defined(__HIP_PLATFORM_AMD__)
+            // Head-fast grid keeps adjacent blocks within the same 16 KiB token row
+            // of qg_buf and shares cos/sin/position cache lines across heads (bit-exact).
+            if (T <= 65535) {
+                qwen4_qk_norm_rope_cache_kernel<true><<<dim3(NH + NKV, T), threads, 0, st.stream>>>(
+                    fa.qg, fa.k, fa.v,
+                    fa.q_buf, fa.gate,
+                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                    meta.positions, meta.slots,
+                    k_fp16, v_fp16,
+                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
+                    image_grid, cfg.mrope_h, cfg.mrope_w);
+            } else {
+                qwen4_qk_norm_rope_cache_kernel<false><<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
+                    fa.qg, fa.k, fa.v,
+                    fa.q_buf, fa.gate,
+                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                    meta.positions, meta.slots,
+                    k_fp16, v_fp16,
+                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
+                    image_grid, cfg.mrope_h, cfg.mrope_w);
+            }
+#else
+            qwen4_qk_norm_rope_cache_kernel<false><<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
                 fa.qg, fa.k, fa.v,
                 fa.q_buf, fa.gate,
                 ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
@@ -4878,6 +4951,7 @@ struct Engine {
                 k_fp16, v_fp16,
                 NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
                 image_grid, cfg.mrope_h, cfg.mrope_w);
+#endif
             check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
         }
     }
@@ -4927,11 +5001,20 @@ struct Engine {
     }
 
     template <typename State>
-    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h, bool verify = false) {
+    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h,
+                    bool verify = false, bool int8 = false) {
         const auto* x = sublayer_in.as<fp16>();
         if (exl3::project_pair(st.stream, ly.k_proj, ly.v_proj, rows, h, x, st.exl_scratch, fa.k, fa.v, verify)) return;
+#if defined(__HIP_PLATFORM_AMD__)
+        const bool kv_weff = int8 && !verify &&
+            ly.k_proj.fp16_eff.ptr != nullptr && ly.v_proj.fp16_eff.ptr != nullptr;
+        project_rows(st, ly.k_proj, rows, h, x, fa.k, kv_weff, verify);
+        project_rows(st, ly.v_proj, rows, h, x, fa.v, kv_weff, verify);
+#else
+        (void)int8;
         project_rows(st, ly.k_proj, rows, h, x, fa.k, false, verify);
         project_rows(st, ly.v_proj, rows, h, x, fa.v, false, verify);
+#endif
     }
 
     template <typename State>
@@ -5022,7 +5105,7 @@ struct Engine {
         const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
         project_rows(st, ly.q_proj, T, H, sublayer_in.as<fp16>(), fa.qg, int8, verify);
-        project_kv(st, ly, fa, T, H, verify);
+        project_kv(st, ly, fa, T, H, verify, int8);
 
         const bool is_tiered = use_int4_kv && tiered != nullptr && tiered->valid();
         if (async_prefetched && kv_layer_idx >= 0) {
@@ -5648,7 +5731,12 @@ struct Engine {
                 silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
                     mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
             }
+#if defined(__HIP_PLATFORM_AMD__)
+            const bool sh_down_weff = int8 && !verify && ly.sh_down_proj.fp16_eff.ptr != nullptr;
+            project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, sh_down_weff, verify);
+#else
             project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, false, verify);
+#endif
         });
         const bool fast = H == 2048 &&
             ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0;
@@ -5921,12 +6009,11 @@ struct Engine {
             sublayer_in.as<fp16>(), hcv_check.tmp);
 #if defined(__HIP_PLATFORM_AMD__)
         // Enable compact FP16 HC residuals for zero-offload INT8 prefill; keep
-        // FP32 residuals when experts are offloaded so layer-grouped prefill
-        // boundaries stay bit-exact.
-        const bool has_expert_offload = st.qwen4_offload && st.qwen4_offload->placement.experts > 0;
+        // FP32 residuals whenever Qwen4 offload is active so layer-grouped
+        // prefill boundaries stay bit-exact.
         const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok &&
             T >= hc_prefill::FUSED_UP_MIN_ROWS &&
-            export_layer_mask == 0 && !has_expert_offload;
+            export_layer_mask == 0 && !st.qwen4_offload;
 #else
         const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS &&
             export_layer_mask == 0;
