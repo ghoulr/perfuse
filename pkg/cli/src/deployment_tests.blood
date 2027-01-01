@@ -5,7 +5,7 @@ models:
   Org/Base:
     path: /gen
     context: 8K
-    lora: {Marks: /adapter}
+    lora: {Caption: /adapter}
   Embed: {task: embed, path: /vec, context: 1K}
   Live: {task: realtime, device: cpu, path: /live, final: File}
   File: {task: transcribe, path: /file}
@@ -14,7 +14,7 @@ models:
 @tag("architecture")
 test "both deployment sources preserve model boundaries and public names" {
     let flags: Vec<str> = ["--port", "8888", "--concurrent", "12", "--model", "Org/Base=/gen",
-        "--context", "8192", "--lora", "Marks=/adapter",
+        "--context", "8192", "--lora", "Caption=/adapter",
         "--model", "Embed=/vec", "--context", "1K", "--task", "embed",
         "--model", "Live=/live", "--task", "realtime", "--device", "cpu", "--final", "File",
         "--model", "File=/file", "--task", "transcribe"]
@@ -23,7 +23,7 @@ test "both deployment sources preserve model boundaries and public names" {
         let Workload { generate, embedding, file, live, file_final } = plan.workload
         let .Some((model, options)) = generate else { assert false; return }
         assert model.id == "Org/Base" && model.kv.max_seq_len == 8192
-        assert options.adapters[0].name == "Org/Base:Marks" && options.offload == .Fixed(0)
+        assert options.adapters[0].name == "Org/Base:Caption" && options.offload == .Fixed(0)
         assert embedding is .Some(e) && e.kv.max_seq_len == 1024 && e.path == "/vec"
         assert file_final && file.id == "File" && live.id == "Live" && live.device == .Some(.Cpu)
     }

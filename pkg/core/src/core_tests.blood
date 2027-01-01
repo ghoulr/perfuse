@@ -77,10 +77,10 @@ test "image budget follows Qwen smart resize and rejects malformed framing" {
     assert rows == 11u32 && cols == 9u32
     let (a, b) = image_grid(3u32, 3u32)?
     assert a == 8u32 && b == 8u32
-    let web = ImageLimit.from_pixels(0u64, 1024u64)?
-    let (ocr_h, ocr_w) = image_grid(96u32, 512u32, web)?
+    let small_images = ImageLimit.from_pixels(0u64, 1024u64)?
+    let (ocr_h, ocr_w) = image_grid(96u32, 512u32, small_images)?
     assert ocr_h == 3u32 && ocr_w == 16u32
-    let (line_h, line_w) = image_grid(15u32, 200u32, web)?
+    let (line_h, line_w) = image_grid(15u32, 200u32, small_images)?
     assert line_h == 1u32 && line_w == 6u32
     assert (try ImageLimit.from_pixels(0u64, 1023u64)).is_err()
     assert (try ImageLimit.from_pixels(65536u64, 65537u64)).is_err()

@@ -77,6 +77,7 @@ if [[ $arch == gfx1151 ]]; then
     dpkg --compare-versions "${glibcxx#GLIBCXX_}" le 3.4.30
 fi
 env -i "$out/perfuse" --help
+env -i "$out/perfuse" bench --help | grep -F "perfuse bench solo"
 for package in "${notices[@]}"; do
     cp "/usr/share/doc/$package/copyright" "$out/licenses/$package.txt"
 done

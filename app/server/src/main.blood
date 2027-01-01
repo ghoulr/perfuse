@@ -1,6 +1,7 @@
 namespace server
 
 priv const HELP: str = r#"Usage: perfuse serve|check [--config FILE] [server flags] --model [ID=]PATH [model flags] ...
+       perfuse bench COMMAND [options]  (see perfuse bench --help)
   With --config, --model ID selects an existing model for overrides.
   check validates deployment settings without loading weights.
 
@@ -189,14 +190,17 @@ priv fn run_inference(
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "bench" {
+            provide { std.tasks.PoolTasks } { return bench.command(args[1u64..args.len()]) }
+        }
         try {
-            let args = std.os.args()
             if args.is_empty() || args[args.len()-1] == "--help" || args[args.len()-1] == "-h" {
                 std.sys.Stdio.write_out(HELP)?
                 return 0u8
             }
             if args[0] != "serve" && args[0] != "check" {
-                fail core.EngineError.InvalidConfig { msg: "expected serve or check (see perfuse --help)" }
+                fail core.EngineError.InvalidConfig { msg: "expected serve, check or bench (see perfuse --help)" }
             }
             let cfg = parse_args(args[1u64..args.len()])?
             if args[0] == "check" {

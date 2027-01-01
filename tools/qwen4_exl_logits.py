@@ -1,12 +1,13 @@
-"""Export a small assistant-only Qwen4 reference inside the Checkery ExLlamaV3 image."""
+"""Export a small assistant-only Qwen4 reference with the upstream ExLlamaV3 wheel."""
 
+import argparse
 import json
+from importlib.metadata import version
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 from exllamav3 import Cache, CacheLayer_quant, Config, Model, Tokenizer
-from prompt import load_prompt_encoder
+
 
 TASKS = (
     "Explain how a relational database executes a join. Write a detailed tutorial with ten worked examples.",
@@ -15,11 +16,17 @@ TASKS = (
     "Derive the least squares estimator step by step, then solve three numerical examples and discuss residuals.",
 )
 
-root = Path.cwd()
-(directory,) = Path("/models").iterdir()
-cfg = Config.from_directory(str(directory))
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("model", type=Path)
+parser.add_argument("output", type=Path)
+args = parser.parse_args()
+if version("exllamav3") != "1.7.6+cu128.torch2.11.0":
+    raise RuntimeError("Use the official ExLlamaV3 release pinned in the reference extra")
+root = args.output
+root.mkdir(parents=True, exist_ok=True)
+print("ExLlamaV3", version("exllamav3"), "PyTorch", torch.__version__)
+cfg = Config.from_directory(str(args.model))
 tok = Tokenizer(cfg)
-encoder = load_prompt_encoder(directory)
 model = Model.from_config(cfg)
 cache = Cache(
     model,
@@ -70,11 +77,14 @@ for n in [80, 240]:
     cases.append((content, answer))
 # The final prompt token predicts response[0]. Feed each reference token back
 # into both engines, regardless of their sampled token.
-with torch.inference_mode(), (root / "exl.f16").open("wb") as out, (root / "ids.txt").open("w") as trace:
+trace = []
+with torch.inference_mode(), (root / "exl.f16").open("wb") as out:
     for question, answer in cases:
-        prompt = encoder.encode(tok, [SimpleNamespace(role="user", content=question)], [])
+        prompt = tok.encode_part(question, False)
         response = tok.encode_part(answer, False)
-        print(len(prompt), len(response), *prompt, *response, file=trace, flush=True)
+        if not prompt or not response or len(prompt) + len(response) > 4096:
+            raise ValueError("Invalid example length")
+        trace.append(dict(tokens=prompt + response, start=len(prompt), end=len(prompt) + len(response)))
         ids = torch.tensor([prompt + response], dtype=torch.long)
         state = cache.get_test_state(0)
         pos = 0
@@ -102,3 +112,4 @@ with torch.inference_mode(), (root / "exl.f16").open("wb") as out, (root / "ids.
             pos = end
         print("scored", len(prompt), len(response), flush=True)
         state.free()
+(root / "trace.json").write_text(json.dumps(trace) + "\n")

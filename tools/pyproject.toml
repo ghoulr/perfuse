@@ -1,0 +1,22 @@
+[project]
+name = "perfuse-tools"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["numpy", "onnx"]
+
+[tool.uv]
+package = false
+
+[project.optional-dependencies]
+reference = [
+    "exllamav3 @ https://github.com/turboderp-org/exllamav3/releases/download/v1.7.6/exllamav3-1.7.6%2Bcu128.torch2.11.0-cp313-cp313-linux_x86_64.whl#sha256=9a2c757e48877870aadd9d0a3ad79f38176555e92bdb84e7288f84c0404babba ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'",
+    "torch==2.11.0+cu128 ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

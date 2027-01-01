@@ -9,11 +9,11 @@ import numpy as np
 
 
 def targets(path):
-    for line in path.read_text().splitlines():
-        prompt, count, *tokens = map(int, line.split())
-        if prompt < 1 or count < 1 or len(tokens) != prompt + count or min(tokens) < 0 or max(tokens) >= 248320:
+    for sample in json.loads(path.read_text()):
+        start, end, tokens = sample["start"], sample["end"], sample["tokens"]
+        if not 1 <= start < end <= len(tokens) or min(tokens) < 0 or max(tokens) >= 248320:
             raise ValueError("Invalid Qwen4 token trace")
-        yield from enumerate(tokens[prompt:], start=prompt + 1)
+        yield from enumerate(tokens[start:end], start=start + 1)
 
 
 def log_probs(logits):

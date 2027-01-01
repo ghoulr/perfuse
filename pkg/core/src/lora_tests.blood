@@ -121,16 +121,16 @@ test "validate_lora_tensors checks dtypes, names, shapes, and rank" {
 
 test "validate_lora_modules accepts unique modules and rejects empty or duplicate entries" {
     let ok = [
-        LoraModule { name: "detect", path: "/a/detect" },
+        LoraModule { name: "caption", path: "/a/caption" },
         LoraModule { name: "ocr", path: "/a/ocr" },
     ]
     validate_lora_modules(ok)?
 
     let dup = [
-        LoraModule { name: "detect", path: "/a/detect" },
-        LoraModule { name: "detect", path: "/a/ocr" },
+        LoraModule { name: "caption", path: "/a/caption" },
+        LoraModule { name: "caption", path: "/a/ocr" },
     ]
     assert (try validate_lora_modules(dup)).is_err()
-    assert (try validate_lora_modules([LoraModule { name: "", path: "/a/detect" }])).is_err()
-    assert (try validate_lora_modules([LoraModule { name: "detect", path: "" }])).is_err()
+    assert (try validate_lora_modules([LoraModule { name: "", path: "/a/caption" }])).is_err()
+    assert (try validate_lora_modules([LoraModule { name: "caption", path: "" }])).is_err()
 }

@@ -1,0 +1,53 @@
+namespace scoring
+
+@derive(std.Json)
+pub struct Trace { pub tokens: Vec<u32>, pub start: u32, pub end: u32 }
+
+pub fn capacity(trace: Trace) -> u32 fails { core.EngineError } {
+    if trace.start == 0 || trace.start >= trace.end || trace.end.to_u64() > trace.tokens.len() {
+        fail core.EngineError.InvalidConfig { msg: "expected 1 <= start < end <= token count" }
+    }
+    trace.end - 1
+}
+
+// The input immediately before the first target must produce the first logit row.
+priv fn step_size(pos: u32, start: u32) -> u32
+requires start > 0
+ensures { n => n > 0 && n <= 2048 && (if pos < start - 1 { n <= start - 1 - pos } else { n == 1 }) } {
+    if pos < start - 1 { std.num.min(2048u32, start - 1 - pos) } else { 1u32 }
+}
+
+pub fn next_step(trace: Trace, seq: u64, block_size: u32, mut batch: core.StepBatch) -> bool
+requires block_size > 0 && trace.start > 0 && trace.start < trace.end && trace.end.to_u64() <= trace.tokens.len() {
+    if batch.context_lens.is_empty() {
+        batch.query_starts = [0, 0]
+        batch.seq_ids.push(seq)
+        batch.context_lens.push(0)
+    }
+    let pos = batch.context_lens[0]
+    if pos >= trace.end - 1 { return false }
+    let n = step_size(pos, trace.start)
+    let next = pos + n
+    batch.query_starts[1] = n
+    batch.context_lens[0] = next
+    batch.token_ids.clear()
+    batch.prev_sample_slots.clear()
+    batch.positions.clear()
+    batch.slot_mapping.clear()
+    for i in pos..next {
+        if i % block_size == 0 {
+            batch.block_tables.push(batch.max_blocks_per_seq.to_i32())
+            batch.max_blocks_per_seq += 1
+        }
+        batch.token_ids.push(trace.tokens[i.to_u64()])
+        batch.prev_sample_slots.push(-1)
+        batch.positions.push(i)
+        batch.slot_mapping.push(i.to_i32())
+    }
+    if next == trace.start {
+        batch.sample_token_indices.push(0)
+        batch.sample_seq_ids.push(seq)
+        batch.sampling.push(core.SamplingParams.greedy())
+    }
+    true
+}

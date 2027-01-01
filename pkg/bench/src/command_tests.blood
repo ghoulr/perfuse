@@ -1,0 +1,86 @@
+namespace bench
+
+@derive(Copy, Eq, Hash)
+priv enum Outcome { Initial, Rejected, Help, Compare, Workload(Work, bool, bool) }
+
+@derive(Copy, Show)
+priv struct Invocation { index: u64, model: bool, monitor: bool, server_flag: bool, help: bool }
+
+@derive(Copy)
+priv struct CommandSpec {}
+
+impl verify.Named<Invocation> for CommandSpec {
+    fn action_name(_s: Self, a: Invocation) -> str { "$a" }
+}
+
+impl verify.Model<Outcome, Invocation> for CommandSpec {
+    fn init(_s: Self, mut out: Vec<Outcome>) { out.push(.Initial) }
+    fn actions(_s: Self, state: Outcome, mut out: Vec<Invocation>) {
+        if state != .Initial { return }
+        for i in 0u64..160u64 {
+            out.push(Invocation {
+                index: i >> 4, model: i & 1 != 0, monitor: i & 2 != 0,
+                server_flag: i & 4 != 0, help: i & 8 != 0,
+            })
+        }
+    }
+    fn step(_s: Self, _state: Outcome, a: Invocation) -> Option<Outcome> {
+        if a.help { return .Some(.Help) }
+        if a.server_flag || a.index == 9 { return .Some(.Rejected) }
+        if a.index == 8 { return .Some(if a.model || a.monitor { .Rejected } else { .Compare }) }
+        let jobs: Vec<Work> = [.Run, .Mtp, .Prefix, .Solo, .Long, .Asr, .Batch, .Download]
+        let work = jobs[a.index]
+        if work == .Download && (a.model || a.monitor) { return .Some(.Rejected) }
+        if work == .Batch && a.model { return .Some(.Rejected) }
+        .Some(.Workload(work, a.model, a.monitor))
+    }
+}
+
+priv fn invocation(a: Invocation) -> Vec<str> {
+    let args = [
+        "run --label test", "mtp --output out", "prefix --output out", "solo --output out",
+        "long --output out", "asr file.wav --output out", "batch requests.jsonl --output out",
+        "download", "compare left right", "serve --output out",
+    ][a.index].split(" ")
+    if a.model { args.push("--model"); args.push("Org/Base:OCR") }
+    if a.monitor { args.push("--record-resources") }
+    if a.server_flag { args.push("--port"); args.push("9000") }
+    if a.help { args.push("--help") }
+    args
+}
+
+@derive(Copy)
+priv struct CommandProbe {
+    state: Outcome = .Initial
+    drop_adapter: bool = false
+}
+
+impl verify.Sut<Outcome, Invocation> for CommandProbe {
+    fn reset(mut p: Self) { p.state = .Initial }
+    fn apply(mut p: Self, a: Invocation) fails { verify.Refused } {
+        let args = invocation(a)
+        p.state = try {
+            match plan(args.view_of())? {
+                .Help => Outcome.Help
+                .Compare(left, right) => if left == "left" && right == "right" { .Compare } else { .Rejected }
+                .Measure(work, cfg) => .Workload(work, !p.drop_adapter && cfg.model == "Org/Base:OCR", cfg.resources)
+            }
+        } catch {
+            Invalid { .. } => .Rejected
+            std.Malformed { .. } | std.Overflow { .. } => .Rejected
+        }
+    }
+    fn observe(p: Self) -> Outcome { p.state }
+}
+
+@tag("architecture")
+test "bench plans isolate deployment flags, exact model IDs and resource monitoring before I/O" {
+    let spec = verify.spec<CommandSpec, Outcome, Invocation>(CommandSpec {})
+    let space = spec.explore(.{ name: "benchmark command isolation" })
+    assert space.is_exhausted() && space.generated_edges() == 160
+    let probe = CommandProbe {}
+    spec.conform(space, mut probe, .{})
+    let mutant = CommandProbe { drop_adapter: true }
+    let drift = spec.try_conform(space, mut mutant, .{})
+    verify.breaks("lost adapter ID", drift, kind: .Some(.ConformDrift)).assert_caught()
+}

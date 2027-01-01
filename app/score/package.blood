@@ -4,6 +4,7 @@ Package {
     entry: "score.main"
     deps: [
         Dep { name: "core" }
+        Dep { name: "scoring", caps: [] }
         Dep { name: "backend_cuda", allow_ffi: true }
     ]
 }
