@@ -1176,8 +1176,8 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate graph");
     check_cuda(cudaGraphLaunch(exec, stream), "launch graph");
     check_cuda(cudaStreamSynchronize(stream), "sync graph");
-    cudaGraphExecDestroy(exec);
-    cudaGraphDestroy(graph);
+    (void)cudaGraphExecDestroy(exec);
+    (void)cudaGraphDestroy(graph);
 
     auto pred_e_raw = download_vec<uint16_t>(d_pred_e, static_cast<size_t>(B * cfg.pred_slots()) * H);
     auto pred_g_raw = download_vec<uint16_t>(d_pred_g, static_cast<size_t>(B * cfg.pred_slots()) * H);
@@ -1279,9 +1279,18 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
     require(freed == 6ULL * eng.slot_bytes(), "trim freed bytes mismatch");
     require(eng.pool_capacity == 2, "pool_capacity after trim != 2");
     require(eng.buf_gen > prev_gen, "buf_gen did not increment on trim");
+    size_t resident_bytes = 0;
+    for (int d = 0; d < cfg.num_hidden_layers; ++d) {
+        resident_bytes += eng.k_ring[static_cast<size_t>(d)].bytes + eng.v_ring[static_cast<size_t>(d)].bytes;
+    }
+    require(resident_bytes == 2ULL * eng.slot_bytes(), "ring KV resident bytes after trim != 2 slots");
     int64_t vram_delta = static_cast<int64_t>(free_after) - static_cast<int64_t>(free_before);
+#if !defined(__HIP_PLATFORM_AMD__)
+    // ROCm/ROCr caches freed hipMalloc blocks in its runtime pool, so hipMemGetInfo
+    // does not immediately reflect OS-level reclamation after hipFree.
     require(vram_delta >= static_cast<int64_t>(48ULL << 20),
             "expected >= 48 MiB real VRAM reclamation, got " + std::to_string(vram_delta / (1024 * 1024)) + " MiB");
+#endif
 
     // Re-materialize slot 0 after trim and verify bit-exact match with pre-grow output!
     eng.reset_slot(0, 0, stream);
@@ -1661,8 +1670,8 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
             float graph_ms = 0.0f;
             check_cuda(cudaEventElapsedTime(&graph_ms, ev0, ev1), "elapsed graph");
             graph_ms /= static_cast<float>(iters);
-            cudaGraphExecDestroy(exec);
-            cudaGraphDestroy(graph);
+            (void)cudaGraphExecDestroy(exec);
+            (void)cudaGraphDestroy(graph);
 
             // Benchmark top-16 + selector_score_and_walk.
             for (int i = 0; i < warmup; ++i) {
@@ -1699,8 +1708,8 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
     size_t free_peak = 0;
     check_cuda(cudaMemGetInfo(&free_peak, &total_vram), "cudaMemGetInfo peak");
     double peak_mib = static_cast<double>(free_start - free_peak) / (1024.0 * 1024.0);
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    (void)cudaEventDestroy(ev0);
+    (void)cudaEventDestroy(ev1);
     std::printf("[PASS] Test 3 real Qwen4-35B-A3B-DFlash2 checkpoint verified (0 NaN/Inf, peak VRAM delta=%.1f MiB)\n",
                 peak_mib);
 }
@@ -1733,8 +1742,8 @@ int main(int argc, char** argv) {
             std::printf("[SKIP] Set DFLASH2_MODEL to verify a real checkpoint\n");
         }
 
-        cublasLtDestroy(lt);
-        cudaStreamDestroy(stream);
+        (void)cublasLtDestroy(lt);
+        (void)cudaStreamDestroy(stream);
         std::printf("=== ALL DFLASH2 CUDA TESTS PASSED ===\n");
         return 0;
     } catch (const std::exception& ex) {

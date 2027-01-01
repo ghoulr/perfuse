@@ -269,7 +269,7 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
             let right_id_opt = bytes_to_id.get_view(right_bytes)
             let merged_id_opt = bytes_to_id.get_view(scratch)
             if left_id_opt is .Some(lid) && right_id_opt is .Some(rid) && merged_id_opt is .Some(mid) {
-                merges.insert(pack_pair(lid, rid), MergeRule { rank, merged_id: mid.to_owned() })
+                merges.insert(pack_pair(lid, rid), MergeRule { rank, merged_id: mid })
             } else {
                 fail core.EngineError.InvalidConfig { msg: "invalid BPE merge rule at rank $rank" }
             }
@@ -732,6 +732,7 @@ pub fn StreamDecoder.flush(mut d: StreamDecoder) -> str {
 pub struct EncodedChat {
     pub token_ids: Vec<u32>
     pub prefix_hints: Vec<u64>
+    pub breakpoints: Vec<u64> = []
 }
 
 priv fn push_prefix_hint(mut hints: Vec<u64>, offset: u64) {
@@ -767,43 +768,83 @@ priv fn qwen3_generation_prompt(options: Qwen3EncodeOptions) -> str {
 /// Appends token IDs to the caller's buffer. Data segments must not match control tokens.
 pub shareable service Encoding {
     fn append(text: str, allow_special: bool, mut out: Vec<u32>);
+    /// Byte width for locating a breakpoint inside a joined ChatML text run.
+    fn token_width(id: u32) -> u64 { 0 }
 }
 
 pub layer Encoding.Bpe(tok: Tokenizer): Encoding {
+    fn token_width(id: u32) -> u64 { tok.token_bytes(id).len() }
+
     fn append(text: str, allow_special: bool, mut out: Vec<u32>) {
         tok.encode_segment(text, allow_special, mut out)
     }
 }
 
 pub layer Encoding.CachedBpe(tok: Tokenizer, cache: TokenCache): Encoding {
+    fn token_width(id: u32) -> u64 { tok.token_bytes(id).len() }
+
     fn append(text: str, allow_special: bool, mut out: Vec<u32>) {
         cache.encode_segment(tok, text, allow_special, mut out)
     }
 }
 
+// Never split a BPE merge to honor a cache hint. A boundary inside a token is not reusable.
+priv fn append_chatml_text(
+    move text: std.text.Builder, mut offsets: Vec<u64>, mut ids: Vec<u32>, mut points: Vec<u64>,
+) needs { Encoding } {
+    let start = ids.len()
+    let len = text.len()
+    Encoding.append(text.finish(), false, mut ids)
+    if offsets.is_empty() { return }
+    let pos = start
+    let bytes = 0u64
+    for offset in offsets {
+        if offset == len {
+            push_prefix_hint(mut points, ids.len())
+            break
+        }
+        while pos < ids.len() && bytes < offset {
+            bytes += Encoding.token_width(ids[pos])
+            pos += 1
+        }
+        if bytes == offset { push_prefix_hint(mut points, pos) }
+    }
+    offsets.clear()
+}
+
 // Keep adjacent text and boundary newlines together for ChatML BPE merges.
-priv fn encode_qwen3_content(prefix: str, parts: [ContentPart], suffix: str, mut out: Vec<u32>) needs { Encoding } {
+priv fn encode_qwen3_content(
+    prefix: str, msg: PartMessage, suffix: str, mut out: Vec<u32>, mut breakpoints: Vec<u64>,
+) needs { Encoding } {
     let text = std.text.Builder.new()
+    let offsets: Vec<u64> = []
     text.push_str(prefix)
-    for part in parts {
-        match part {
-            .Text { text: value } => text.push_str(value)
+    for i in 0..msg.parts.len() {
+        let marked = part_marked(msg, i)
+        match msg.parts[i] {
+            .Text { text: value } => {
+                text.push_str(value)
+                if marked { offsets.push(text.len()) }
+            }
             .Image => {
                 let before = std.mem.replace(mut text, std.text.Builder.new())
-                Encoding.append(before.finish(), false, mut out)
+                append_chatml_text(move before, mut offsets, mut out, mut breakpoints)
                 Encoding.append(core.image_placeholder(), true, mut out)
+                if marked { push_prefix_hint(mut breakpoints, out.len()) }
             }
         }
     }
     text.push_str(suffix)
-    Encoding.append(text.finish(), false, mut out)
+    append_chatml_text(move text, mut offsets, mut out, mut breakpoints)
 }
 
-priv fn encode_qwen3_vl_tools(messages: [PartMessage], tools: [str], mut out: Vec<u32>) -> u64 needs { Encoding } {
+priv fn encode_qwen3_vl_tools(
+    messages: [PartMessage], tools: [str], mut out: Vec<u32>, mut breakpoints: Vec<u64>,
+) -> u64 needs { Encoding } {
     Encoding.append("<|im_start|>", true, mut out)
     let has_system = !messages.is_empty() && (messages[0].role == "system" || messages[0].role == "developer")
     if has_system {
-        encode_qwen3_content("system\n", messages[0].parts.view_of(), "\n\n", mut out)
+        encode_qwen3_content("system\n", messages[0], "\n\n", mut out, mut breakpoints)
     } else {
         Encoding.append("system\n", false, mut out)
     }
@@ -832,9 +873,10 @@ pub fn format_qwen3(
 ) -> EncodedChat needs { Encoding } {
     let token_ids: Vec<u32> = []
     let prefix_hints: Vec<u64> = []
+    let breakpoints: Vec<u64> = []
     let in_leading_system = true
     let saw_leading_system = options.vl && !tools_json.is_empty()
-    let start = if saw_leading_system { encode_qwen3_vl_tools(messages, tools_json, mut token_ids) } else { 0u64 }
+    let start = if saw_leading_system { encode_qwen3_vl_tools(messages, tools_json, mut token_ids, mut breakpoints) } else { 0u64 }
 
     for i in start..messages.len() {
         let msg = messages[i]
@@ -850,14 +892,14 @@ pub fn format_qwen3(
                 Encoding.append("<|im_start|>user", true, mut token_ids)
             }
             Encoding.append("\n<tool_response>", true, mut token_ids)
-            encode_qwen3_content("\n", msg.parts.view_of(), "\n", mut token_ids)
+            encode_qwen3_content("\n", msg, "\n", mut token_ids, mut breakpoints)
             Encoding.append("</tool_response>", true, mut token_ids)
             if i + 1 < messages.len() && messages[i + 1].role == "tool" { continue }
         } else {
             Encoding.append("<|im_start|>", true, mut token_ids)
             let calls = options.vl && !msg.tool_calls.is_empty()
             let suffix = if calls && !msg.parts.is_empty() { "\n" } else { "" }
-            encode_qwen3_content("${msg.role}\n", msg.parts.view_of(), suffix, mut token_ids)
+            encode_qwen3_content("${msg.role}\n", msg, suffix, mut token_ids, mut breakpoints)
             if calls { encode_qwen3_vl_calls(msg.tool_calls.view_of(), mut token_ids) }
         }
         Encoding.append("<|im_end|>\n", true, mut token_ids)
@@ -873,5 +915,5 @@ pub fn format_qwen3(
 
     Encoding.append(qwen3_generation_prompt(options), true, mut token_ids)
     trim_terminal_prefix_hints(mut prefix_hints, token_ids.len())
-    EncodedChat { token_ids, prefix_hints }
+    EncodedChat { token_ids, prefix_hints, breakpoints }
 }

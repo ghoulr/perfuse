@@ -141,17 +141,30 @@ priv fn post_raw_json(port: u16, path: str, body: [u8]) -> Vec<u8>
     test_http_raw(port, raw.view_of())?
 }
 
+priv fn wait_unread_bytes(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..2000u64 {
+        let avail = (try std.sys.Net.readable(fd)).ok() ?? 0u64
+        if avail > 0u64 { return true }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    false
+}
+
 priv fn send_open_json_post(port: u16, path: str, body: [u8]) -> std.os.Fd
-    needs { std.sys.Net }
+    needs { std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
     let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
     errdefer std.sys.Net.close_quiet(move fd)
-    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    let raw = std.bytes.Bytes.with_capacity(320u64 + body.len())
+    // Pipeline an inline /health reply left unread so closing fd emits TCP RST
+    // rather than a clean FIN (which BodyPlan.Worker treats as write-side half-close).
+    raw.push_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     raw.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
     raw.push_bytes(body)
     std.sys.Net.send(fd, raw.view_of())?
+    assert wait_unread_bytes(fd)
     move fd
 }
 
@@ -578,10 +591,13 @@ priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) n
         req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\n\r\n")
         std.sys.Net.send(fd, req.view_of())?
         let reply = std.bytes.Bytes.new()
-        while reply.len() < 25u64 {
-            assert std.sys.Net.recv_upto(fd, mut reply, 1024u64)? > 0u64
+        // Leave the trailing '\n' of "HTTP/1.1 100 Continue\r\n\r\n" unread so closing fd
+        // emits TCP RST rather than a clean FIN (treated as half-close on BodyPlan.Worker).
+        while reply.len() < 24u64 {
+            assert std.sys.Net.recv_upto(fd, mut reply, 24u64 - reply.len())? > 0u64
         }
-        assert std.text.from_utf8_slice(reply.view_of())?.starts_with("HTTP/1.1 100 Continue\r\n\r\n")
+        assert std.text.from_utf8_slice(reply.view_of())? == "HTTP/1.1 100 Continue\r\n\r"
+        assert wait_unread_bytes(fd)
         assert wait_asr_worker_idle(port)?
         std.sys.Net.send(fd, body)?
         assert ApiMockAsrCtrl.wait_slow_entered()
@@ -2043,4 +2059,22 @@ test "LoRA aliases appear in /v1/models, route to adapter_id 0/1/2, echo request
         assert recorded == [0u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32]
         loopback_assert_no_leaked_flights(fix)
     }
+}
+
+test "explicit text and image breakpoints follow the rendered Qwen4 prompt through image expansion" {
+    let raw: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"text","text":"A","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"image_url","image_url":{"url":"a.jpg"},"prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"B"},{"type":"image_url","image_url":{"url":"b.jpg"},"prompt_cache_breakpoint":{"mode":"explicit"}}]}]}"#
+    let req = parse_chat_request(raw)?
+    let tok = make_byte_test_tokenizer([(256,"<|vision_start|>"),(257,"<|image_pad|>"),(258,"<|vision_end|>")], [])?
+    provide { tokenizer.Encoding.Bpe(tok), PromptFormatter.Qwen4 } {
+        let chat = PromptFormatter.format(req, [])?
+        let ids = move chat.token_ids
+        let n = ids.len()
+        let imgs: Vec<core.Image> = [.{ bytes: [1], rows: 2, cols: 3 }, .{ bytes: [2], rows: 3, cols: 4 }]
+        core.expand_images(mut ids, mut imgs, 257, 1024)?
+        let points = remap_prefix_hints_for_images(chat.breakpoints.view_of(), n, imgs.view_of())
+        assert points == [imgs[0].start.to_u64() - 1, imgs[0].start.to_u64() + 7, imgs[1].start.to_u64() + 13]
+        assert ids[points[1] - 1] == 258 && ids[points[2] - 1] == 258
+    }
+    let bad: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"text","text":"A","prompt_cache_breakpoint":{"mode":"unknown"}}]}]}"#
+    assert (try parse_chat_request(bad)).is_err()
 }

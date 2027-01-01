@@ -72,8 +72,9 @@ struct Batch {
     }
 };
 
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
 
+#ifdef PERFUSE_NVJPEG
 inline void check_jpeg(nvjpegStatus_t rc, const char* op) {
     if (rc == NVJPEG_STATUS_ALLOCATOR_FAILURE) {
         throw std::runtime_error(std::string(op) + ": nvJPEG out of memory");
@@ -82,6 +83,7 @@ inline void check_jpeg(nvjpegStatus_t rc, const char* op) {
         throw std::runtime_error(std::string(op) + ": nvJPEG status " + std::to_string(rc));
     }
 }
+#endif
 
 struct Scratch {
     cudaStream_t stream;
@@ -276,29 +278,52 @@ __global__ void axial_rope(bf16* __restrict__ data, int cols,
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
+#endif
 
 __device__ __forceinline__ void cp_async_16(void* dst_smem, const void* src_gmem, bool valid) {
     if (valid) {
+#if defined(__HIP_PLATFORM_AMD__)
+        *reinterpret_cast<uint4*>(dst_smem) = *reinterpret_cast<const uint4*>(src_gmem);
+#else
         uint32_t addr = smem_addr(dst_smem);
         asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(addr), "l"(src_gmem));
+#endif
     } else {
         *reinterpret_cast<uint4*>(dst_smem) = make_uint4(0, 0, 0, 0);
     }
 }
 
 __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = lane >> 2;
+    const int col_pair = lane & 3;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t src0 = __shfl_sync(0xffffffffu, p, row);
+    const uintptr_t src1 = __shfl_sync(0xffffffffu, p, 8 + row);
+    r0 = reinterpret_cast<const uint32_t*>(src0)[col_pair];
+    r1 = reinterpret_cast<const uint32_t*>(src1)[col_pair];
+#else
     uint32_t addr = smem_addr(ptr);
     asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1) : "r"(addr));
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    ldmatrix_x2(r0, r1, ptr);
+    r0 = attention::transpose(r0);
+    r1 = attention::transpose(r1);
+#else
     uint32_t addr = smem_addr(ptr);
     asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1) : "r"(addr));
+#endif
 }
 
 // 4-warp shared-memory FlashAttention for dense unmasked vision attention (head_dim=64 or 72).
@@ -447,23 +472,28 @@ struct Merger { Affine norm, up, down; };
 // A decoder keeps its compressed stream, state and work buffers until
 // the media stream reaches the completion event, including on errors.
 struct DecodeSlot {
+#ifdef PERFUSE_NVJPEG
     nvjpegJpegStream_t input = nullptr;
     nvjpegJpegState_t state = nullptr;
     nvjpegBufferPinned_t pinned = nullptr;
     nvjpegBufferDevice_t device = nullptr;
     nvjpegImage_t image{};
+    bool failed = false;
+#endif
     PinnedBuf host_rgb;
     cudaEvent_t done = nullptr;
-    bool failed = false;
 
     ~DecodeSlot() {
         if (done) cudaEventDestroy(done);
+#ifdef PERFUSE_NVJPEG
         if (state) nvjpegJpegStateDestroy(state);
         if (device) nvjpegBufferDeviceDestroy(device);
         if (pinned) nvjpegBufferPinnedDestroy(pinned);
         if (input) nvjpegJpegStreamDestroy(input);
+#endif
     }
 
+#ifdef PERFUSE_NVJPEG
     void init(nvjpegHandle_t jpeg, nvjpegJpegDecoder_t decoder) {
         check_jpeg(nvjpegJpegStreamCreate(jpeg, &input), "create JPEG input");
         check_jpeg(nvjpegDecoderStateCreate(jpeg, decoder, &state), "create JPEG state");
@@ -473,6 +503,11 @@ struct DecodeSlot {
         check_jpeg(nvjpegStateAttachDeviceBuffer(state, device), "attach JPEG workspace");
         check_cuda(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "create JPEG event");
     }
+#else
+    void init() {
+        check_cuda(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "create JPEG event");
+    }
+#endif
 };
 
 struct Encoder {
@@ -483,7 +518,9 @@ struct Encoder {
     cublasLtHandle_t lt = nullptr;
     DeviceBuf lt_workspace;
     DeviceBuf staging;
+#ifdef PERFUSE_NVJPEG
     nvjpegHandle_t jpeg = nullptr;
+#endif
     Affine patch;
     DeviceBuf positions;
     std::vector<Block> blocks;
@@ -492,8 +529,10 @@ struct Encoder {
     std::unordered_set<uint32_t> lora_adapters;
     uint32_t active_adapter = 0;
 
+#ifdef PERFUSE_NVJPEG
     nvjpegJpegDecoder_t decoder = nullptr;
     nvjpegDecodeParams_t params = nullptr;
+#endif
     std::unique_ptr<DecodeSlot> decode_slot;
     cudaEvent_t ready = nullptr;
     cudaEvent_t started = nullptr;
@@ -519,9 +558,11 @@ struct Encoder {
         decode_slot.reset();
         if (started) cudaEventDestroy(started);
         if (ready) cudaEventDestroy(ready);
+#ifdef PERFUSE_NVJPEG
         if (params) nvjpegDecodeParamsDestroy(params);
         if (decoder) nvjpegDecoderDestroy(decoder);
         if (jpeg) nvjpegDestroy(jpeg);
+#endif
         if (lt) cublasLtDestroy(lt);
         if (stream) cudaStreamDestroy(stream);
     }
@@ -549,6 +590,7 @@ struct Encoder {
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create media stream");
         check_cublas(cublasLtCreate(&lt), "create vision cuBLASLt");
         lt_workspace.ensure(workspace);
+#ifdef PERFUSE_NVJPEG
         check_jpeg(nvjpegCreateSimple(&jpeg), "create nvJPEG");
         check_jpeg(nvjpegDecoderCreate(jpeg, NVJPEG_BACKEND_GPU_HYBRID, &decoder), "create GPU JPEG decoder");
         check_jpeg(nvjpegDecodeParamsCreate(jpeg, &params), "create JPEG parameters");
@@ -556,11 +598,16 @@ struct Encoder {
         // Avoid synchronous reallocations when successive images vary in size.
         check_jpeg(nvjpegSetPinnedMemoryPadding(1UL << 20, jpeg), "reserve JPEG staging");
         check_jpeg(nvjpegSetDeviceMemoryPadding(4UL << 20, jpeg), "reserve JPEG device buffers");
+#endif
         if (trace_timing_enabled()) check_cuda(cudaEventCreate(&started), "create vision start event");
         check_cuda(cudaEventCreateWithFlags(&ready, cudaEventBlockingSync | (started ? 0 : cudaEventDisableTiming)),
                    "create vision event");
         decode_slot = std::make_unique<DecodeSlot>();
+#ifdef PERFUSE_NVJPEG
         decode_slot->init(jpeg, decoder);
+#else
+        decode_slot->init();
+#endif
 
         size_t max_staged_bytes = 0;
         const std::string root = "model.visual.";
@@ -686,11 +733,13 @@ struct Encoder {
         // A failed encode may have queued a decode without reaching the final marker.
         check_cuda(record_error, "record JPEG event");
         check_cuda(cudaEventSynchronize(decode_slot->done), "wait for image decoder");
+#ifdef PERFUSE_NVJPEG
         if (decode_slot->failed) {
             auto replacement = std::make_unique<DecodeSlot>();
             replacement->init(jpeg, decoder);
             decode_slot = std::move(replacement);
         }
+#endif
         return *decode_slot;
     }
 
@@ -703,6 +752,87 @@ struct Encoder {
         return length >= 12 && std::memcmp(bytes, "RIFF", 4) == 0 && std::memcmp(bytes + 8, "WEBP", 4) == 0;
     }
 
+#if defined(PERFUSE_LIBJPEG) && !defined(PERFUSE_NVJPEG)
+    struct JpegErr {
+        jpeg_error_mgr pub{};
+        jmp_buf env{};
+        char msg[JMSG_LENGTH_MAX]{};
+        static void on_error(j_common_ptr cinfo) {
+            auto* err = reinterpret_cast<JpegErr*>(cinfo->err);
+            (*cinfo->err->format_message)(cinfo, err->msg);
+            longjmp(err->env, 1);
+        }
+        static void on_message(j_common_ptr) {}
+    };
+
+    // Keep setjmp in a dedicated non-inlined frame with no modified non-volatile locals
+    // so longjmp leaves the caller's JpegErr/cinfo/PinnedBuf objects well-defined.
+    __attribute__((noinline)) static bool run_libjpeg_decode(
+        JpegErr& jerr, jpeg_decompress_struct& cinfo,
+        const uint8_t* bytes, size_t length, PinnedBuf& host_rgb,
+        unsigned& out_width, unsigned& out_height, size_t& out_rgb_bytes,
+        const char*& out_err) {
+        if (setjmp(jerr.env)) {
+            return false;
+        }
+        jpeg_create_decompress(&cinfo);
+        jpeg_mem_src(&cinfo, bytes, static_cast<unsigned long>(length));
+        if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+            out_err = "parse JPEG header failed";
+            return false;
+        }
+        if ((cinfo.num_components != 1 && cinfo.num_components != 3) ||
+            !cinfo.image_width || !cinfo.image_height ||
+            uint64_t(cinfo.image_width) * cinfo.image_height > 67108864ULL) {
+            out_err = "invalid JPEG dimensions";
+            return false;
+        }
+        cinfo.out_color_space = JCS_RGB;
+        jpeg_start_decompress(&cinfo);
+        out_width = cinfo.output_width;
+        out_height = cinfo.output_height;
+        if (!out_width || !out_height || cinfo.output_components != 3 ||
+            uint64_t(out_width) * out_height > 67108864ULL) {
+            out_err = "invalid JPEG output dimensions";
+            return false;
+        }
+        const size_t row_stride = size_t(out_width) * 3;
+        out_rgb_bytes = row_stride * out_height;
+        host_rgb.ensure(out_rgb_bytes);
+        auto* dst = host_rgb.as<uint8_t>();
+        while (cinfo.output_scanline < out_height) {
+            JSAMPROW row_ptr = dst + size_t(cinfo.output_scanline) * row_stride;
+            jpeg_read_scanlines(&cinfo, &row_ptr, 1);
+        }
+        jpeg_finish_decompress(&cinfo);
+        return true;
+    }
+
+    static size_t decode_jpeg_rgb(
+        const uint8_t* bytes, size_t length, PinnedBuf& host_rgb,
+        unsigned& width, unsigned& height) {
+        if (length > ULONG_MAX) {
+            throw std::runtime_error("JPEG input exceeds maximum size");
+        }
+        JpegErr jerr;
+        struct JpegGuard {
+            jpeg_decompress_struct cinfo{};
+            ~JpegGuard() { jpeg_destroy_decompress(&cinfo); }
+        } g;
+        g.cinfo.err = jpeg_std_error(&jerr.pub);
+        jerr.pub.error_exit = &JpegErr::on_error;
+        jerr.pub.output_message = &JpegErr::on_message;
+        size_t rgb_bytes = 0;
+        const char* err_msg = nullptr;
+        if (!run_libjpeg_decode(jerr, g.cinfo, bytes, length, host_rgb,
+                                width, height, rgb_bytes, err_msg)) {
+            if (err_msg) throw std::runtime_error(err_msg);
+            throw std::runtime_error(std::string("decode JPEG: ") + jerr.msg);
+        }
+        return rgb_bytes;
+    }
+#endif
+
     // Large images project each patch tile immediately. Small images keep
     // all patches as the input to the captured transformer.
     void decode_patches(const uint8_t* bytes, size_t length, int rows, int cols,
@@ -711,7 +841,7 @@ struct Encoder {
         unsigned width = 0, height = 0;
         std::unique_ptr<Scratch> fallback;
         uint8_t* gpu_rgb = nullptr;
-#if defined(PERFUSE_LIBPNG) || defined(PERFUSE_LIBWEBP)
+#if defined(PERFUSE_LIBPNG) || defined(PERFUSE_LIBWEBP) || defined(PERFUSE_LIBJPEG)
         auto upload_rgb = [&](size_t rgb_bytes, const char* record_what, const char* upload_what) {
             if (rgb_bytes > scratch_bytes) {
                 fallback = std::make_unique<Scratch>(stream, rgb_bytes);
@@ -770,6 +900,7 @@ struct Encoder {
             throw std::runtime_error("CUDA backend built without libwebp");
 #endif
         } else {
+#ifdef PERFUSE_NVJPEG
             // Save the compressed bytes in the slot. The caller releases its
             // buffer on return, before the GPU has necessarily read the stream.
             check_jpeg(nvjpegJpegStreamParse(jpeg, bytes, length, 0, 1, slot.input), "parse JPEG");
@@ -796,6 +927,10 @@ struct Encoder {
             check_cuda(record_error, "record JPEG event");
             check_jpeg(rc, "decode JPEG");
             gpu_rgb = image.channel[0];
+#else
+            const size_t rgb_bytes = decode_jpeg_rgb(bytes, length, slot.host_rgb, width, height);
+            upload_rgb(rgb_bytes, "record JPEG event", "upload JPEG RGB");
+#endif
         }
         const int n = rows * cols * 4;
         const int tile = embedded ? large_tile_rows : n;

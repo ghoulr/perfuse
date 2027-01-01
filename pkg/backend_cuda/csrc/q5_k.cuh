@@ -1,8 +1,6 @@
 #pragma once
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <algorithm>
 #include <cstddef>
@@ -156,9 +154,9 @@ __device__ __forceinline__ void load_block_header(
     uint32_t& s2) {
     d = __half2float(__ushort_as_half(blk.d));
     dmin = __half2float(__ushort_as_half(blk.dmin));
-    std::memcpy(&s0, blk.scales + 0, sizeof(uint32_t));
-    std::memcpy(&s1, blk.scales + 4, sizeof(uint32_t));
-    std::memcpy(&s2, blk.scales + 8, sizeof(uint32_t));
+    __builtin_memcpy(&s0, blk.scales + 0, sizeof(uint32_t));
+    __builtin_memcpy(&s1, blk.scales + 4, sizeof(uint32_t));
+    __builtin_memcpy(&s2, blk.scales + 8, sizeof(uint32_t));
 }
 
 __device__ __forceinline__ void decode_subblock_scale_min(
@@ -532,7 +530,7 @@ __global__ void q5k_gemm_kernel(
 __device__ __forceinline__ uint32_t pack_mma2(float a, float b) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     uint32_t out;
-    std::memcpy(&out, &v, sizeof(out));
+    __builtin_memcpy(&out, &v, sizeof(out));
     return out;
 }
 
@@ -599,7 +597,7 @@ void q5k_gemm_tc_kernel(
     float* __restrict__ split_partial,
     const float* __restrict__ bias,
     bool add_residual) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800) || defined(__HIP_PLATFORM_AMD__)
     (void)blocks;
     (void)nb;
     (void)outputs;
@@ -1031,6 +1029,9 @@ cudaError_t launch_gemm_chunk(
 template <typename InT, typename OutT>
 inline cudaError_t query_tc_kernel_supported(bool& supported) noexcept {
     supported = false;
+#if defined(__HIP_PLATFORM_AMD__)
+    return cudaSuccess;
+#else
     cudaFuncAttributes attr{};
     const cudaError_t err = cudaFuncGetAttributes(
         &attr,
@@ -1042,6 +1043,7 @@ inline cudaError_t query_tc_kernel_supported(bool& supported) noexcept {
     // PTX JIT-compiled on a newer GPU, whose __CUDA_ARCH__ was < 800).
     supported = (attr.ptxVersion >= 80) || (attr.ptxVersion == 0 && attr.binaryVersion >= 80);
     return cudaSuccess;
+#endif
 }
 
 template <typename InT, typename OutT, int BM, int BN, int WarpsM, int WarpsN>

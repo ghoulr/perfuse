@@ -210,9 +210,10 @@ priv fn encode_embedding_messages(
     // The embedding tokenizer appends this pooling token after the chat template.
     tokenizer.Encoding.append("<|endoftext|>", true, mut ids)
     let hints = move encoded.prefix_hints
+    let breakpoints = move encoded.breakpoints
     let images: Vec<core.Image> = if image_urls.is_empty() { [] } else {
         try {
-            prepare_images(image_urls, image_dir, image_input, mut ids, mut hints, max_seq_len)?
+            prepare_images(image_urls, image_dir, image_input, mut ids, mut hints, mut breakpoints, max_seq_len)?
         } catch {
             e => fail Error.BadRequest { msg: "$e" }
         }

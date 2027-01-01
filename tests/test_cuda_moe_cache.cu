@@ -11,8 +11,6 @@ Build and run from repository root:
 #include "cuda_test_common.cuh"
 #include "qwen4_moe_cache.cuh"
 
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

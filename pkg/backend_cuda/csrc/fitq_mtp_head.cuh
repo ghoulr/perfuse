@@ -10,9 +10,7 @@
 // apply_signs4, dp4a_s8, store_out4, accum_k128_packed, dispatch_dense_words).
 
 #include "fitq.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <cstdint>
 

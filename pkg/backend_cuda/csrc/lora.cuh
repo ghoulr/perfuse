@@ -65,6 +65,14 @@ struct Group {
     }
 };
 
+__device__ __forceinline__ float load_bf16(const BF* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return float(*p);
+#else
+    return float(__ldg(p));
+#endif
+}
+
 __global__ void shrink_small(Group group, const uint32_t* __restrict__ ids,
                              const BF* __restrict__ x, float* __restrict__ low, int in) {
     const int row = blockIdx.x;
@@ -84,14 +92,14 @@ __global__ void shrink_small(Group group, const uint32_t* __restrict__ ids,
             float xv[stripe], av[stripe];
             #pragma unroll
             for (int k = 0; k < stripe; ++k) {
-                xv[k] = float(__ldg(xr + j + k * 32));
-                av[k] = float(__ldg(a + j + k * 32));
+                xv[k] = load_bf16(xr + j + k * 32);
+                av[k] = load_bf16(a + j + k * 32);
             }
             for (j += stripe * 32; j + (stripe - 1) * 32 < in; j += stripe * 32) {
                 #pragma unroll
                 for (int k = 0; k < stripe; ++k) {
-                    const float next_x = float(__ldg(xr + j + k * 32));
-                    const float next_a = float(__ldg(a + j + k * 32));
+                    const float next_x = load_bf16(xr + j + k * 32);
+                    const float next_a = load_bf16(a + j + k * 32);
                     sum = fmaf(xv[k], av[k], sum);
                     xv[k] = next_x;
                     av[k] = next_a;
@@ -103,9 +111,9 @@ __global__ void shrink_small(Group group, const uint32_t* __restrict__ ids,
         for (; j + 7 * 32 < in; j += 8 * 32) {
             #pragma unroll
             for (int k = 0; k < 8; ++k)
-                sum = fmaf(float(__ldg(xr + j + k * 32)), float(__ldg(a + j + k * 32)), sum);
+                sum = fmaf(load_bf16(xr + j + k * 32), load_bf16(a + j + k * 32), sum);
         }
-        for (; j < in; j += 32) sum = fmaf(float(__ldg(xr + j)), float(__ldg(a + j)), sum);
+        for (; j < in; j += 32) sum = fmaf(load_bf16(xr + j), load_bf16(a + j), sum);
         sum = warp_reduce_sum(sum);
         if (!threadIdx.x) low[size_t(row) * group.pitch + s.first + r] = sum;
     }
@@ -268,11 +276,14 @@ struct Adapters {
         if (dtype == 2) {
             std::memcpy(matrix.data.data(), data, bytes);
         } else {
-            std::vector<uint16_t> bits(n);
-            std::memcpy(bits.data(), data, bytes);
-            for (size_t i = 0; i < n; ++i)
-                matrix.data[i] = dtype == 0 ? float(BF(__nv_bfloat16_raw{bits[i]}))
-                                            : float(__half(__half_raw{bits[i]}));
+            auto decode = [&](auto value) {
+                for (size_t i = 0; i < n; ++i) {
+                    std::memcpy(&value, data + i * sizeof(value), sizeof(value));
+                    matrix.data[i] = float(value);
+                }
+            };
+            if (dtype == 0) decode(BF{});
+            else decode(__half{});
         }
         for (float v : matrix.data)
             if (!std::isfinite(v)) throw std::runtime_error("non-finite LoRA weight: " + name);

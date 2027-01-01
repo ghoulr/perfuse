@@ -6,21 +6,15 @@
 namespace qwen4 {
 
 __device__ __forceinline__ float4 moe_small_ldcg_f4(const float* p) {
-    float4 r;
-    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                 : "l"(p));
-    return r;
+    return perfuse_ld_global_cg_f4(p);
 }
 
 __device__ __forceinline__ void moe_small_stcg_f4(float* p, float4 v) {
-    asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
-                 : "memory");
+    perfuse_st_global_cg_f4(p, v);
 }
 
 __device__ __forceinline__ uint64_t moe_small_l2_evict_first() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     return policy;
@@ -32,7 +26,7 @@ __device__ __forceinline__ uint64_t moe_small_l2_evict_first() {
 __device__ __forceinline__ void moe_small_cp_async_cg_16_evict(
     void* smem_ptr, const void* gmem_ptr, uint64_t policy
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
                  :: "r"(saddr), "l"(gmem_ptr), "l"(policy) : "memory");
@@ -43,12 +37,7 @@ __device__ __forceinline__ void moe_small_cp_async_cg_16_evict(
 }
 
 __device__ __forceinline__ int32_t moe_small_atomic_inc_acq_rel(int32_t* p) {
-    int32_t prev;
-    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
-                 : "=r"(prev)
-                 : "l"(p)
-                 : "memory");
-    return prev;
+    return perfuse_atomic_add_acq_rel_i32(p, 1);
 }
 
 __device__ __forceinline__ int moe_small_unpack_item(uint64_t pk, int idx) {
@@ -103,7 +92,7 @@ __device__ __forceinline__ bool moe_small_group_warp(
     #pragma unroll
     for (int i = 0; i < MAX_CNT; ++i) {
         if (!mask) break;
-        pk |= static_cast<uint64_t>(__ffsll(mask) - 1) << (i * 7);
+        pk |= static_cast<uint64_t>(__ffsll(static_cast<unsigned long long>(mask)) - 1) << (i * 7);
         ++cnt;
         mask &= mask - 1;
     }

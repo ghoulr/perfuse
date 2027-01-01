@@ -5,10 +5,8 @@
 // INT8 activations (A8) for rot_in == 128, rot_out in {1, 128}, K/N multiples of 128.
 
 #include "fitq_codec.cuh"
+#include "gpu_compat.cuh"
 #include "qwen4_mma.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -25,13 +23,84 @@ constexpr int kSplitkMinBaseCtas = 128;
 constexpr int kSplitkTargetCtas = 256;
 
 __device__ __forceinline__ int32_t dp4a_s8(uint32_t a, uint32_t b, int32_t c) {
+#if defined(__HIP_PLATFORM_AMD__)
+    char4 ca, cb;
+    __builtin_memcpy(&ca, &a, sizeof(ca));
+    __builtin_memcpy(&cb, &b, sizeof(cb));
+    return amd_mixed_dot(ca, cb, c, false);
+#else
     return __dp4a(static_cast<int>(a), static_cast<int>(b), c);
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k32_s8(
     int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    using int4v = int __attribute__((ext_vector_type(4)));
+    using int8v = int __attribute__((ext_vector_type(8)));
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int r16 = lane & 15;
+    const int base_grp = r16 & 7;
+    const bool hi_row = (r16 >= 8);
+
+    int4v a_k0, a_k1;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int src = base_grp * 4 + t;
+        const uint32_t lo0 = __shfl(a[0], src, 32);
+        const uint32_t lo1 = __shfl(a[1], src, 32);
+        const uint32_t hi0 = __shfl(a[2], src, 32);
+        const uint32_t hi1 = __shfl(a[3], src, 32);
+        a_k0[t] = static_cast<int>(hi_row ? lo1 : lo0);
+        a_k1[t] = static_cast<int>(hi_row ? hi1 : hi0);
+    }
+
+    int4v b_k0 = {0, 0, 0, 0};
+    int4v b_k1 = {0, 0, 0, 0};
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int src = base_grp * 4 + t;
+        const uint32_t v0 = __shfl(b0, src, 32);
+        const uint32_t v1 = __shfl(b1, src, 32);
+        if (!hi_row) {
+            b_k0[t] = static_cast<int>(v0);
+            b_k1[t] = static_cast<int>(v1);
+        }
+    }
+
+    const int8v zero_c = {0, 0, 0, 0, 0, 0, 0, 0};
+    int8v out = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_k0, true, b_k0, zero_c, false);
+    out = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_k1, true, b_k1, out, false);
+
+    const int grp = lane >> 2;
+    const int tid = lane & 3;
+    const int col0 = 2 * tid;
+    const int col1 = col0 + 1;
+    const int half_sel = (grp & 1) * 16;
+    const int idx_lo = grp >> 1;
+
+    const int lo_vals[4] = { out[0], out[1], out[2], out[3] };
+    const int hi_vals[4] = { out[4], out[5], out[6], out[7] };
+
+    int32_t s_lo0 = 0, s_lo1 = 0, s_hi0 = 0, s_hi1 = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v_lo0 = __shfl(lo_vals[k], half_sel + col0, 32);
+        const int v_lo1 = __shfl(lo_vals[k], half_sel + col1, 32);
+        const int v_hi0 = __shfl(hi_vals[k], half_sel + col0, 32);
+        const int v_hi1 = __shfl(hi_vals[k], half_sel + col1, 32);
+        if (idx_lo == k) {
+            s_lo0 = v_lo0; s_lo1 = v_lo1;
+            s_hi0 = v_hi0; s_hi1 = v_hi1;
+        }
+    }
+    d[0] += s_lo0;
+    d[1] += s_lo1;
+    d[2] += s_hi0;
+    d[3] += s_hi1;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
@@ -100,13 +169,31 @@ __device__ __forceinline__ void quantize_block128(
     meta = make_float2(scale, scale * static_cast<float>(sum));
 }
 
+__device__ __forceinline__ float fadd_rn(float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    #pragma clang fp contract(off)
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float fmul_rn(float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    #pragma clang fp contract(off)
+    return a * b;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+
 template<class Out>
 __device__ __forceinline__ void store_out1(Out* dst, float val, bool residual) {
     if constexpr (std::is_same_v<Out, __half>) {
-        if (residual) val = __fadd_rn(__half2float(*dst), val);
+        if (residual) val = fadd_rn(__half2float(*dst), val);
         *dst = __float2half(val);
     } else {
-        if (residual) val = __fadd_rn(*dst, val);
+        if (residual) val = fadd_rn(*dst, val);
         *dst = val;
     }
 }
@@ -116,10 +203,10 @@ __device__ __forceinline__ void store_out4(Out* dst, const float (&v)[4], bool r
     if constexpr (std::is_same_v<Out, __half>) {
         float cur[4] = {0.f, 0.f, 0.f, 0.f};
         if (residual) load_half4_f32(dst, cur);
-        const __half2 h0 = __floats2half2_rn(residual ? __fadd_rn(cur[0], v[0]) : v[0],
-                                             residual ? __fadd_rn(cur[1], v[1]) : v[1]);
-        const __half2 h1 = __floats2half2_rn(residual ? __fadd_rn(cur[2], v[2]) : v[2],
-                                             residual ? __fadd_rn(cur[3], v[3]) : v[3]);
+        const __half2 h0 = __floats2half2_rn(residual ? fadd_rn(cur[0], v[0]) : v[0],
+                                             residual ? fadd_rn(cur[1], v[1]) : v[1]);
+        const __half2 h1 = __floats2half2_rn(residual ? fadd_rn(cur[2], v[2]) : v[2],
+                                             residual ? fadd_rn(cur[3], v[3]) : v[3]);
         uint2 packed;
         packed.x = *reinterpret_cast<const uint32_t*>(&h0);
         packed.y = *reinterpret_cast<const uint32_t*>(&h1);
@@ -128,8 +215,8 @@ __device__ __forceinline__ void store_out4(Out* dst, const float (&v)[4], bool r
         float4 out;
         if (residual) {
             const float4 cur = *reinterpret_cast<const float4*>(dst);
-            out = make_float4(__fadd_rn(cur.x, v[0]), __fadd_rn(cur.y, v[1]),
-                              __fadd_rn(cur.z, v[2]), __fadd_rn(cur.w, v[3]));
+            out = make_float4(fadd_rn(cur.x, v[0]), fadd_rn(cur.y, v[1]),
+                              fadd_rn(cur.z, v[2]), fadd_rn(cur.w, v[3]));
         } else {
             out = make_float4(v[0], v[1], v[2], v[3]);
         }
@@ -458,7 +545,11 @@ __device__ __forceinline__ void reduced_block(
     const float c_eff = (m.words >= 40) ? (centre(m.words) - 128.0f) : centre(m.words);
     #pragma unroll
     for (int i = 0; i < 4; ++i)
+#if defined(__HIP_PLATFORM_AMD__)
+        v[i] = fmul_rn(m.scales[col + i] * m.unit, fmaf(-c_eff, bias, dot[i]));
+#else
         v[i] = (m.scales[col + i] * m.unit) * fmaf(-c_eff, bias, dot[i]);
+#endif
     if (m.rot_out == 128) {
         had128(v, lane);
         apply_signs4(v, m.out_signs, col);

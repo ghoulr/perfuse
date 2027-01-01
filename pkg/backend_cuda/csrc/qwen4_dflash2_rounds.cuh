@@ -532,6 +532,10 @@ struct RoundsEngine {
         const int T = B * (W + 1);
         const int S = dflash2.cfg.pred_slots();
 
+#if defined(__HIP_PLATFORM_AMD__)
+        (void)st.get_or_create_plan(1, RANK, HC_H, false);
+        (void)st.get_or_create_plan(1, HC_H, RANK, false);
+#endif
         (void)st.get_or_create_plan(T, RANK, HC_H, false);
         (void)st.get_or_create_plan(T, HC_H, RANK, false);
         if (q4.has_ple) {

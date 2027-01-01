@@ -1,14 +1,15 @@
 #include "perfuse_cuda_ops.h"
+#include "gpu_compat.cuh"
 #include "q5_k.cuh"
-
-#include <cublasLt.h>
 #include "cublaslt_plan.cuh"
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
+#endif
+#ifdef PERFUSE_LIBJPEG
+#include <csetjmp>
+#include <jpeglib.h>
+#endif
 #include <condition_variable>
 #include <mutex>
 #ifdef __linux__
@@ -276,9 +277,252 @@ struct GemmPlan : perfuse::CublasLtPlan {
     enum Kernel { Library, ResidualBf16, SmallFp8 } kernel = Library;
 };
 
-using GemmCache = std::unordered_map<GemmKey, GemmPlan, GemmKeyHash>;
+#if defined(__HIP_PLATFORM_AMD__)
+struct GemmCache : std::unordered_map<GemmKey, GemmPlan, GemmKeyHash> {
+    hipStream_t owner_stream = nullptr;
+};
 
+inline size_t rocm_dtype_bytes(hipDataType dtype) noexcept {
+    switch (dtype) {
+        case HIP_R_8I:
+            return 1;
+        case HIP_R_16F:
+        case HIP_R_16BF:
+            return 2;
+        case HIP_R_32F:
+        case HIP_R_32I:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
+    hipblasLtHandle_t lt,
+    hipStream_t owner_stream,
+    const GemmPlan& plan,
+    hipblasLtMatmulPreference_t pref,
+    size_t workspace,
+    hipDataType dtype,
+    hipDataType output_type,
+    const GemmKey& key,
+    bool has_bias
+) {
+    const bool split_k = key.kind == GemmKey::Int8SplitK;
+    const bool int8 = split_k || key.kind == GemmKey::Int8;
+    const size_t in_elem = rocm_dtype_bytes(dtype);
+    const size_t out_elem = rocm_dtype_bytes(output_type);
+    const bool positive_dims = key.m > 0 && key.n > 0 && key.k > 0;
+    const int64_t ops = positive_dims
+        ? static_cast<int64_t>(key.m) * static_cast<int64_t>(key.n) * static_cast<int64_t>(key.k)
+        : 0;
+
+    auto align256 = [](size_t v) noexcept -> size_t {
+        return (v + 255ULL) & ~size_t(255);
+    };
+    constexpr size_t MAX_TUNE_SCRATCH_BYTES = 256ULL * 1024ULL * 1024ULL;
+    size_t a_bytes = 0, b_bytes = 0, c_bytes = 0;
+    bool scratch_fits = false;
+    if (positive_dims && in_elem > 0 && out_elem > 0) {
+        a_bytes = align256(static_cast<size_t>(key.n) * static_cast<size_t>(key.k) * in_elem);
+        b_bytes = align256(static_cast<size_t>(key.m) * static_cast<size_t>(key.k) * in_elem);
+        const size_t c_batches = split_k ? 2ULL : 1ULL;
+        c_bytes = align256(c_batches * static_cast<size_t>(key.m) * static_cast<size_t>(key.n) * out_elem);
+        scratch_fits = a_bytes <= MAX_TUNE_SCRATCH_BYTES && b_bytes <= MAX_TUNE_SCRATCH_BYTES &&
+            c_bytes <= MAX_TUNE_SCRATCH_BYTES && (a_bytes + b_bytes + c_bytes) > 0 &&
+            (a_bytes + b_bytes + c_bytes) <= MAX_TUNE_SCRATCH_BYTES;
+    }
+    bool want_tune = !has_bias && scratch_fits && key.m >= 128 && ops >= (1LL << 26);
+    if (want_tune && owner_stream != nullptr) {
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(owner_stream, &cap_st) != hipSuccess ||
+            cap_st != hipStreamCaptureStatusNone) {
+            want_tune = false;
+        }
+    }
+
+    struct TunedAlgoKey {
+        int device;
+        int dtype;
+        int output_type;
+        bool has_bias;
+        size_t workspace;
+        GemmKey key;
+        bool operator==(const TunedAlgoKey& o) const {
+            return device == o.device && dtype == o.dtype && output_type == o.output_type &&
+                   has_bias == o.has_bias && workspace == o.workspace && key == o.key;
+        }
+    };
+    struct TunedAlgoKeyHash {
+        size_t operator()(const TunedAlgoKey& k) const {
+            size_t h = GemmKeyHash{}(k.key);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.device);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.dtype);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.output_type);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.has_bias);
+            h = h * 1315423911ULL ^ k.workspace;
+            return h;
+        }
+    };
+    static std::mutex algo_cache_mu;
+    static std::unordered_map<TunedAlgoKey, hipblasLtMatmulAlgo_t, TunedAlgoKeyHash> algo_cache;
+    int dev_id = 0;
+    const bool have_dev = (hipGetDevice(&dev_id) == hipSuccess);
+    const TunedAlgoKey cache_key{dev_id, static_cast<int>(dtype), static_cast<int>(output_type),
+                                 has_bias, workspace, key};
+    if (want_tune && have_dev) {
+        std::lock_guard<std::mutex> lk(algo_cache_mu);
+        auto it = algo_cache.find(cache_key);
+        if (it != algo_cache.end()) {
+            return it->second;
+        }
+    }
+
+    constexpr int MAX_HEURS = 16;
+    const int req = want_tune ? MAX_HEURS : 1;
+    hipblasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
+    int returned = 0;
+    check_cublas(hipblasLtMatmulAlgoGetHeuristic(
+        lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+        pref, req, heurs, &returned), "GetHeuristic");
+    returned = std::min(returned, req);
+
+    int valid_idx[MAX_HEURS];
+    int num_valid = 0;
+    size_t max_ws = 0;
+    for (int i = 0; i < returned; ++i) {
+        if (heurs[i].state == HIPBLAS_STATUS_SUCCESS && heurs[i].workspaceSize <= workspace) {
+            valid_idx[num_valid++] = i;
+            max_ws = std::max(max_ws, heurs[i].workspaceSize);
+        }
+    }
+    if (num_valid == 0) {
+        throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
+    }
+
+    hipblasLtMatmulAlgo_t best_algo = heurs[valid_idx[0]].algo;
+    if (!want_tune || num_valid <= 1) {
+        return best_algo;
+    }
+
+    const size_t ws_bytes = align256(max_ws);
+    if (ws_bytes > MAX_TUNE_SCRATCH_BYTES || (a_bytes + b_bytes + c_bytes + ws_bytes) > MAX_TUNE_SCRATCH_BYTES) {
+        return best_algo;
+    }
+    const size_t total_bytes = a_bytes + b_bytes + c_bytes + ws_bytes;
+
+    // Drain only the caller's compute stream (never hipDeviceSynchronize()) so
+    // in-flight compute kernels do not contend with candidate timing while
+    // keeping concurrent H2D transfer streams overlapped. Propagate any error.
+    if (owner_stream != nullptr) {
+        check_cuda(hipStreamSynchronize(owner_stream), "synchronize GEMM owner stream");
+    }
+
+    struct TuneResources {
+        hipStreamCaptureMode saved_mode = hipStreamCaptureModeGlobal;
+        bool mode_swapped = false;
+        void* scratch = nullptr;
+        hipStream_t stream = nullptr;
+        hipEvent_t e0 = nullptr;
+        hipEvent_t e1 = nullptr;
+
+        ~TuneResources() {
+            if (scratch && stream) (void)hipFreeAsync(scratch, stream);
+            if (stream) (void)hipStreamSynchronize(stream);
+            if (e1) (void)hipEventDestroy(e1);
+            if (e0) (void)hipEventDestroy(e0);
+            if (stream) (void)hipStreamDestroy(stream);
+            if (mode_swapped) (void)hipThreadExchangeStreamCaptureMode(&saved_mode);
+        }
+    } res;
+
+    auto clear_if_err = [](hipError_t rc) noexcept {
+        if (rc != hipSuccess && hipPeekAtLastError() == rc) {
+            (void)hipGetLastError();
+        }
+    };
+
+    res.saved_mode = hipStreamCaptureModeRelaxed;
+    if (hipThreadExchangeStreamCaptureMode(&res.saved_mode) == hipSuccess) {
+        res.mode_swapped = true;
+    }
+
+    hipError_t rc = hipStreamCreateWithFlags(&res.stream, hipStreamNonBlocking);
+    if (rc != hipSuccess ||
+        (rc = hipMallocAsync(&res.scratch, total_bytes, res.stream)) != hipSuccess ||
+        (rc = hipEventCreate(&res.e0)) != hipSuccess ||
+        (rc = hipEventCreate(&res.e1)) != hipSuccess ||
+        (rc = hipMemsetAsync(res.scratch, 0, total_bytes, res.stream)) != hipSuccess) {
+        clear_if_err(rc);
+        return best_algo;
+    }
+
+    auto* base = static_cast<uint8_t*>(res.scratch);
+    void* a_ptr = base;
+    void* b_ptr = base + a_bytes;
+    void* c_ptr = base + a_bytes + b_bytes;
+    void* ws_ptr = max_ws > 0 ? (base + a_bytes + b_bytes + c_bytes) : nullptr;
+
+    const int32_t alpha_i = 1;
+    const int32_t beta_i = key.accum ? 1 : 0;
+    const float alpha_f = 1.0f;
+    const float beta_f = key.accum ? 1.0f : 0.0f;
+    const void* alpha_ptr = int8 ? static_cast<const void*>(&alpha_i) : static_cast<const void*>(&alpha_f);
+    const void* beta_ptr = int8 ? static_cast<const void*>(&beta_i) : static_cast<const void*>(&beta_f);
+
+    constexpr int TUNE_ITERS = 3;
+    float best_ms = 1e30f;
+    for (int vi = 0; vi < num_valid; ++vi) {
+        const auto& cand = heurs[valid_idx[vi]];
+        auto run_once = [&]() {
+            return hipblasLtMatmul(
+                lt, plan.op_desc, alpha_ptr,
+                a_ptr, plan.a_desc, b_ptr, plan.b_desc, beta_ptr,
+                c_ptr, plan.c_desc, c_ptr, plan.c_desc,
+                &cand.algo, ws_ptr, max_ws, res.stream);
+        };
+        if (run_once() != HIPBLAS_STATUS_SUCCESS) {
+            (void)hipGetLastError();
+            continue;
+        }
+        if ((rc = hipStreamSynchronize(res.stream)) != hipSuccess ||
+            (rc = hipEventRecord(res.e0, res.stream)) != hipSuccess) {
+            clear_if_err(rc);
+            break;
+        }
+        bool ok = true;
+        for (int it = 0; it < TUNE_ITERS; ++it) {
+            if (run_once() != HIPBLAS_STATUS_SUCCESS) {
+                (void)hipGetLastError();
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        if ((rc = hipEventRecord(res.e1, res.stream)) != hipSuccess ||
+            (rc = hipEventSynchronize(res.e1)) != hipSuccess) {
+            clear_if_err(rc);
+            break;
+        }
+        float ms = 0.0f;
+        if (hipEventElapsedTime(&ms, res.e0, res.e1) == hipSuccess && ms > 0.0f && ms < best_ms) {
+            best_ms = ms;
+            best_algo = cand.algo;
+        }
+    }
+    if (have_dev && best_ms < 1e30f) {
+        std::lock_guard<std::mutex> lk(algo_cache_mu);
+        return algo_cache.emplace(cache_key, best_algo).first->second;
+    }
+    return best_algo;
+}
+#else
+using GemmCache = std::unordered_map<GemmKey, GemmPlan, GemmKeyHash>;
+#endif
+
+#if !defined(__HIP_PLATFORM_AMD__)
 #include "stable_gemm.cuh"
+#endif
 
 const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspace,
                            cudaDataType_t dtype, const GemmKey& key, const void* bias = nullptr) {
@@ -329,10 +573,15 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
     if (key.kind == GemmKey::Prefill || key.kind == GemmKey::Stable) {
         // Split-K changes the reduction order when prefix reuse changes the row count.
+#if !defined(__HIP_PLATFORM_AMD__)
         const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         check_cublas(cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "PrefReduction");
+#endif
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    plan.algo = select_rocm_gemm_algo(lt, cache.owner_stream, plan, pref, workspace, dtype, output_type, key, bias != nullptr);
+#else
     cublasLtMatmulHeuristicResult_t best{};
     // Disabling split-K alone still lets cuBLASLt change the reduction order.
     // Retune tile sizes within the algorithm family used for decode.
@@ -354,6 +603,7 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
     plan.algo = best.algo;
     if (key.kind == GemmKey::Stable && dtype == CUDA_R_16BF)
         tune_stable_gemm(lt, plan, workspace, key);
+#endif
     return cache.emplace(key, std::move(plan)).first->second;
 }
 
@@ -386,20 +636,14 @@ __device__ __forceinline__ uint32_t pair_bits(T a, T b) {
     }
 }
 
+#include "qwen4_mma.cuh"
+
 template<class T>
 __device__ __forceinline__ void mma_m16n8k16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     if constexpr (std::is_same_v<T, __half>) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        qwen4::mma_m16n8k16_f16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
     } else {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        qwen4::mma_m16n8k16_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
     }
 }
 
@@ -2349,7 +2593,7 @@ struct Qwen3CudaState {
     lora::Adapters adapters;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     std::unique_ptr<vision::Encoder> encoder;
     std::unique_ptr<vision::Worker> vision_worker;
     bool text_priority = false;
@@ -2375,9 +2619,11 @@ struct Qwen3CudaState {
     void update_text_priority() {
         bool busy = vision_worker && vision_worker->busy;
         if (busy == text_priority) return;
+#if !defined(__HIP_PLATFORM_AMD__)
         cudaStreamAttrValue attr{};
         attr.priority = busy ? -1 : 0;
         check_cuda(cudaStreamSetAttribute(stream, cudaStreamAttributePriority, &attr), "set compute priority");
+#endif
         text_priority = busy;
     }
 #endif
@@ -2565,7 +2811,7 @@ struct Qwen3CudaState {
 
     ~Qwen3CudaState() {
         images.clear();
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         // Drain and destroy the media stream before freeing pinned host vision weights.
         vision_worker.reset();
         encoder.reset();
@@ -2916,12 +3162,14 @@ struct Qwen3CudaState {
             check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "Fp8MatmulDescCreate");
             cublasOperation_t trans_a = CUBLAS_OP_T;
             cublasOperation_t trans_b = CUBLAS_OP_N;
-            int8_t fast_accum = stable_rows() ? 0 : 1;
             const float* scale_b_ptr = d_act_scale.as<float>();
             const float* init_scale_a = tune_W ? tune_W->scale.as<float>() : scale_b_ptr;
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "Fp8TransA");
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)), "Fp8TransB");
+#if !defined(__HIP_PLATFORM_AMD__)
+            int8_t fast_accum = stable_rows() ? 0 : 1;
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)), "Fp8FastAccum");
+#endif
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &init_scale_a, sizeof(init_scale_a)), "Fp8ScaleA");
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_b_ptr, sizeof(scale_b_ptr)), "Fp8ScaleB");
 
@@ -2935,12 +3183,14 @@ struct Qwen3CudaState {
                 pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)
             ), "Fp8PrefWorkspace");
 
+#if !defined(__HIP_PLATFORM_AMD__)
             if (stable_rows()) {
                 // Keep the reduction order independent of the other LoRA requests.
                 const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
                 check_cublas(cublasLtMatmulPreferenceSetAttribute(pref,
                     CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "Fp8PrefReduction");
             }
+#endif
             constexpr int MAX_HEURS = 16;
             cublasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
             int returned = 0;
@@ -2955,7 +3205,9 @@ struct Qwen3CudaState {
             }
 
             plan.algo = heurs[0].algo;
+#if !defined(__HIP_PLATFORM_AMD__)
             if (stable_rows()) tune_stable_gemm(lt_handle, plan, ws, key);
+#endif
             if (!stable_rows() && returned > 1 && tune_X != nullptr && tune_W != nullptr && tune_Y != nullptr) {
                 cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
@@ -3863,11 +4115,11 @@ struct Qwen3CudaState {
                 qwen4_offload->finalize_and_verify();
             }
             bool has_vision = false;
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
             has_vision = bool(encoder);
 #endif
             qwen4->finalize(*this, n_blocks, blk_size, has_vision, bool(qwen4_mtp));
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
             if (encoder) {
                 init_vision();
             }
@@ -3948,7 +4200,7 @@ struct Qwen3CudaState {
             }
         }
         check_cuda(cudaStreamSynchronize(stream), "finalize projection weights");
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         if (encoder) {
             init_vision();
             image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
@@ -4174,7 +4426,7 @@ struct Qwen3CudaState {
             if (!vision_ptr) throw std::runtime_error("null vision_ptr for non-empty vision slices");
             for (size_t i = 0; i < vision_len; ++i) {
                 const auto& s = vision_ptr[i];
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
                 // Direct native callers may consume a lease without polling.
                 receive_image(s.id, true);
 #endif
@@ -4233,7 +4485,7 @@ struct Qwen3CudaState {
                     throw std::runtime_error("invalid physical block id");
                 }
             }
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
             if (qwen4 && encoder) {
                 // Image rotary positions can repeat. A sequence resets at its physical origin.
                 if (ctx_len != q_len && qwen4->seq_has_vision(seq_ids_ptr[s])) {
@@ -4300,7 +4552,7 @@ struct Qwen3CudaState {
         // Reject invalid batches before recovery can clear the preceding step's exports.
         bool q4_state_mutated = false;
         try {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         update_text_priority();
 #endif
         if (vision_len) {
@@ -5710,13 +5962,11 @@ __global__ void convert_16bit_weight_inplace_kernel(uint16_t* data, size_t n) {
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (; i < n; i += stride) {
         if constexpr (Bf16ToFp16) {
-            __nv_bfloat16_raw raw{data[i]};
-            const __half h = __float2half_rn(__bfloat162float(__nv_bfloat16(raw)));
-            data[i] = __half_raw(h).x;
+            const __half h = __float2half_rn(__bfloat162float(__ushort_as_bfloat16(data[i])));
+            data[i] = __half_as_ushort(h);
         } else {
-            __half_raw raw{data[i]};
-            const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(__half(raw)));
-            data[i] = __nv_bfloat16_raw(b).x;
+            const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(__ushort_as_half(data[i])));
+            data[i] = __bfloat16_as_ushort(b);
         }
     }
 }
@@ -5813,6 +6063,9 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
             throw std::runtime_error("no CUDA device available");
         }
         if (cfg->use_fp8 != 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            throw std::runtime_error("--fp8 online FP8 GEMM is not supported on ROCm/HIP");
+#else
             int dev = 0, major = 0, minor = 0;
             check_cuda(cudaGetDevice(&dev), "cudaGetDevice");
             check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc major");
@@ -5820,10 +6073,14 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
             if (major < 8 || (major == 8 && minor < 9)) {
                 throw std::runtime_error("--fp8 requires an NVIDIA SM 8.9+ GPU (got SM " + std::to_string(major) + "." + std::to_string(minor) + ")");
             }
+#endif
         }
         auto state = std::make_unique<Qwen3CudaState>();
         state->cfg = *cfg;
         check_cuda(cudaStreamCreateWithFlags(&state->stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+#if defined(__HIP_PLATFORM_AMD__)
+        state->gemm_cache.owner_stream = state->stream;
+#endif
         check_cuda(cudaStreamCreateWithFlags(&state->copy_stream, cudaStreamNonBlocking), "create copy stream");
         check_cublas(cublasLtCreate(&state->lt_handle), "cublasLtCreate");
         *out_handle = reinterpret_cast<uint64_t>(state.release());
@@ -5994,7 +6251,7 @@ int32_t perfuse_cuda_plan_qwen4_offload(
         }
         auto pool = std::make_unique<qwen4::OffloadPool>();
         const PerfuseCudaVisionConfig* vision_cfg = nullptr;
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         if (state->encoder) vision_cfg = &state->encoder->cfg;
 #endif
         if (!pool->init(state->cfg, state->qwen4->cfg, offload_mib, max_batched_tokens,
@@ -6345,7 +6602,7 @@ int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_i
 
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
     if (!handle || !config) { set_error("invalid vision configuration"); return -1; }
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->finalized || !state->raw_weights.empty()) throw std::runtime_error("vision must be configured before weights");
@@ -6362,7 +6619,7 @@ int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionCo
 }
 
 int32_t perfuse_cuda_supports_images(uint64_t handle) {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     return handle && reinterpret_cast<Qwen3CudaState*>(handle)->encoder;
 #else
     return 0;
@@ -6370,7 +6627,7 @@ int32_t perfuse_cuda_supports_images(uint64_t handle) {
 }
 
 uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     if (state && state->finalized && state->encoder && tokens <= 16384) {
         return state->encoder->workspace_growth(static_cast<int>(tokens * 4));
@@ -6380,7 +6637,7 @@ uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) 
 }
 
 int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder) throw std::runtime_error("no vision encoder");
@@ -6398,7 +6655,7 @@ int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
                                   uint32_t rows, uint32_t cols, uint32_t adapter_id, uint64_t* out_id) {
     clear_error();
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
@@ -6418,7 +6675,7 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
 
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
     if (!handle) { set_error("invalid model handle"); return -1; }
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     try {
         return reinterpret_cast<Qwen3CudaState*>(handle)->receive_image(id, false);
     } catch (const std::exception& e) {
@@ -6434,7 +6691,7 @@ int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
 void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {
     if (!handle) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     if (state->vision_worker) state->vision_worker->release(id);
 #endif
     state->images.erase(id);

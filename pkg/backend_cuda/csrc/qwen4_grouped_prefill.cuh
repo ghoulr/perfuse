@@ -1,8 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "tiered_slot_cache.cuh"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -898,8 +897,12 @@ inline void run_layer_grouped_prefill(
                     ct, Engine::HC_FAST_MAX_ROWS, HC, H, static_cast<int>(eng.cfg.hc_lowrank),
                     cur_streams, nullptr, hcv_check.work,
                     eng.sublayer_in.template as<fp16>(), hcv_check.tmp);
+#if defined(__HIP_PLATFORM_AMD__)
+                const bool chunk_compact = false;
+#else
                 const bool chunk_compact = chunk_int8 && chunk_fuse_hc && eng.hc_fused_up_ok &&
                     ct >= hc_prefill::FUSED_UP_MIN_ROWS && eng.export_layer_mask == 0;
+#endif
                 bool pending_apply = false;
 
                 for (uint32_t l = grp.layer_start; l < grp.layer_end; ++l) {

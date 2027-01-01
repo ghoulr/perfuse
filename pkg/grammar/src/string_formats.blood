@@ -142,7 +142,7 @@ priv fn compile_json_string_format(
     format_name: str,
 ) -> u32 fails { Error } {
     if c.format_rules.get_view(format_name) is .Some(existing) {
-        return existing.to_owned()
+        return existing
     }
     let .Some(pattern) = json_string_format_pattern(format_name) else {
         fail Error.UnsupportedSchema {

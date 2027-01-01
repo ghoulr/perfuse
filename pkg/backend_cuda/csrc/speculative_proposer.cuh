@@ -272,7 +272,11 @@ struct BatchPleWorkItem {
     bool failed = false;
 };
 
+#if defined(__HIP_PLATFORM_AMD__)
+inline void ple_batch_gather_cb(void* userdata) {
+#else
 inline void CUDART_CB ple_batch_gather_cb(void* userdata) {
+#endif
     auto* w = static_cast<BatchPleWorkItem*>(userdata);
     w->failed = false;
     try {

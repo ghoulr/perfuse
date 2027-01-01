@@ -22,8 +22,6 @@ Build & run:
 
 #include "cuda_synthetic_qwen4.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -54,14 +52,26 @@ struct GraphTrace {
 };
 static thread_local GraphTrace* trace = nullptr;
 
+#if defined(__HIP_PLATFORM_AMD__)
+extern "C" hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
+                                          hipGraphNode_t* error, char* log, size_t size) {
+    static auto instantiate = reinterpret_cast<decltype(&hipGraphInstantiate)>(dlsym(RTLD_NEXT, "hipGraphInstantiate"));
+    const auto rc = instantiate(exec, graph, error, log, size);
+#else
 extern "C" cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long flags) {
     const auto rc = cudaGraphInstantiateWithFlags(exec, graph, flags);
+#endif
     if (trace && rc == cudaSuccess) trace->captures[*exec] = graph;
     return rc;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+extern "C" hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
+    static auto launch = reinterpret_cast<decltype(&hipGraphLaunch)>(dlsym(RTLD_NEXT, "hipGraphLaunch"));
+#else
 extern "C" cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream) {
     static auto launch = reinterpret_cast<decltype(&cudaGraphLaunch)>(dlsym(RTLD_NEXT, "cudaGraphLaunch"));
+#endif
     const auto rc = launch(exec, stream);
     if (trace && rc == cudaSuccess) trace->launched = exec;
     return rc;
@@ -1808,11 +1818,26 @@ void test_submit_and_checkpoint_failure_rollback() {
 
 void* operator new(std::size_t sz) {
     if (g_fail_new_after >= 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // ROCm's libamdhip64 is a C++ library sharing global operator new and deadlocks
+        // HSA queues if its internal allocations throw std::bad_alloc. Restrict fault
+        // injection to libperfuse_cuda_ops.so allocations (matching CUDA where libcudart
+        // does not go through C++ operator new).
+        Dl_info info{};
+        const bool in_perfuse = dladdr(__builtin_return_address(0), &info) &&
+            info.dli_fname && std::strstr(info.dli_fname, "libperfuse_cuda_ops") != nullptr;
+        if (in_perfuse && g_new_count++ == g_fail_new_after) {
+            g_fail_new_after = -1;
+            g_new_fail_triggered = true;
+            throw std::bad_alloc();
+        }
+#else
         if (g_new_count++ == g_fail_new_after) {
             g_fail_new_after = -1;
             g_new_fail_triggered = true;
             throw std::bad_alloc();
         }
+#endif
     }
     if (sz == 0) sz = 1;
     void* p = std::malloc(sz);
@@ -2119,9 +2144,7 @@ int main(int argc, char** argv) {
 
         test_qwen3_decode_graphs(Qwen3Weights::BF16);
         test_qwen3_decode_graphs(Qwen3Weights::BF16, true);
-        cudaDeviceProp prop{};
-        check_cuda(cudaGetDeviceProperties(&prop, 0), "GPU capabilities");
-        if (prop.major * 10 + prop.minor >= 89) {
+        if (gpu_supports_fp8()) {
             test_qwen3_decode_graphs(Qwen3Weights::FP8);
             test_qwen3_decode_graphs(Qwen3Weights::FP8, true);
         }

@@ -1,10 +1,8 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "sparse_index.cuh"
 #include "tiered_slot_cache.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <climits>

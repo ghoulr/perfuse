@@ -151,6 +151,7 @@ Logits test_prefix(bool fp8, bool lora, bool int4) {
 
 int main() {
     for (bool fp8 : {true, false}) for (bool int4 : {false, true}) {
+        if (fp8 && !perfuse_test::gpu_supports_fp8()) continue;
         const auto base = test_prefix(fp8, false, int4);
         require(test_prefix(fp8, true, int4) == base, "registering LoRA must not change the base");
         std::printf("[PASS] Qwen3 %s %s KV cached, chunked and mixed logits\n",

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+
 namespace attention {
 struct TreePath {
     static constexpr int capacity = 16;
@@ -8,9 +10,20 @@ struct TreePath {
 };
 
 __device__ __forceinline__ uint32_t transpose(uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = lane >> 2;
+    const int col_pair = lane & 3;
+    const int src0 = (col_pair << 3) | (row >> 1);
+    const uint32_t w0 = __shfl_sync(0xffffffffu, v, src0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, v, src0 + 4);
+    const int shift = (row & 1) << 4;
+    return ((w0 >> shift) & 0xffffu) | (((w1 >> shift) & 0xffffu) << 16);
+#else
     uint32_t r;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(r) : "r"(v));
     return r;
+#endif
 }
 
 // Keep each partition aligned to a 32-byte sector. Merging reads FP32
@@ -180,34 +193,78 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
 }
 
 __device__ __forceinline__ void cp_async_cg(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#else
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async_cg_z(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (src_bytes >= 16) {
+        *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+    } else if (src_bytes <= 0) {
+        *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        auto* dst = reinterpret_cast<uint8_t*>(smem_ptr);
+        const auto* src = reinterpret_cast<const uint8_t*>(gmem_ptr);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) dst[i] = (i < src_bytes) ? src[i] : 0u;
+    }
+#else
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async_commit() {
+#if !defined(__HIP_PLATFORM_AMD__)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void wait_for_tile() {
+#if !defined(__HIP_PLATFORM_AMD__)
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
     __syncthreads();
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = lane >> 2;
+    const int col_pair = lane & 3;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(smem_ptr);
+    auto load_m = [&](int m) -> uint32_t {
+        const uintptr_t src_p = __shfl_sync(0xffffffffu, p, m * 8 + row);
+        return reinterpret_cast<const uint32_t*>(src_p)[col_pair];
+    };
+    r0 = load_m(0);
+    r1 = load_m(1);
+    r2 = load_m(2);
+    r3 = load_m(3);
+#else
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    ldmatrix_x4(r0, r1, r2, r3, smem_ptr);
+    r0 = transpose(r0);
+    r1 = transpose(r1);
+    r2 = transpose(r2);
+    r3 = transpose(r3);
+#else
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#endif
 }
 
 // Load 4 paged KV blocks (64 x 128 elements) into XOR-swizzled shared memory

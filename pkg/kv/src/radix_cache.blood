@@ -1207,10 +1207,12 @@ pub fn RadixStateCache.probe_chunk_start_branch(
     min_tokens: u64,
     exclude_rows: u32 = 0u32,
     adapter_id: u32 = 0u32,
+    end: PrefixEnd = .StrictPrefix,
 ) -> ChunkStartProbe {
     let bs = c.config.block_size.to_u64()
     let min_req = std.num.max(bs, min_tokens)
-    if bs == 0u64 || units.len() <= min_req { return ChunkStartProbe {} }
+    let limit = if end == .ExactAllowed { units.len() } else { std.u64.saturating_sub(units.len(), 1) }
+    if bs == 0u64 || limit < min_req { return ChunkStartProbe {} }
 
     let best_rows = 0u32
     let best_matched = 0u64
@@ -1221,7 +1223,7 @@ pub fn RadixStateCache.probe_chunk_start_branch(
         let .Some(n) = c.nodes.get_view(id) else { continue }
         if n.key.adapter_id != adapter_id { continue }
         let len = n.token_end
-        if len < min_req || len >= units.len() || len < best_matched { continue }
+        if len < min_req || len > limit || len < best_matched { continue }
         let .Some(ck) = n.checkpoint else { continue }
         let .Some(rows) = c.match_path(id, units, adapter_id, true) else { continue }
         if rows == 0u32 || rows == exclude_rows { continue }
@@ -1344,6 +1346,7 @@ pub fn RadixStateCache.has_exact_checkpoint_at_units(
 /// Concurrency & safety invariants:
 /// - Always populates `kv_lcp_tokens` with the full KV longest-common-prefix length, even when
 ///   `need_checkpoint == true` and no ready checkpoint exists at the tip.
+/// - A breakpoint at or after the tip within the same partial page needs a private copy to publish its tail.
 /// - Partial leaves currently locked by an active `tail_writer` are skipped so concurrent
 ///   requests fall back to the immutable full parent block and never race on in-place writes.
 /// - Partial leaves without an ancestor checkpoint fallback (under `need_checkpoint`) or that
@@ -1357,6 +1360,7 @@ pub fn RadixStateCache.match_prefix(
     need_checkpoint: bool,
     end: PrefixEnd = .ExactAllowed,
     adapter_id: u32 = 0u32,
+    breakpoints: [u64] = [],
 ) -> PrefixLease
     ensures { r =>
         r.adapter_id == adapter_id &&
@@ -1410,7 +1414,13 @@ pub fn RadixStateCache.match_prefix(
             .None => false
         }
         let no_ancestor_fallback = need_checkpoint && is_partial && node.checkpoint.is_some() && !has_ancestor_ckpt
-        let partial_protected = is_partial && (no_ancestor_fallback || node.in_protected || node.hit_count >= 2u32 || ck_protected)
+        let preserve_tail = if is_tip && is_partial && !breakpoints.is_empty() {
+            let tip = node.token_end
+            let i = std.slice.partition_point(breakpoints, { pos => pos < tip })
+            i < breakpoints.len() && breakpoints[i] / bs == tip / bs
+        } else { false }
+        let partial_protected = is_partial && (preserve_tail || no_ancestor_fallback ||
+            node.in_protected || node.hit_count >= 2u32 || ck_protected)
         let can_claim_exclusive = is_tip && !partial_protected && node.refs == 0u32 && node.children.is_empty()
             && !node.offload_pending && !node.tail_writer
         c.remove_from_evict_queues(nid)

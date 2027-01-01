@@ -41,6 +41,22 @@ struct MoeSmallScratch {
     }
 };
 
+#if defined(__HIP_PLATFORM_AMD__)
+template<int Rate2>
+__device__ __forceinline__ void moe_small_decode_mul1_wmma(
+    uint32_t word, int lane, amd_wmma::F16x16 a, amd_wmma::F32x8& sum
+) {
+    constexpr int ps = (Rate2 + 1) / 2;
+    uint32_t p[4];
+    exl3::mul1_sub4_warp_windows<Rate2>(word, lane, p);
+    const uint32_t b0 = exl3::decode_pair_mul1(p[0], ps);
+    const uint32_t b1 = exl3::decode_pair_mul1(p[1], ps);
+    const uint32_t b2 = exl3::decode_pair_mul1(p[2], ps);
+    const uint32_t b3 = exl3::decode_pair_mul1(p[3], ps);
+    const amd_wmma::F16x16 b_frag = amd_wmma::pack_mul1_b16(b0, b1, b2, b3, lane);
+    sum = amd_wmma::mma_exact(a, b_frag, sum);
+}
+#else
 template<int Rate2>
 __device__ __forceinline__ void moe_small_decode_mul1_mma(
     uint32_t word, int lane, const uint32_t (&a)[4], float (&sum0)[4], float (&sum1)[4]
@@ -55,6 +71,7 @@ __device__ __forceinline__ void moe_small_decode_mul1_mma(
     const uint32_t b3 = exl3::decode_pair_mul1(p[3], ps);
     mma_m16n8k16<fp16>(sum1, a, b2, b3);
 }
+#endif
 
 template<int CHUNK_K, int NT_STEP>
 __device__ __forceinline__ void moe_small_cp_async_chunk(
@@ -77,6 +94,58 @@ __device__ __forceinline__ void moe_small_cp_async_chunk(
     cp_async_commit();
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Overlap next-chunk global loads in registers with native wave32 WMMA on the
+// single-stage LDS weight buffer (HIP has no hardware async global->LDS copy).
+template<int Rate2, int WARPS, int CHUNK_K, int WORDS, int NT, typename Input>
+__device__ __forceinline__ void moe_small_product(
+    uint32_t (&weights)[1][WARPS][CHUNK_K][WORDS], const uint4* base_u4,
+    size_t k_stride_u4, int num_chunks, uint64_t l2_pol, Input input,
+    amd_wmma::F32x8 (&sum)[NT]
+) {
+    (void)l2_pol;
+    constexpr int step = 4 * Rate2;
+    constexpr int vectors = WORDS / 4;
+    constexpr int total_vectors = vectors * CHUNK_K;
+    static_assert(WORDS == NT * step);
+    static_assert(WORDS % 4 == 0 && total_vectors <= 32);
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int w_idx = exl3::mul1_sub4_word<Rate2>(lane);
+    const bool ld_active = (total_vectors == 32) || (lane < total_vectors);
+    const int dk_ld = (CHUNK_K == 2 && lane >= vectors) ? 1 : 0;
+    const int i_ld = lane - dk_ld * vectors;
+    #pragma unroll 1
+    for (int c = 0; c < num_chunks; ++c) {
+        uint4 v_nxt;
+        if (c + 1 < num_chunks && ld_active) {
+            v_nxt = ld_global_cs_u4(
+                base_u4 + static_cast<size_t>((c + 1) * CHUNK_K + dk_ld) * k_stride_u4 + i_ld);
+        }
+        #pragma unroll
+        for (int dk = 0; dk < CHUNK_K; ++dk) {
+            const int i = c * CHUNK_K + dk;
+            const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(input(i));
+            uint32_t wv[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                wv[n] = weights[0][warp_id][dk][n * step + w_idx];
+            }
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                moe_small_decode_mul1_wmma<Rate2>(wv[n], lane, a, sum[n]);
+            }
+        }
+        if (c + 1 < num_chunks) {
+            __syncwarp();
+            if (ld_active) {
+                *reinterpret_cast<uint4*>(&weights[0][warp_id][dk_ld][i_ld * 4]) = v_nxt;
+            }
+            __syncwarp();
+        }
+    }
+}
+#else
 // Each warp overlaps one or two K tiles with the previous chunk's MMA.
 // The first chunk is committed before the CTA stages activations.
 template<int Rate2, int WARPS, int CHUNK_K, int WORDS, int NT, typename Input>
@@ -119,6 +188,7 @@ __device__ __forceinline__ void moe_small_product(
         if (c + 2 < num_chunks) __syncwarp();
     }
 }
+#endif
 
 template<int BATCH = 4>
 __device__ __forceinline__ void moe_small_reduce_gu_partials(
@@ -338,7 +408,9 @@ void moe_small_t1_gate_up_kernel(
     const int lane = threadIdx.x & 31;
     const int is_up = warp_id >= WN;
     const int wn = is_up ? (warp_id - WN) : warp_id;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int sp_id = blockIdx.x;
     const int sp = gridDim.x;
     const int g128 = blockIdx.y;
@@ -356,9 +428,18 @@ void moe_small_t1_gate_up_kernel(
     const int k_first = (num_k128 * sp_id) / sp;
     const int k_last = (num_k128 * (sp_id + 1)) / sp;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int W_STAGES = 1;
+#else
+    constexpr int W_STAGES = 2;
+#endif
     alignas(16) __shared__ fp16 s_x[2][2][128];
-    alignas(16) __shared__ uint32_t s_w[2][TOTAL_W][2][NT * step];
+    alignas(16) __shared__ uint32_t s_w[W_STAGES][TOTAL_W][2][NT * step];
+#if defined(__HIP_PLATFORM_AMD__)
+    amd_wmma::F32x8 sum[NT] = {};
+#else
     float sum[NT][2][4] = {};
+#endif
 
     if (k_last - k_first == 2) {
         constexpr int CHUNK_K = 2;
@@ -377,8 +458,13 @@ void moe_small_t1_gate_up_kernel(
         }
         __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+        moe_small_product<Rate2>(s_w, base_u4, k_stride_u4, 16 / CHUNK_K, l2_pol,
+            [&](int i) { return s_x[i >> 3][is_up] + (i & 7) * 16; }, sum);
+#else
         moe_small_product<Rate2>(s_w, base_u4, k_stride_u4, 16 / CHUNK_K, l2_pol,
             [&](int i) { return s_x[i >> 3][is_up] + (i & 7) * 16 + col; }, sum);
+#endif
     } else {
         const size_t k_stride = static_cast<size_t>(cols) * step;
         #pragma unroll 1
@@ -399,6 +485,14 @@ void moe_small_t1_gate_up_kernel(
                     n0 = __ldcs(t_ptr + static_cast<size_t>(j + 1) * k_stride);
                     n1 = __ldcs(t_ptr + static_cast<size_t>(j + 1) * k_stride + step);
                 }
+#if defined(__HIP_PLATFORM_AMD__)
+                const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(s_x[slot][is_up] + j * 16);
+                uint32_t b[4];
+                moe_small_decode_shfl<Rate2>(w0, lane, b);
+                sum[0] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[0]);
+                moe_small_decode_shfl<Rate2>(w1, lane, b);
+                sum[1] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[1]);
+#else
                 const auto* p = reinterpret_cast<const uint32_t*>(s_x[slot][is_up] + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 uint32_t b[4];
@@ -408,6 +502,7 @@ void moe_small_t1_gate_up_kernel(
                 moe_small_decode_shfl<Rate2>(w1, lane, b);
                 mma_m16n8k16<fp16>(sum[1][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[1][1], a, b[2], b[3]);
+#endif
                 if (j + 1 < 8) {
                     w0 = n0;
                     w1 = n1;
@@ -418,6 +513,15 @@ void moe_small_t1_gate_up_kernel(
 
     const int grp_idx = k_slot * n128 + g128;
     float* grp_base = partial + static_cast<size_t>(grp_idx) * sp * 256;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (lane < 16) {
+        float* dst = grp_base + (static_cast<size_t>(sp_id) * 2 + is_up) * 128 + wn * NT * 16 + amd_wmma::acc_col(lane);
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            dst[n * 16] = sum[n][0];
+        }
+    }
+#else
     if (lane < 4) {
         float* dst = grp_base + (static_cast<size_t>(sp_id) * 2 + is_up) * 128 + wn * NT * 16 + col;
         #pragma unroll
@@ -426,6 +530,7 @@ void moe_small_t1_gate_up_kernel(
             *reinterpret_cast<float2*>(dst + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
         }
     }
+#endif
     __syncthreads();
 
     if (warp_id == 0) {
@@ -475,7 +580,9 @@ void moe_small_t1_down_kernel(
     const int lane = threadIdx.x & 31;
     const int wn = warp_id & 7;
     const int wk = warp_id >> 3;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int g128 = blockIdx.x;
     const int k_slot = blockIdx.y;
     const int first_col = g128 * 8 + wn;
@@ -498,10 +605,19 @@ void moe_small_t1_down_kernel(
     const int q4_ld = (Rate2 == 8) ? (lane & 7) : (lane - dk_ld * step_u4);
     const bool ld_active = (Rate2 == 8) || (lane < chunk_u4);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int W_STAGES = 1;
+#else
+    constexpr int W_STAGES = 2;
+#endif
     alignas(16) __shared__ fp16 s_x[MOE_SMALL_MAX_I];
-    alignas(16) __shared__ uint32_t s_w[2][16][4][step];
+    alignas(16) __shared__ uint32_t s_w[W_STAGES][16][4][step];
     alignas(16) __shared__ fp16 s_svh[128];
+#if defined(__HIP_PLATFORM_AMD__)
+    amd_wmma::F32x8 sum = {};
+#else
     float sum[2][4] = {};
+#endif
     const uint64_t l2_pol = moe_small_l2_evict_first();
 
     const fp16* xr = x_rot_d + static_cast<size_t>(k_slot) * inputs;
@@ -525,6 +641,33 @@ void moe_small_t1_down_kernel(
     __syncthreads();
 
     const int w_idx = exl3::mul1_sub4_word<Rate2>(lane);
+#if defined(__HIP_PLATFORM_AMD__)
+    #pragma unroll 1
+    for (int c = 0; c < chunks; ++c) {
+        uint4 v_nxt;
+        if (c + 1 < chunks && ld_active) {
+            v_nxt = ld_global_cs_u4(
+                base_u4 + static_cast<size_t>((c + 1) * 4 + dk_ld) * k_stride_u4 + q4_ld);
+        }
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(s_x + (k_first + c * 4 + d) * 16);
+            moe_small_decode_mul1_wmma<Rate2>(s_w[0][warp_id][d][w_idx], lane, a, sum);
+        }
+        if (c + 1 < chunks) {
+            __syncwarp();
+            if (ld_active) {
+                *reinterpret_cast<uint4*>(&s_w[0][warp_id][dk_ld][q4_ld * 4]) = v_nxt;
+            }
+            __syncwarp();
+        }
+    }
+
+    alignas(16) __shared__ float s_out[WK][128];
+    if (lane < 16) {
+        s_out[wk][wn * 16 + amd_wmma::acc_col(lane)] = sum[0];
+    }
+#else
     #pragma unroll 1
     for (int c = 0; c < chunks; ++c) {
         const int cur = c & 1;
@@ -557,6 +700,7 @@ void moe_small_t1_down_kernel(
         *reinterpret_cast<float2*>(dp) = make_float2(sum[0][0], sum[0][1]);
         *reinterpret_cast<float2*>(dp + 8) = make_float2(sum[1][0], sum[1][1]);
     }
+#endif
     __syncthreads();
 
     if (warp_id == 0) {
@@ -647,7 +791,9 @@ void moe_small_batch_gate_up_kernel(
     const int n128 = outputs >> 7;
     const int is_up = warp_id >= WN;
     const int wn = is_up ? (warp_id - WN) : warp_id;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int first_col = g128 * 8 + wn * NT;
     const int cols = outputs >> 4;
 
@@ -659,8 +805,13 @@ void moe_small_batch_gate_up_kernel(
     const int k_first = (num_k128 * sp_id) / sp;
     const int k_last = (num_k128 * (sp_id + 1)) / sp;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const int r_idx = min(lane & 15, cnt - 1);
+    amd_wmma::F32x8 sum[NT] = {};
+#else
     const int r_idx = min(lane >> 2, cnt - 1);
     float sum[NT][2][4] = {};
+#endif
     const size_t k_stride_u4 = static_cast<size_t>(cols) * (step / 4);
 
     if constexpr (FAST_2K) {
@@ -692,6 +843,15 @@ void moe_small_batch_gate_up_kernel(
         for (int s = 0; s < 16; ++s) {
             uint4 v_nxt;
             if (s + 1 < 16 && (Rate2 == 8 || lane < w_u4)) v_nxt = ld_global_cs_u4(base_u4 + static_cast<size_t>(s + 1) * k_stride_u4);
+#if defined(__HIP_PLATFORM_AMD__)
+            const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(smem.lp.x[s >> 3][is_up][r_idx] + (s & 7) * 16);
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                uint32_t b[4];
+                moe_small_decode_smem<Rate2>(&smem.lp.w[warp_id][n * step], lane, b);
+                sum[n] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[n]);
+            }
+#else
             const auto* p = reinterpret_cast<const uint32_t*>(smem.lp.x[s >> 3][is_up][r_idx] + (s & 7) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             #pragma unroll
@@ -701,6 +861,7 @@ void moe_small_batch_gate_up_kernel(
                 mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
             }
+#endif
             if (s + 1 < 16) {
                 __syncwarp();
                 if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
@@ -735,6 +896,15 @@ void moe_small_batch_gate_up_kernel(
             for (int j = 0; j < 8; ++j) {
                 uint4 v_nxt;
                 if (j + 1 < 8 && (Rate2 == 8 || lane < w_u4)) v_nxt = ld_global_cs_u4(base_u4 + static_cast<size_t>(j + 1) * k_stride_u4);
+#if defined(__HIP_PLATFORM_AMD__)
+                const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(sx + j * 16);
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b[4];
+                    moe_small_decode_smem<Rate2>(&smem.lp.w[warp_id][n * step], lane, b);
+                    sum[n] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[n]);
+                }
+#else
                 const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 #pragma unroll
@@ -744,6 +914,7 @@ void moe_small_batch_gate_up_kernel(
                     mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                     mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
                 }
+#endif
                 if (j + 1 < 8) {
                     __syncwarp();
                     if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
@@ -753,6 +924,22 @@ void moe_small_batch_gate_up_kernel(
         }
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const int col_w = amd_wmma::acc_col(lane);
+    #pragma unroll
+    for (int i = 0; i < (MOE_SMALL_MAX_T + 1) / 2; ++i) {
+        const int r_out = amd_wmma::acc_row(lane, i);
+        if (r_out < cnt) {
+            const int m = moe_small_unpack_item(s_items_pk, r_out);
+            float* m_base = partial + (static_cast<size_t>(m) * n128 + g128) * sp * 256;
+            float* dst = m_base + (static_cast<size_t>(sp_id) * 2 + is_up) * 128 + wn * NT * 16 + col_w;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                dst[n * 16] = sum[n][i];
+            }
+        }
+    }
+#else
     const int r_out = lane >> 2;
     if (r_out < cnt) {
         const int m = moe_small_unpack_item(s_items_pk, r_out);
@@ -764,6 +951,7 @@ void moe_small_batch_gate_up_kernel(
             *reinterpret_cast<float2*>(dst + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
         }
     }
+#endif
 }
 
 // Kernel 2 (T=2..8): Counter-free ordered split-K reduction + output Hadamard +
@@ -849,11 +1037,16 @@ void moe_small_batch_gate_up_fused_kernel(
     const int g = blockIdx.z;
     constexpr int sp = 8;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int W_STAGES = 1;
+#else
+    constexpr int W_STAGES = 2;
+#endif
     alignas(16) __shared__ union {
         MoeSmallGroupSmem grp;
         struct {
             fp16 x[2][2][MAX_CNT][128];
-            uint32_t w[2][TOTAL_W][CHUNK_K][NT * step];
+            uint32_t w[W_STAGES][TOTAL_W][CHUNK_K][NT * step];
         } lp;
     } smem;
     alignas(16) __shared__ fp16 s_scl[GROUP_MODE == 0 ? 3 : 1][GROUP_MODE == 0 ? (NB * 128) : 1];
@@ -868,7 +1061,9 @@ void moe_small_batch_gate_up_fused_kernel(
     const int n128 = outputs >> 7;
     const int is_up = warp_id >= WN;
     const int wn = is_up ? (warp_id - WN) : warp_id;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int first_col = g_blk * (NB * 8) + wn * NT;
     const int cols = outputs >> 4;
 
@@ -878,8 +1073,13 @@ void moe_small_batch_gate_up_fused_kernel(
 
     const int k_first = 2 * sp_id;
     const int k0 = k_first * 8;
+#if defined(__HIP_PLATFORM_AMD__)
+    const int r_idx = min(lane & 15, cnt - 1);
+    amd_wmma::F32x8 sum[NT] = {};
+#else
     const int r_idx = min(lane >> 2, cnt - 1);
     float sum[NT][2][4] = {};
+#endif
 
     const size_t k_stride_u4 = static_cast<size_t>(cols) * (step / 4);
     const uint4* base_u4 = reinterpret_cast<const uint4*>(
@@ -913,6 +1113,27 @@ void moe_small_batch_gate_up_fused_kernel(
     }
     __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+    moe_small_product<Rate2>(smem.lp.w, base_u4, k_stride_u4, 16 / CHUNK_K, l2_pol,
+        [&](int i) { return smem.lp.x[i >> 3][is_up][r_idx] + (i & 7) * 16; }, sum);
+
+    const int g128 = (NB == 2) ? (g_blk * 2 + (wn >> 1)) : g_blk;
+    const int wn_local = (NB == 2) ? (wn & 1) : wn;
+    const int col_w = amd_wmma::acc_col(lane);
+    #pragma unroll
+    for (int i = 0; i < (MAX_CNT + 1) / 2; ++i) {
+        const int r_out = amd_wmma::acc_row(lane, i);
+        if (r_out < cnt) {
+            const int m = moe_small_unpack_item(items_pk, r_out);
+            float* m_base = partial + (static_cast<size_t>(m) * n128 + g128) * sp * 256;
+            float* dst = m_base + (static_cast<size_t>(sp_id) * 2 + is_up) * 128 + wn_local * NT * 16 + col_w;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                dst[n * 16] = sum[n][i];
+            }
+        }
+    }
+#else
     moe_small_product<Rate2>(smem.lp.w, base_u4, k_stride_u4, 16 / CHUNK_K, l2_pol,
         [&](int i) { return smem.lp.x[i >> 3][is_up][r_idx] + (i & 7) * 16 + col; }, sum);
 
@@ -929,6 +1150,7 @@ void moe_small_batch_gate_up_fused_kernel(
             *reinterpret_cast<float2*>(dst + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
         }
     }
+#endif
     __syncthreads();
 
     __shared__ int s_is_last;
@@ -998,11 +1220,16 @@ void moe_small_batch_down_kernel(
     const int g = blockIdx.y;
     const int M = T * K;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int W_STAGES = 1;
+#else
+    constexpr int W_STAGES = FAST ? 2 : 1;
+#endif
     alignas(16) __shared__ union {
         MoeSmallGroupSmem grp;
         struct {
             fp16 x[MAX_CNT][MOE_SMALL_MAX_I];
-            uint32_t w[FAST ? 2 : 1][TOTAL_W][CHUNK_K][NT * step];
+            uint32_t w[W_STAGES][TOTAL_W][CHUNK_K][NT * step];
         } lp;
         float out[WK][MAX_CNT][128];
     } smem;
@@ -1023,7 +1250,9 @@ void moe_small_batch_down_kernel(
 
     const int wn = warp_id & (WN - 1);
     const int wk = warp_id / WN;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int col = (lane & 3) * 2;
+#endif
     const int g128 = blockIdx.x;
     const int first_col = g128 * 8 + wn * NT;
     const int cols = outputs >> 4;
@@ -1070,6 +1299,50 @@ void moe_small_batch_down_kernel(
         __syncthreads();
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const int r_idx = min(lane & 15, cnt - 1);
+    const fp16* sx = smem.lp.x[r_idx];
+    amd_wmma::F32x8 sum[NT] = {};
+
+    if constexpr (FAST) {
+        moe_small_product<Rate2>(smem.lp.w, base_u4, k_stride_u4, num_chunks, l2_pol,
+            [&](int i) { return sx + (k_first + i) * 16; }, sum);
+    } else {
+        #pragma unroll 1
+        for (int i = 0; i < n_iters; ++i) {
+            uint4 v_nxt;
+            if (i + 1 < n_iters && lane < w_u4) {
+                v_nxt = ld_global_cs_u4(base_u4 + lane + static_cast<size_t>(i + 1) * k_stride_u4);
+            }
+            const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(sx + (k_first + i) * 16);
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                uint32_t b[4];
+                moe_small_decode_smem<Rate2>(&smem.lp.w[0][warp_id][0][n * step], lane, b);
+                sum[n] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[n]);
+            }
+            if (i + 1 < n_iters) {
+                __syncwarp();
+                if (lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[0][warp_id][0])[lane] = v_nxt;
+                __syncwarp();
+            }
+        }
+    }
+    __syncthreads();
+
+    const int col_w = amd_wmma::acc_col(lane);
+    #pragma unroll
+    for (int i = 0; i < (MAX_CNT + 1) / 2; ++i) {
+        const int r_out = amd_wmma::acc_row(lane, i);
+        if (r_out < cnt) {
+            float* dp = smem.out[wk][r_out] + wn * NT * 16 + col_w;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                dp[n * 16] = sum[n][i];
+            }
+        }
+    }
+#else
     const int r_idx = min(lane >> 2, cnt - 1);
     const fp16* sx = smem.lp.x[r_idx];
     float sum[NT][2][4] = {};
@@ -1111,6 +1384,7 @@ void moe_small_batch_down_kernel(
             *reinterpret_cast<float2*>(dp + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
         }
     }
+#endif
     __syncthreads();
 
     const int out_col = g128 * 128 + lane * 4;

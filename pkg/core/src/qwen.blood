@@ -141,7 +141,8 @@ priv fn prepare_qwen_options(
     if int8_prefill && !caps.supports_int8_prefill {
         fail EngineError.InvalidConfig { msg: "--int8-prefill is only supported for Qwen4 EXL3 models" }
     }
-    meta.config.int8_prefill = if int8_prefill { 1u8 } else { 0u8 }
+    let int8_active = int8_prefill && (request.max_batched_tokens == 0u32 || request.max_batched_tokens >= 256u32)
+    meta.config.int8_prefill = if int8_active { 1u8 } else { 0u8 }
     meta.offload_mib = 0u32
     meta.max_batched_tokens = request.max_batched_tokens
     let .Fixed(budget_mib) = request.offload else { return .None }

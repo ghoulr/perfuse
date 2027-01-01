@@ -75,7 +75,7 @@ priv fn push_frame(
     }
     let key = pack_frame_key(parent, ret_node)
     if intern.get_view(key) is .Some(existing) {
-        return .Some(existing.to_owned())
+        return .Some(existing)
     }
     let id = arena.len().to_u32()
     arena.push(StackFrame { ret_node, parent, depth: pdepth + 1u16 })

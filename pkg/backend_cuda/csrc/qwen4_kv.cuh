@@ -1,8 +1,8 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+#include "qwen4_mma.cuh"
 #include "sparse_index.cuh"
-
-#include <cuda_fp16.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -155,12 +155,11 @@ __device__ __forceinline__ float warp_max(float v) {
 }
 
 __device__ __forceinline__ void cp_async_cg(void* smem_ptr, const void* gmem_ptr) {
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr) : "memory");
+    qwen4::cp_async_cg_16(smem_ptr, gmem_ptr);
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    qwen4::cp_async_commit();
 }
 
 __device__ __forceinline__ int dense_chunk_size(int attend_len, int partitions) {
@@ -783,9 +782,9 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
         int cur = tile & 1;
         if (tile + 1 < num_tiles) {
             load_tile(tile + 1, cur ^ 1);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            qwen4::cp_async_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            qwen4::cp_async_wait<0>();
         }
         __syncthreads();
 

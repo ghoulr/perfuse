@@ -1,10 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "qwen4_mma.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -400,7 +397,7 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
     int sub_per_block = 1,
     int slot_tokens = 16
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     constexpr int BM = 16;
     constexpr int BN = 32;
 
@@ -920,6 +917,7 @@ struct QsaIndexedSelector {
         for (int t0 = 0; t0 < T; t0 += qsa_chunk) {
             const int ct = std::min(qsa_chunk, T - t0);
             if (idx_dk == 128 && idx_h == 4) {
+#if !defined(__HIP_PLATFORM_AMD__)
                 if (use_mma && ct >= 4) {
                     const int m_blocks = (ct + 15) / 16;
                     const int target_ctas = (max_pools > 16384) ? 512 : 256;
@@ -932,7 +930,15 @@ struct QsaIndexedSelector {
                         max_pools, block_size, cr, block_topk,
                         virt_to_gpu, cache_bonus, sub_per_block, slot_tokens);
                     check_sparse_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_mma_kernel");
-                } else {
+                } else
+#else
+                // RDNA 3 / 3.5 v_wmma_f32_16x16x16_f16 leaves a -2^-24 residual on
+                // exact signed cancellations (e.g. 1*1 + (-1)*1), breaking bit-exact
+                // score & Top-K parity against the FP32 half-warp path. Use the exact
+                // half-warp FMA scorer on ROCm.
+                (void)use_mma;
+#endif
+                {
                     // Keep the scoring grid populated without splitting a row into tiny slices.
                     const int splits = std::max(
                         1, std::min({512, (4096 + ct - 1) / ct, (max_pools + 31) / 32}));

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include <cstdint>
 
 struct UniformPairF64 {

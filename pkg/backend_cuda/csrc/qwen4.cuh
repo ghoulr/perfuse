@@ -859,7 +859,137 @@ __global__ void gdn_ba_gate_mma_kernel(
     float* __restrict__ out_g,        // [T, NV]
     int T, int H, int NV
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    // Native RDNA 3.5 wave32 16x16x16 WMMA dual-projection gate.
+    // Stages coalesced [BM, BK] tiles of x in LDS (XOR-swizzled for conflict-free
+    // WMMA A loads) to avoid 4 KiB power-of-2 row-stride cache thrashing, while
+    // keeping KW=8 split-K order + mma_exact bit-exact with the reference path.
+    constexpr int BM = MT_TILES * 16;
+    constexpr int NH_TILE = 16;
+    constexpr int BK = (MT_TILES == 1) ? 1024 : 512;
+    constexpr int KW = 8;
+    const int h0 = static_cast<int>(blockIdx.x) * NH_TILE;
+    const int t0 = static_cast<int>(blockIdx.y + blockIdx.z * gridDim.y) * BM;
+    const int tid = threadIdx.x;
+    const int kw = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+
+    auto swiz8 = [](int r, int c) { return c ^ ((r & 7) << 3); };
+
+    alignas(16) __shared__ union {
+        fp16 x[BM][BK];             // 32 KiB (2 CTAs/CU)
+        float red[KW][BM][NH_TILE]; // 8 KiB (MT=1) or 16 KiB (MT=2)
+    } smem;
+
+    amd_wmma::F32x8 acc_b[MT_TILES];
+    amd_wmma::F32x8 acc_a[MT_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        acc_b[mt] = {};
+        acc_a[mt] = {};
+    }
+
+    const int hv_lane = h0 + r16;
+    const bool valid_h = (hv_lane < NV);
+    const fp16* br = valid_h ? (w_b + static_cast<size_t>(hv_lane) * H) : nullptr;
+    const fp16* ar = valid_h ? (w_a + static_cast<size_t>(hv_lane) * H) : nullptr;
+
+    constexpr int U4_PER_ROW = BK / 8;
+    constexpr int TOTAL_U4 = BM * U4_PER_ROW;
+    const amd_wmma::F16x16 zero_f16 = {};
+
+    for (int k_blk = 0; k_blk < H; k_blk += BK) {
+        #pragma unroll 1
+        for (int idx = tid; idx < TOTAL_U4; idx += 256) {
+            const int r = idx / U4_PER_ROW;
+            const int c8 = (idx % U4_PER_ROW) * 8;
+            const int row = t0 + r;
+            *reinterpret_cast<uint4*>(&smem.x[r][swiz8(r, c8)]) =
+                (row < T && k_blk + c8 < H)
+                    ? *reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * H + k_blk + c8)
+                    : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int ks = 0; ks < BK; ks += KW * 16) {
+            const int k_local = ks + kw * 16;
+            const int k0 = k_blk + k_local;
+            if (k0 < H) {
+                const int sc0 = swiz8(r16, k_local);
+                const int sc1 = swiz8(r16, k_local + 8);
+                amd_wmma::F16x16 ax[MT_TILES];
+                #pragma unroll
+                for (int mt = 0; mt < MT_TILES; ++mt) {
+                    const int xr = mt * 16 + r16;
+                    ax[mt] = amd_wmma::load_f16(&smem.x[xr][sc0], &smem.x[xr][sc1]);
+                }
+
+                const amd_wmma::F16x16 bb = valid_h ? amd_wmma::load_f16_32b(br + k0) : zero_f16;
+                #pragma unroll
+                for (int mt = 0; mt < MT_TILES; ++mt) {
+                    acc_b[mt] = amd_wmma::mma_exact(ax[mt], bb, acc_b[mt]);
+                }
+
+                const amd_wmma::F16x16 ba = valid_h ? amd_wmma::load_f16_32b(ar + k0) : zero_f16;
+                #pragma unroll
+                for (int mt = 0; mt < MT_TILES; ++mt) {
+                    acc_a[mt] = amd_wmma::mma_exact(ax[mt], ba, acc_a[mt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int col_local = amd_wmma::acc_col(lane);
+    constexpr int TOTAL = BM * NH_TILE;
+
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            smem.red[kw][mt * 16 + amd_wmma::acc_row(lane, i)][col_local] = acc_b[mt][i];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < TOTAL; idx += KW * 32) {
+        const int m = idx >> 4;
+        const int n = idx & 15;
+        const int t = t0 + m;
+        const int hv = h0 + n;
+        if (t < T && hv < NV) {
+            float sb = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < KW; ++w) sb += smem.red[w][m][n];
+            out_beta[static_cast<size_t>(t) * NV + hv] = 1.0f / (1.0f + expf(-sb));
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            smem.red[kw][mt * 16 + amd_wmma::acc_row(lane, i)][col_local] = acc_a[mt][i];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < TOTAL; idx += KW * 32) {
+        const int m = idx >> 4;
+        const int n = idx & 15;
+        const int t = t0 + m;
+        const int hv = h0 + n;
+        if (t < T && hv < NV) {
+            float sa = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < KW; ++w) sa += smem.red[w][m][n];
+            const float x_sp = sa + __half2float(dt_bias[hv]);
+            const float sp = x_sp > 20.0f ? x_sp : log1pf(expf(x_sp));
+            out_g[static_cast<size_t>(t) * NV + hv] = -sp * expf(__half2float(a_log[hv]));
+        }
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BM = MT_TILES * 16;
     constexpr int NH_TILE = 8;
     constexpr int KW = 8;
@@ -1001,6 +1131,22 @@ inline void launch_gdn_ba_gate(
         check_cuda(cudaGetLastError(), "gdn_ba_gate_split_kernel");
         return;
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_b) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_a) & 15) == 0);
+    // Keep the original reduction order on short prompts, where MMA saves little time.
+    if (T >= 128 && (H & 15) == 0 && aligned && gdn_ba_gate_mma_supported()) {
+        const int n_blocks = (NV + 15) / 16;
+        const int m_blocks = (T + 15) / 16;
+        const dim3 grid(n_blocks, std::min(m_blocks, 65535), (m_blocks + 65534) / 65535);
+        gdn_ba_gate_mma_kernel<1><<<grid, 256, 0, stream>>>(
+            x, w_b, w_a, dt_bias, a_log, out_beta, out_g, T, H, NV);
+        check_cuda(cudaGetLastError(), "gdn_ba_gate_mma_kernel<1>");
+        return;
+    }
+#else
     const bool aligned4 =
         ((reinterpret_cast<uintptr_t>(x) & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(w_b) & 3) == 0) &&
@@ -1019,6 +1165,7 @@ inline void launch_gdn_ba_gate(
         }
         return;
     }
+#endif
     gdn_ba_gate_kernel<<<dim3(T, NV), 256, 0, stream>>>(
         x, w_b, w_a, dt_bias, a_log, out_beta, out_g, H, NV);
     check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");
@@ -1384,6 +1531,7 @@ __global__ void gdn_gated_rmsnorm_warp_d128_kernel(
 // Full Attention (Interleaved Q/Gate, +1 QK-Norm, Partial MRoPE, Output Gate)
 // ============================================================================
 
+template<bool HeadFast = false>
 __global__ void qwen4_qk_norm_rope_cache_kernel(
     const fp16* __restrict__ qg_buf, // [T, NH * 2 * D]
     const fp16* __restrict__ k_raw,  // [T, NKV * D]
@@ -1401,8 +1549,8 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
     int NH, int NKV, int D, int rotary_dim, int block_size, float eps,
     const ushort2* __restrict__ image_grid, uint8_t mrope_h, uint8_t mrope_w
 ) {
-    int t = blockIdx.x;
-    int h = blockIdx.y; // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
+    const int t = HeadFast ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
+    const int h = HeadFast ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.y); // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
     int d = threadIdx.x;
     const bool active = (d < D);
 
@@ -1694,9 +1842,9 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
         int cur = tile & 1;
         if (tile + 1 < num_tiles) {
             load_tile(tile + 1, cur ^ 1);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            cp_async_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -2158,6 +2306,9 @@ struct ExpertPtrTable {
     DeviceBuf suh;     // const fp16*[E]
     DeviceBuf svh;     // const fp16*[E]
     DeviceBuf suh_rms; // float[E] (opt-in INT8 gate/up prefill)
+#if defined(__HIP_PLATFORM_AMD__)
+    DeviceBuf int8_wmma; // optional pre-packed [E, k16, n16, 16, 16] int8_t for --int8-prefill
+#endif
     DeviceBuf rate2;   // int32_t[E]
     DeviceBuf book;    // int32_t[E]
     bool uniform = false;
@@ -4129,6 +4280,118 @@ struct Engine {
             slot.snapshot.ensure(st.out_tokens_dev.bytes);
             slot.tokens.ensure(st.out_tokens_dev.bytes);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        if (model_cfg.int8_prefill && !st.use_fitq) {
+            const int H_i = static_cast<int>(H);
+            const int Q_in = static_cast<int>(NH * D);
+            const int SH_I_i = static_cast<int>(cfg.shared_expert_intermediate_size);
+            const int KV_out = static_cast<int>(model_cfg.num_key_value_heads * D);
+            const bool has_offload = st.qwen4_offload != nullptr;
+            const bool has_expert_offload = st.qwen4_offload && st.qwen4_offload->placement.experts > 0;
+
+            size_t free_b = 0, total_b = 0;
+            check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(AMD INT8 DualView)");
+
+            // Priority 1: Allocate MoE INT8 DualView (~30 GiB on 35B) first so
+            // optional dense W_eff views can never crowd out MoE INT8 prepacking.
+            const int E_i = static_cast<int>(cfg.num_experts);
+            const int MOE_I_i = static_cast<int>(cfg.moe_intermediate_size);
+            const int K_i = static_cast<int>(cfg.num_experts_per_tok);
+            if (moe_int8_supported && !has_expert_offload && H_i == 2048 && MOE_I_i == 512 && K_i == 8) {
+                size_t moe_need = 0;
+                for (auto& ly : layers) {
+                    if (moe_int8_compatible(ly.direct.gate) &&
+                        moe_int8_compatible(ly.direct.up) &&
+                        moe_int8_compatible(ly.direct.down) &&
+                        ly.direct.gate.uniform_rate2 == ly.direct.up.uniform_rate2 &&
+                        ly.direct.gate.suh_rms.ptr && ly.direct.up.suh_rms.ptr) {
+                        moe_need += moe_int8_prepack_bytes(ly.direct.gate, E_i, H_i, MOE_I_i);
+                        moe_need += moe_int8_prepack_bytes(ly.direct.up, E_i, H_i, MOE_I_i);
+                        moe_need += moe_int8_prepack_bytes(ly.direct.down, E_i, MOE_I_i, H_i);
+                    }
+                }
+                constexpr size_t kMoeHeadroom = 8ULL << 30;
+                if (moe_need > 0 && free_b >= moe_need + kMoeHeadroom) {
+                    for (auto& ly : layers) {
+                        if (moe_int8_compatible(ly.direct.gate) &&
+                            moe_int8_compatible(ly.direct.up) &&
+                            moe_int8_compatible(ly.direct.down) &&
+                            ly.direct.gate.uniform_rate2 == ly.direct.up.uniform_rate2 &&
+                            ly.direct.gate.suh_rms.ptr && ly.direct.up.suh_rms.ptr) {
+                            prepack_moe_int8_table(st.stream, ly.direct.gate, E_i, H_i, MOE_I_i);
+                            prepack_moe_int8_table(st.stream, ly.direct.up, E_i, H_i, MOE_I_i);
+                            prepack_moe_int8_table(st.stream, ly.direct.down, E_i, MOE_I_i, H_i);
+                        }
+                    }
+                    check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(post-MoE INT8)");
+                }
+            }
+
+            // Priority 2: Prepack dense INT8 DualViews.
+            auto for_each_dense = [&](auto&& fn) {
+                for (auto& ly : layers) {
+                    if (ly.is_full) {
+                        fn(ly.q_proj, H_i);
+                        fn(ly.o_proj, Q_in);
+                    } else {
+                        fn(ly.gdn_qkv, H_i);
+                        fn(ly.gdn_z, H_i);
+                        fn(ly.gdn_out, v_dim);
+                    }
+                    fn(ly.sh_gate_proj, H_i);
+                    fn(ly.sh_up_proj, H_i);
+                }
+            };
+            size_t dense_need = 0;
+            for_each_dense([&](exl3::Matrix& m, int in_dim) {
+                dense_need += int8_prefill::prepack_dense_bytes(m, in_dim);
+            });
+            constexpr size_t kDenseHeadroom = 4ULL << 30;
+            if (dense_need > 0 && free_b >= dense_need + kDenseHeadroom) {
+                for_each_dense([&](exl3::Matrix& m, int in_dim) {
+                    int8_prefill::prepack_dense_matrix(st.stream, m, in_dim);
+                });
+                check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(post-dense INT8)");
+            }
+
+            // Priority 3: Selective folded FP16 W_eff companion views (~120 MiB on 35B)
+            // for narrow projections that otherwise fall back to online EXL3 (sh_down,
+            // k_proj, v_proj), gated on zero-offload, full-model shape, and 8 GiB headroom.
+            if (!has_offload && H_i == 2048 && SH_I_i == 512) {
+                const bool kv_weff_shape_ok = KV_out > 0 && KV_out <= 512 && (KV_out & 127) == 0;
+                size_t weff_need = 0;
+                for (auto& ly : layers) {
+                    if (int8_prefill::weff_supported(ly.sh_down_proj, SH_I_i) &&
+                        ly.sh_down_proj.outputs == H_i) {
+                        weff_need += int8_prefill::weff_bytes(ly.sh_down_proj, SH_I_i);
+                    }
+                    if (ly.is_full && kv_weff_shape_ok &&
+                        int8_prefill::weff_supported(ly.k_proj, H_i) &&
+                        int8_prefill::weff_supported(ly.v_proj, H_i) &&
+                        ly.k_proj.outputs == KV_out && ly.v_proj.outputs == KV_out) {
+                        weff_need += int8_prefill::weff_bytes(ly.k_proj, H_i);
+                        weff_need += int8_prefill::weff_bytes(ly.v_proj, H_i);
+                    }
+                }
+                constexpr size_t kWeffHeadroom = 8ULL << 30;
+                if (weff_need > 0 && free_b >= weff_need + kWeffHeadroom) {
+                    for (auto& ly : layers) {
+                        if (int8_prefill::weff_supported(ly.sh_down_proj, SH_I_i) &&
+                            ly.sh_down_proj.outputs == H_i) {
+                            int8_prefill::prepack_weff_matrix(st.stream, ly.sh_down_proj, SH_I_i);
+                        }
+                        if (ly.is_full && kv_weff_shape_ok &&
+                            int8_prefill::weff_supported(ly.k_proj, H_i) &&
+                            int8_prefill::weff_supported(ly.v_proj, H_i) &&
+                            ly.k_proj.outputs == KV_out && ly.v_proj.outputs == KV_out) {
+                            int8_prefill::prepack_weff_matrix(st.stream, ly.k_proj, H_i);
+                            int8_prefill::prepack_weff_matrix(st.stream, ly.v_proj, H_i);
+                        }
+                    }
+                }
+            }
+        }
+#endif
         check_cuda(cudaStreamSynchronize(st.stream), "sync qwen4 init");
     }
 
@@ -4409,9 +4672,15 @@ struct Engine {
             return;
         }
 
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!verify && hc_prefill::can_use(rows, HC_FAST_MAX_ROWS, HC, H, RANK,
+                                           in_streams, hc.hc_norm.as<fp16>(), hcv.work,
+                                           out_mixed, hcv.tmp)) {
+#else
         if (hc_prefill::can_use(rows, HC_FAST_MAX_ROWS, HC, H, RANK,
                                 in_streams, hc.hc_norm.as<fp16>(), hcv.work,
                                 out_mixed, hcv.tmp)) {
+#endif
             const bool do_apply = (prev_y != nullptr);
             const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
             check_cuda(hc_prefill::launch_apply_norm_inject(
@@ -4471,19 +4740,31 @@ struct Engine {
             check_cuda(cudaGetLastError(), "gr_inject_kernel");
         }
 
+#if defined(__HIP_PLATFORM_AMD__)
+        // Batched hipBLASLt plans can round differently from a single decode.
+        const int step = verify ? 1 : rows;
+#else
+        const int step = rows;
+#endif
         // down: [rows, HC_H] @ [RANK, HC_H]^T -> [rows, RANK]
-        st.run_cublas_gemm(rows, RANK, HC_H,
-                           reinterpret_cast<const __nv_bfloat16*>(hcv.work), hc.down.as<__nv_bfloat16>(),
-                           reinterpret_cast<__nv_bfloat16*>(hcv.tmp), false);
+        for (int t = 0; t < rows; t += step) {
+            st.run_cublas_gemm(step, RANK, HC_H,
+                               reinterpret_cast<const __nv_bfloat16*>(hcv.work + static_cast<size_t>(t) * HC_H),
+                               hc.down.as<__nv_bfloat16>(),
+                               reinterpret_cast<__nv_bfloat16*>(hcv.tmp + static_cast<size_t>(t) * RANK), false);
+        }
         int tmp_n = rows * RANK;
         gr_silu_div_kernel<<<(tmp_n + 255) / 256, 256, 0, st.stream>>>(
             hcv.tmp, tmp_n, 1.0f / static_cast<float>(HC));
         check_cuda(cudaGetLastError(), "gr_silu_div_kernel");
 
         // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
-        st.run_cublas_gemm(rows, HC_H, RANK,
-                           reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
-                           reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
+        for (int t = 0; t < rows; t += step) {
+            st.run_cublas_gemm(step, HC_H, RANK,
+                               reinterpret_cast<const __nv_bfloat16*>(hcv.tmp + static_cast<size_t>(t) * RANK),
+                               hc.up.as<__nv_bfloat16>(),
+                               reinterpret_cast<__nv_bfloat16*>(hcv.work + static_cast<size_t>(t) * HC_H), false);
+        }
 
         size_t total = static_cast<size_t>(rows) * H;
         gr_collapse_kernel<<<(total + 255) / 256, 256, 0, st.stream>>>(
@@ -4636,7 +4917,32 @@ struct Engine {
             auto* v_fp16 = static_cast<fp16*>(layer_v_cache);
             // Round up to a whole warp count so every lane participates in warp_reduce_sum.
             const int threads = (D + 31) & ~31;
-            qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
+#if defined(__HIP_PLATFORM_AMD__)
+            // Head-fast grid keeps adjacent blocks within the same 16 KiB token row
+            // of qg_buf and shares cos/sin/position cache lines across heads (bit-exact).
+            if (T <= 65535) {
+                qwen4_qk_norm_rope_cache_kernel<true><<<dim3(NH + NKV, T), threads, 0, st.stream>>>(
+                    fa.qg, fa.k, fa.v,
+                    fa.q_buf, fa.gate,
+                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                    meta.positions, meta.slots,
+                    k_fp16, v_fp16,
+                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
+                    image_grid, cfg.mrope_h, cfg.mrope_w);
+            } else {
+                qwen4_qk_norm_rope_cache_kernel<false><<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
+                    fa.qg, fa.k, fa.v,
+                    fa.q_buf, fa.gate,
+                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                    meta.positions, meta.slots,
+                    k_fp16, v_fp16,
+                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
+                    image_grid, cfg.mrope_h, cfg.mrope_w);
+            }
+#else
+            qwen4_qk_norm_rope_cache_kernel<false><<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
                 fa.qg, fa.k, fa.v,
                 fa.q_buf, fa.gate,
                 ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
@@ -4645,6 +4951,7 @@ struct Engine {
                 k_fp16, v_fp16,
                 NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
                 image_grid, cfg.mrope_h, cfg.mrope_w);
+#endif
             check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
         }
     }
@@ -4694,11 +5001,20 @@ struct Engine {
     }
 
     template <typename State>
-    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h, bool verify = false) {
+    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h,
+                    bool verify = false, bool int8 = false) {
         const auto* x = sublayer_in.as<fp16>();
         if (exl3::project_pair(st.stream, ly.k_proj, ly.v_proj, rows, h, x, st.exl_scratch, fa.k, fa.v, verify)) return;
+#if defined(__HIP_PLATFORM_AMD__)
+        const bool kv_weff = int8 && !verify &&
+            ly.k_proj.fp16_eff.ptr != nullptr && ly.v_proj.fp16_eff.ptr != nullptr;
+        project_rows(st, ly.k_proj, rows, h, x, fa.k, kv_weff, verify);
+        project_rows(st, ly.v_proj, rows, h, x, fa.v, kv_weff, verify);
+#else
+        (void)int8;
         project_rows(st, ly.k_proj, rows, h, x, fa.k, false, verify);
         project_rows(st, ly.v_proj, rows, h, x, fa.v, false, verify);
+#endif
     }
 
     template <typename State>
@@ -4789,7 +5105,7 @@ struct Engine {
         const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
         project_rows(st, ly.q_proj, T, H, sublayer_in.as<fp16>(), fa.qg, int8, verify);
-        project_kv(st, ly, fa, T, H, verify);
+        project_kv(st, ly, fa, T, H, verify, int8);
 
         const bool is_tiered = use_int4_kv && tiered != nullptr && tiered->valid();
         if (async_prefetched && kv_layer_idx >= 0) {
@@ -5415,7 +5731,12 @@ struct Engine {
                 silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
                     mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
             }
+#if defined(__HIP_PLATFORM_AMD__)
+            const bool sh_down_weff = int8 && !verify && ly.sh_down_proj.fp16_eff.ptr != nullptr;
+            project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, sh_down_weff, verify);
+#else
             project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, false, verify);
+#endif
         });
         const bool fast = H == 2048 &&
             ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0;
@@ -5445,6 +5766,12 @@ struct Engine {
             if (!(B == 1 && embed == 2048 && H == 2048 && HC_H == 8192)) {
                 (void)st.get_or_create_plan(B, HC_H, embed, false);
                 (void)st.get_or_create_plan(B, H, embed, false);
+#if defined(__HIP_PLATFORM_AMD__)
+                if (B != 1 && !(embed == 2048 && H == 2048 && HC_H == 8192)) {
+                    (void)st.get_or_create_plan(1, HC_H, embed, false);
+                    (void)st.get_or_create_plan(1, H, embed, false);
+                }
+#endif
             }
         }
         const bool fast_hc = (B <= HC_FAST_MAX_ROWS) && HC > 0 && H > 0 && RANK == 256 &&
@@ -5452,6 +5779,12 @@ struct Engine {
         if (!fast_hc) {
             (void)st.get_or_create_plan(B, RANK, HC_H, false);
             (void)st.get_or_create_plan(B, HC_H, RANK, false);
+#if defined(__HIP_PLATFORM_AMD__)
+            if (B != 1) {
+                (void)st.get_or_create_plan(1, RANK, HC_H, false);
+                (void)st.get_or_create_plan(1, HC_H, RANK, false);
+            }
+#endif
         }
         if (B >= 8 && (H & 7) == 0 && (E & 7) == 0) {
             (void)dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
@@ -5672,8 +6005,17 @@ struct Engine {
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
             streams_buf.as<float>(), nullptr, hcv_check.work,
             sublayer_in.as<fp16>(), hcv_check.tmp);
+#if defined(__HIP_PLATFORM_AMD__)
+        // Enable compact FP16 HC residuals for zero-offload INT8 prefill; keep
+        // FP32 residuals whenever Qwen4 offload is active so layer-grouped
+        // prefill boundaries stay bit-exact.
+        const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok &&
+            T >= hc_prefill::FUSED_UP_MIN_ROWS &&
+            export_layer_mask == 0 && !st.qwen4_offload;
+#else
         const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS &&
             export_layer_mask == 0;
+#endif
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
         const bool use_l1_prefetch = allow_async_prefetch && !offload && moe_prefetch.active() &&
@@ -5707,7 +6049,7 @@ struct Engine {
         LaunchWindow window;
         // Concurrent media kernels share the driver submission queue.
         bool competing = false;
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         competing = st.text_priority;
 #endif
         for (uint32_t l = l_start; l < l_end; ++l) {

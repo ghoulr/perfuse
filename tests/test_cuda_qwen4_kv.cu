@@ -18,9 +18,6 @@ Build and run from repository root:
 #include "tiered_prefetch.cuh"
 #include "grouped_prefill.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -3189,6 +3186,69 @@ void test_tc_prefill_suite() {
         verify("sparse union >256K multi-window (65535/65536/empty-win0)",
                qs, ctx1, bt, max_blks, sb1, sc1, true, BLOCK, &ctx2, &sb2, &sc2);
     }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // Case C2: 128K sub-window (32768-pool) boundary + empty middle sub-window coverage.
+    // Explicitly exercises 32767/32768 sub-pass merge into a 65536-pool logical window (AMD BMAP_WORDS=4096)
+    // and a tile with pools in [0..32767] and [65536..65598] while [32768..65535] is completely empty.
+    {
+        std::mt19937 rng_c2(0x4332u);
+        const int max_blks = 16400; // 262,400 logical tokens -> 65,600 pools
+        std::vector<int32_t> bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) bt[i] = static_cast<int32_t>(rng_c2() % PHYS_BLOCKS);
+        // Assign distinct physical pages to window boundaries so dropping w_base/sub_off cannot alias.
+        bt[0] = 1;
+        bt[32767 / 4] = 2;
+        bt[32768 / 4] = 3;
+        bt[32772 / 4] = 4;
+        bt[65535 / 4] = 5;
+        bt[65536 / 4] = 6;
+        bt[65598 / 4] = 7;
+        const std::vector<uint32_t> qs = {0, 8};
+        const std::vector<uint32_t> ctx1 = {262399};
+        const std::vector<uint32_t> ctx2 = {262400};
+        const int T = 8;
+        std::vector<int32_t> sb1(static_cast<size_t>(T) * TOPK, 0), sb2(static_cast<size_t>(T) * TOPK, 0);
+        std::vector<int32_t> sc1(T, TOPK), sc2(T, TOPK);
+        // Tile 0 (t=0..3): crosses 32767/32768 boundary across sub-windows [0..32767] and [32768..65535] (+ 65536 on replay 2).
+        for (int t = 0; t < 4; ++t) {
+            sb1[static_cast<size_t>(t) * TOPK + 0] = 0;
+            sb1[static_cast<size_t>(t) * TOPK + 1] = 32767;
+            sb1[static_cast<size_t>(t) * TOPK + 2] = 32768;
+            sb2[static_cast<size_t>(t) * TOPK + 0] = 32766;
+            sb2[static_cast<size_t>(t) * TOPK + 1] = 32767;
+            sb2[static_cast<size_t>(t) * TOPK + 2] = 32768;
+            for (int k = 3; k < 256; ++k) {
+                int p = 8 + (k - 3) * 120 + t; // in [8..30371] (sub-window 0)
+                sb1[static_cast<size_t>(t) * TOPK + k] = p;
+                sb2[static_cast<size_t>(t) * TOPK + k] = p;
+            }
+            for (int k = 256; k < TOPK - 1; ++k) {
+                int p = 32772 + (k - 256) * 120 + (t & 1); // in [32772..63253] (sub-window 1)
+                sb1[static_cast<size_t>(t) * TOPK + k] = p;
+                sb2[static_cast<size_t>(t) * TOPK + k] = p + 2;
+            }
+            sb1[static_cast<size_t>(t) * TOPK + (TOPK - 1)] = 65535;
+            sb2[static_cast<size_t>(t) * TOPK + (TOPK - 1)] = 65536;
+        }
+        // Tile 1 (t=4..7): non-empty sub-window 0 [0..32767], EMPTY middle sub-window 1 [32768..65535], non-empty window 2 [65536..65598].
+        for (int t = 4; t < 8; ++t) {
+            sc1[t] = 48;
+            sc2[t] = 49;
+            for (int k = 0; k < 24; ++k) {
+                sb1[static_cast<size_t>(t) * TOPK + k] = (k == 23) ? 32767 : (k * 4 + (t - 4));
+                sb2[static_cast<size_t>(t) * TOPK + k] = (k == 23) ? 32767 : (k * 3 + (t - 4));
+            }
+            for (int k = 24; k < 48; ++k) {
+                sb1[static_cast<size_t>(t) * TOPK + k] = 65536 + (k - 24) + (t - 4) * 4;
+                sb2[static_cast<size_t>(t) * TOPK + k] = 65536 + (k - 24) + (t - 4) * 3;
+            }
+            sb2[static_cast<size_t>(t) * TOPK + 48] = 65598;
+        }
+        verify("sparse union 128K multi-window (32767/32768/empty-mid-win)",
+               qs, ctx1, bt, max_blks, sb1, sc1, true, BLOCK, &ctx2, &sb2, &sc2);
+    }
+#endif
 
     // Case D: Non-16 block_size (=32) sparse union verification.
     {

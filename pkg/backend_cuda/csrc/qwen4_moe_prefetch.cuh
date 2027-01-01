@@ -1,7 +1,6 @@
 #pragma once
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -93,7 +92,7 @@ struct DevBuf {
         if (n <= bytes) return false;
         reset();
         if (n > 0) {
-            check_cuda(cudaMalloc(&ptr, n), "cudaMalloc");
+            detail::check_cuda(cudaMalloc(&ptr, n), "cudaMalloc");
             bytes = n;
         }
         return true;

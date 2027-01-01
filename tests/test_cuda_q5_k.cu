@@ -953,8 +953,8 @@ void test_real_gguf(
                 if (tc_supported && rows > q5_k::kSmallBatchMaxRows) {
                     bench_mode("TC   ", kCohereWsBytes, q5_k::ComputeMode::kTensorCore);
                 }
-                cudaEventDestroy(ev1);
-                cudaEventDestroy(ev0);
+                (void)cudaEventDestroy(ev1);
+                (void)cudaEventDestroy(ev0);
             }
         }
     }

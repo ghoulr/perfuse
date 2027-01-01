@@ -28,6 +28,8 @@ pub linear struct Request {
     pub prompt_ids: Vec<u32>
     pub images: Vec<core.Image> = []
     pub prefix_hints: Vec<u64> = []
+    /// Sorted exact token offsets after image expansion. A longer cache hit takes priority.
+    pub breakpoints: Vec<u64> = []
     pub max_new_tokens: u32
     pub sampling: core.SamplingParams
     pub adapter_id: u32 = 0u32
@@ -45,12 +47,14 @@ pub fn Request.new(
     move images: Vec<core.Image> = [],
     move grammar: Option<grammar.Matcher> = .None,
     move prefix_hints: Vec<u64> = [],
+    move breakpoints: Vec<u64> = [],
     adapter_id: u32 = 0u32,
 ) -> Request {
     Request {
         prompt_ids,
         images,
         prefix_hints,
+        breakpoints,
         max_new_tokens,
         sampling,
         adapter_id,
@@ -277,6 +281,16 @@ pub fn compute_kv_l1_vram_bytes(info: core.StatePoolInfo, num_kv_blocks: u32) ->
     info.kv_page_bytes_gpu * num_kv_blocks.to_u64()
 }
 
+// Use spare memory only after budgeting for full concurrency and vision scratch.
+priv fn vision_cache_budget(info: core.WorkingPoolInfo, lanes: u32) -> u64
+ensures { cap => cap >= DEFAULT_MAX_VISION_CACHE_BYTES &&
+    (cap == DEFAULT_MAX_VISION_CACHE_BYTES || cap <= info.free_vram_bytes) } {
+    if info.telemetry_state != 1 { return DEFAULT_MAX_VISION_CACHE_BYTES }
+    let .Some(reserve) = slot_required_vram(lanes.to_u64(), info, VISION_PREFER_FREE_VRAM_BYTES - VRAM_MIN_HEADROOM_BYTES)
+        else { return DEFAULT_MAX_VISION_CACHE_BYTES }
+    std.num.max(DEFAULT_MAX_VISION_CACHE_BYTES, std.u64.saturating_sub(info.free_vram_bytes, reserve))
+}
+
 priv fn cache_init(model: core.LoadedModel, cfg: Config) -> EngineCache needs { core.ModelRunner } fails { core.EngineError } {
     let has_state_pool = model.supports_state_pool()
     let spec = model.meta.arch_spec()
@@ -298,7 +312,7 @@ priv fn cache_init(model: core.LoadedModel, cfg: Config) -> EngineCache needs { 
     let kv_l1_bytes = compute_kv_l1_vram_bytes(info, model.num_kv_blocks)
     let ckpt_bytes = info.checkpoint_bytes
     let vision_cache_enabled = cfg.vision_caching && model.supports_images() && model.meta.vision.is_some()
-    let max_vision_bytes = if vision_cache_enabled { DEFAULT_MAX_VISION_CACHE_BYTES } else { 0u64 }
+    let max_vision_bytes = if vision_cache_enabled { vision_cache_budget(model.working_pool_info(), cfg.max_concurrent) } else { 0u64 }
     let total_vram = kv_l1_bytes + eff_gpu_ckpts.to_u64() * ckpt_bytes + max_vision_bytes
 
     let image_token_id = if model.meta.vision is .Some(v) { v.image_token_id } else { 0xFFFFFFFFu32 }
@@ -874,7 +888,10 @@ priv fn EngineCache.prepare_vram_for_vision(mut cache: EngineCache, bytes: u64, 
         Notifier.log_timing("perfuse: media_mem free=${info.free_vram_bytes} workspace=$workspace output=$bytes slots=${info.pool_capacity} ckpt=${cache.ledger.gpu_checkpoints_used} idle_ckpt=${cache.ledger.pooled_free_gpu_checkpoints}")
     }
     let reclaim = 0u64
-    let target = VRAM_CONCURRENCY_RESERVE_BYTES + bytes + workspace
+    let reserve = if cache.ledger.vision_cache_bytes_used > DEFAULT_MAX_VISION_CACHE_BYTES {
+        VISION_PREFER_FREE_VRAM_BYTES
+    } else { VRAM_CONCURRENCY_RESERVE_BYTES }
+    let target = reserve + bytes + workspace
     if info.telemetry_state == 1u32 && info.free_vram_bytes < target {
         let released = cache.reclaim_idle_images(model, target - info.free_vram_bytes)
         let available = if released > 0u64 { model.working_pool_info().free_vram_bytes } else { info.free_vram_bytes }
@@ -981,6 +998,7 @@ priv linear struct SeqState {
     resources_released: bool = false
     grammar: Option<grammar.Matcher> = .None
     prefix_hints: Vec<u64> = []
+    breakpoints: Vec<u64> = []
     cached_units: Vec<kv.CacheUnit> = []
     cached_units_span_idx: u64 = 0u64
     fork_capture_target: Option<u64> = .None
@@ -1414,7 +1432,7 @@ priv fn flush_running_pending(
 }
 
 priv fn enqueue(move request: Request, mut waiting: Vec<SeqState>, mut seq_id: u64) needs { Notifier } {
-    let Request { prepare_ns, ready_ns, prompt_ids, images, prefix_hints, max_new_tokens, sampling, adapter_id, grammar, cancel, tx } = move request
+    let Request { prepare_ns, ready_ns, prompt_ids, images, prefix_hints, breakpoints, max_new_tokens, sampling, adapter_id, grammar, cancel, tx } = move request
     for img in mut images {
         img.adapter_id = adapter_id
     }
@@ -1432,6 +1450,7 @@ priv fn enqueue(move request: Request, mut waiting: Vec<SeqState>, mut seq_id: u
         total_mrope_delta,
         last_media_end,
         prefix_hints,
+        breakpoints,
         num_computed: 0u32,
         step_tokens: 0u32,
         generated_count: 0u32,
@@ -1729,6 +1748,12 @@ priv fn launch_next_vision(
 // Prefix Admission (Radix Match + L2->L1 Strata Reload + CoW Tail + Restore)
 // ============================================================================
 
+// Explicit prefixes are worth restoring even below the automatic fork threshold.
+priv fn min_reuse_tokens(s: SeqState, cache: EngineCache) -> u64 {
+    let limit = cache.policy.min_fork_tokens
+    if s.breakpoints.is_empty() { limit } else { std.num.min(limit, s.breakpoints[0]) }
+}
+
 // A short template checkpoint changes the shape of a greedy prefill. Keep exact
 // partial tails, covered images, complete hits and useful fork boundaries.
 priv fn isolate_short_prefix(s: SeqState, cache: EngineCache, lcp: u64, matched: u64) -> bool {
@@ -1736,7 +1761,7 @@ priv fn isolate_short_prefix(s: SeqState, cache: EngineCache, lcp: u64, matched:
         !(s.cached_units[0] is .Text) { return false }
     let bs = cache.block_size.to_u64()
     let last_page = core.align_down_block(s.prompt_len - 1u64, bs)
-    let limit = std.num.min(cache.policy.min_fork_tokens, last_page)
+    let limit = std.num.min(min_reuse_tokens(s, cache), last_page)
     if matched == 0u64 { return lcp > 0u64 && lcp < limit }
     if matched >= limit || matched % bs != 0u64 || first_image_covered(s, matched) { return false }
     let decision = cache.policy.resolve_hit(lcp, matched, bs)
@@ -1789,7 +1814,7 @@ priv fn peek_reusable_prefix_tokens(s: SeqState, cache: EngineCache) -> u64 {
     if !cache.policy.needs_state_anchor() { return cache.radix.peek_matched_tokens(units, false, .StrictPrefix, s.adapter_id) }
     let probe = cache.radix.probe_checkpoint_prefix(units, s.adapter_id)
     let direct = if isolate_short_prefix(s, cache, probe.kv_lcp_tokens, probe.matched_tokens) { 0u64 } else { probe.matched_tokens }
-    let min_req = std.num.max(cache.policy.min_fork_tokens, direct + 1u64)
+    let min_req = std.num.max(min_reuse_tokens(s, cache), direct + 1u64)
     let alt = cache.radix.probe_chunk_start_branch(units, min_req, 0u32, s.adapter_id)
     std.num.max(direct, alt.matched_tokens)
 }
@@ -1806,7 +1831,7 @@ priv fn match_published_chunk_start(
     let original = s.cached_units[0]
     let .Text { token_id } = canonical_first_unit(original) else { return (move lease, 0u32) }
     let exclude = if original is .ChunkStart { rows, .. } { rows } else { 0u32 }
-    let min_req = std.num.max(cache.policy.min_fork_tokens, lease.matched_tokens + 1u64)
+    let min_req = std.num.max(min_reuse_tokens(s, cache), lease.matched_tokens + 1u64)
     let probe = cache.radix.probe_chunk_start_branch(s.cached_units.view_of(), min_req, exclude, s.adapter_id)
     if probe.pending_checkpoint_id is .Some(cid) {
         let ready_len = std.num.max(lease.matched_tokens, probe.matched_tokens)
@@ -1823,7 +1848,7 @@ priv fn match_published_chunk_start(
     let rows = probe.rows
     if rows == 0u32 { return (move lease, 0u32) }
     s.cached_units[0] = .ChunkStart { token_id, rows }
-    let alt = cache.radix.match_prefix(s.cached_units.view_of(), true, .StrictPrefix, s.adapter_id)
+    let alt = cache.radix.match_prefix(s.cached_units.view_of(), true, .StrictPrefix, s.adapter_id, s.breakpoints.view_of())
     s.cached_units[0] = original
     if alt.matched_tokens < min_req {
         cache.radix.release_lease(move alt)
@@ -1911,7 +1936,7 @@ priv fn admit_prefix_cache(
             }
         }
     }
-    let lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, .StrictPrefix, s.adapter_id)
+    let lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, .StrictPrefix, s.adapter_id, s.breakpoints.view_of())
 
     let adopted_chunk_rows = 0u32
     if need_anchor {
@@ -2251,11 +2276,11 @@ priv fn waiter_may_admit(
 ) -> bool {
     if seq_backpressured(s) { return false }
     let n = s.all_tokens.len()
-    if n == 0u64 || n > capacity || s.max_new_tokens == 0u32 { return true }
+    if n == 0u64 || n > capacity { return true }
     let want = cache.blocks_for_tokens(n)
     let need_direct = want + reserved_blocks
     let avail = cache.radix.available_gpu_blocks_at_least(need_direct)
-    if avail >= need_direct { return true }
+    if avail >= need_direct || warm_prefix_ready(mut s, cache) { return true }
     if !cache.inflight_kv_offloads.is_empty() { return true }
     let min_needed = waiter_block_demand(mut s, running, cache) + reserved_blocks
     // When `avail < need_direct`, `available_gpu_blocks_at_least` already returned the exact total.
@@ -2298,6 +2323,7 @@ priv fn decoding(s: SeqState) -> bool {
 }
 
 priv fn can_advance(s: SeqState, capacity: u64) -> bool {
+    if s.max_new_tokens == 0 && s.num_computed.to_u64() == s.prompt_len { return false }
     if s.grammar.is_some() && s.sample_slot >= 0i32 { return false }
     s.pending_events.is_empty() && !s.pending_finish &&
     s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
@@ -2431,7 +2457,7 @@ priv fn prefill_budget(
         if share == 0u64 || next - first >= slots { break }
         if seq_backpressured(waiting[i]) { continue }
         let n = waiting[i].all_tokens.len()
-        if n == 0u64 || n > capacity || waiting[i].max_new_tokens == 0u32 { break }
+        if n == 0u64 || n > capacity { break }
         if waiting[i].images.is_empty() && waiting[i].generated_count == 0u32 {
             let cost = waiter_work(mut waiting[i], cache)
             if cost <= share && waiter_may_admit(mut waiting[i], running, cache, capacity, reserved) {
@@ -2568,6 +2594,13 @@ priv fn want_chunk_anchor(s: SeqState, cache: EngineCache, pos: u64, last: u64) 
     ).is_none()
 }
 
+// Offsets are ordered by the rendered prompt, not by the original message order.
+priv fn next_breakpoint(points: [u64], after: u64, prompt: u64) -> u64
+ensures { pos => pos == 0 || (after < pos && pos < prompt) } {
+    let i = std.slice.partition_point(points, { pos => pos <= after })
+    if i < points.len() && points[i] < prompt { points[i] } else { 0 }
+}
+
 priv fn plan_prefill_step_tokens(
     s: SeqState,
     start: u64,
@@ -2581,6 +2614,8 @@ ensures { take => take <= max_take && (max_take == 0 || take > 0) } {
     }
     let bs = cache.block_size.to_u64()
     let capped = std.num.min(max_take, s.prompt_len - start)
+    let target = next_breakpoint(s.breakpoints.view_of(), start, s.prompt_len)
+    if target > start { return std.num.min(capped, target - start) }
     let exact_fork = seq_exact_image_fork_target(s, cache)
     let policy_fork = if exact_fork.is_some() { Option<u64>.None } else { s.fork_capture_target }
     let best = cache.policy.plan_prefill_capture_target(
@@ -2713,8 +2748,12 @@ priv fn should_defer_for_inflight_leader(
         }
         let shared = common_prefix_len(mut running[i], mut cand, cache.image_token_id)
         let max_reusable = std.num.min(shared, cand.prompt_len - 1u64)
+        let explicit = next_breakpoint(running[i].breakpoints.view_of(), a_comp, running[i].prompt_len)
+        if explicit > max_reusable { continue }
         let aligned_shared = core.align_down_block(max_reusable, bs)
-        let target = if cache.state_pool_ok {
+        let target = if explicit > 0 {
+            explicit
+        } else if cache.state_pool_ok {
             exact_image_fork_target(running[i], aligned_shared, max_reusable, bs, false)
         } else {
             aligned_shared
@@ -2922,6 +2961,26 @@ priv fn seed_admitted_penalties(
     }
 }
 
+// A prefill-only hit needs neither a sampling tail nor a restore into a GPU lane.
+priv fn warm_prefix_ready(mut s: SeqState, cache: EngineCache) -> bool {
+    if s.max_new_tokens != 0 || !cache.prefix_enabled || s.media_pending || s.pending_error.is_some() { return false }
+    seq_sync_units(mut s, cache.image_token_id)
+    let units = s.cached_units.view_of()
+    let need_anchor = cache.policy.needs_state_anchor()
+    cache.radix.peek_matched_tokens(units, need_anchor, .ExactAllowed, s.adapter_id) == s.prompt_len ||
+        (need_anchor && cache.radix.probe_chunk_start_branch(units, s.prompt_len, 0, s.adapter_id, .ExactAllowed).matched_tokens == s.prompt_len)
+}
+
+priv fn finish_prefill(
+    move s: SeqState, mut cache: EngineCache, model: core.LoadedModel,
+) -> (Option<SeqState>, bool) needs { core.ModelRunner, Notifier }
+requires s.max_new_tokens == 0 && s.generated_count == 0 && !s.in_pending_ticket &&
+    (s.cached_tokens == s.prompt_len || s.num_computed.to_u64() == s.prompt_len) {
+    let ev = TokenEvent.Done { reason: .Length, completion_tokens: 0, cached_tokens: s.cached_tokens }
+    let commit = s.cached_tokens < s.prompt_len
+    seq_finish_or_queue(move s, .Some(move ev), commit, mut cache, model)
+}
+
 priv fn admit_waiting(
     mut waiting: Vec<SeqState>,
     mut running: Vec<SeqState>,
@@ -2965,15 +3024,11 @@ priv fn admit_waiting(
             )
             if delivered { sent = true }
             if move kept is .Some(rem) { running.push_linear(move rem) }
-        } else if s.max_new_tokens == 0u32 {
-            let ev = TokenEvent.Done {
-                reason: .Length,
-                completion_tokens: s.generated_count.to_u64(),
-                cached_tokens: s.cached_tokens,
-            }
-            let (kept, delivered) = seq_finish_or_queue(move s, Option<TokenEvent>.Some(move ev), false, mut cache, model)
+        } else if warm_prefix_ready(mut s, cache) {
+            s.cached_tokens = n
+            let (kept, delivered) = finish_prefill(move s, mut cache, model)
             if delivered { sent = true }
-            if move kept is .Some(rem) { running.push_linear(move rem) }
+            if move kept is .Some(k) { running.push_linear(move k) }
         } else if budget == 0u64 {
             if active_prefill {
                 let _ = should_defer_for_inflight_leader(mut s, mut running, mut cache, mut budget, capacity)
@@ -3198,6 +3253,11 @@ priv fn maybe_expand_grouped_prefill(
     }
 }
 
+priv fn should_sample(s: SeqState, end: u64) -> bool
+ensures { sample => !sample || (s.max_new_tokens > 0 && end >= s.prompt_len) } {
+    s.max_new_tokens > 0 && end >= s.all_tokens.len()
+}
+
 priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBatch, vocab_size: u32 = 0u32) {
     batch.clear()
     let max_blocks = 0u64
@@ -3207,7 +3267,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
         if running[i].step_tokens > 0u32 {
             max_blocks = std.num.max(max_blocks, running[i].effective_block_count())
             let end = running[i].num_computed.to_u64() + running[i].step_tokens.to_u64()
-            if end >= running[i].all_tokens.len() && running[i].grammar.is_some() {
+            if should_sample(running[i], end) && running[i].grammar.is_some() {
                 any_masked = true
                 if eff_vocab == 0u32 {
                     if running[i].grammar is .Some(m) {
@@ -3234,7 +3294,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
         if s.step_tokens == 0u32 { continue }
         let start = s.num_computed.to_u64()
         let end = start + s.step_tokens.to_u64()
-        let will_sample = end >= s.all_tokens.len()
+        let will_sample = should_sample(s, end)
 
         let seq_has_mask = false
         if will_sample && mask_words > 0u32 && s.grammar.is_some() {
@@ -3382,6 +3442,9 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache, required_anchor
     let aligned_comp = core.align_down_block(comp, bs)
 
     if comp <= s.prompt_len && s.generated_count == 0u32 {
+        let explicit = next_breakpoint(s.breakpoints.view_of(), prev_comp, s.prompt_len)
+        if explicit > comp { return (0, false, false) }
+        if explicit == comp && comp > published { return (comp, need_anchor, true) }
         let exact_fork = seq_exact_image_fork_target(s, cache)
         let hint = cache.policy.plan_prefill_capture_target(
             prev_comp, s.prompt_len, s.cached_tokens, comp - prev_comp, s.prefix_hints.view_of(), .None,
@@ -4018,6 +4081,14 @@ priv fn retire(
                 mut cache,
                 model,
             )
+            if delivered { sent = true }
+            if move kept is .Some(k) { running.push_linear(move k) }
+            return
+        }
+
+        // num_computed advances at submit. Only a successful collect makes the final KV reusable.
+        if s.max_new_tokens == 0 && !submitted_cur && s.num_computed.to_u64() == s.prompt_len {
+            let (kept, delivered) = finish_prefill(move s, mut cache, model)
             if delivered { sent = true }
             if move kept is .Some(k) { running.push_linear(move k) }
             return
@@ -4730,7 +4801,8 @@ priv fn try_run_grouped_prefill(
     let s = running[0]
     let start = s.num_computed.to_u64()
     let total_prompt = s.prompt_len
-    if s.adapter_id != 0u32 || !s.images.is_empty() || s.grammar.is_some() || s.generated_count > 0u32 ||
+    if s.adapter_id != 0 || s.max_new_tokens == 0 || next_breakpoint(s.breakpoints.view_of(), start, total_prompt) > 0 ||
+        !s.images.is_empty() || s.grammar.is_some() || s.generated_count > 0u32 ||
         s.all_tokens.len() != total_prompt || !can_advance(s, capacity) || s.sample_slot >= 0i32 ||
         s.step_tokens == 0u32 || s.fork_capture_target.is_some() || total_prompt > capacity || start >= total_prompt {
         return .Skipped

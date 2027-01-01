@@ -566,6 +566,7 @@ priv fn parse_message_reasoning_value(field_opt: Option<std.json.Cursor>) -> str
 priv fn parse_message_content_value(
     content_opt: Option<std.json.Cursor>,
     mut urls: Vec<str>,
+    mut break_after: Vec<u64>,
 ) -> Vec<tokenizer.ContentPart> fails { std.json.Bad, Error } {
     let parts: Vec<tokenizer.ContentPart> = []
     let .Some(content) = content_opt else { return parts }
@@ -592,6 +593,7 @@ priv fn parse_message_content_value(
         let part_raw = part.raw()?
         let part_type: Option<JsonSpan> = .None
         let part_text: Option<JsonSpan> = .None
+        let explicit = false
         let part_image_url: Option<JsonSpan> = .None
         let pobj = part
         while pobj.next_field()? is .Some(pf) {
@@ -602,10 +604,17 @@ priv fn parse_message_content_value(
             match key {
                 "type" => keep_first_span(mut part_type, sp)
                 "text" => keep_first_span(mut part_text, sp)
+                "prompt_cache_breakpoint" => {
+                    if explicit || pf.value.field("mode")?.as_str()? != "explicit" {
+                        fail Error.BadRequest { msg: "expected a single explicit prompt_cache_breakpoint" }
+                    }
+                    explicit = true
+                }
                 "image_url" => keep_first_span(mut part_image_url, sp)
                 _ => ()
             }
         }
+        let idx = parts.len()
         let tc = require_span_cursor(part_raw, part_type, "type")?
         match tc.as_str()? {
             "text" => {
@@ -621,6 +630,10 @@ priv fn parse_message_content_value(
                 parts.push(tokenizer.ContentPart.Image)
             }
             _ => fail Error.BadRequest { msg: "expected a text or image_url content part" }
+        }
+        if explicit {
+            if parts.len() == idx { fail Error.BadRequest { msg: "empty text cannot carry a breakpoint" } }
+            break_after.push(idx)
         }
     }
     parts
@@ -678,7 +691,8 @@ priv fn parse_chat_messages(
                 msg: "unsupported message role '$role'; expected system, developer, user, assistant, or tool",
             }
         }
-        let parts = parse_message_content_value(span_cursor(item_raw, content_sp), mut image_urls)?
+        let break_after: Vec<u64> = []
+        let parts = parse_message_content_value(span_cursor(item_raw, content_sp), mut image_urls, mut break_after)?
         let reasoning_span = if reasoning_content_sp.is_some() { reasoning_content_sp } else { reasoning_sp }
         let reasoning = parse_message_reasoning_value(span_cursor(item_raw, reasoning_span))?
         let tool_calls = parse_message_tool_calls_value(span_cursor(item_raw, tool_calls_sp), role)?
@@ -707,7 +721,7 @@ priv fn parse_chat_messages(
         if role == "tool" || !tool_calls.is_empty() {
             has_tool_history = true
         }
-        part_messages.push(tokenizer.PartMessage { role, parts, reasoning, tool_calls, tool_call_id })
+        part_messages.push(tokenizer.PartMessage { role, parts, break_after, reasoning, tool_calls, tool_call_id })
     }
     if part_messages.is_empty() {
         fail Error.BadRequest { msg: "'messages' must be a non-empty array" }
