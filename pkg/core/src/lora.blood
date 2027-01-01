@@ -266,8 +266,7 @@ priv fn load_lora_modules(handle: u64, meta: ModelMeta) needs { QwenLoader, std.
 pub fn ModelMeta.validate_lora(meta: ModelMeta, request: LoadRequest) fails { EngineError } {
     if meta.lora_modules.is_empty() { return }
     validate_lora_modules(meta.lora_modules.view_of())?
-    if meta.vision.is_none() || meta.qwen4.is_some() ||
-        !(parse_quantization_config(meta.quantization_config)? is .None) ||
+    if !meta.resolve_arch_spec()?.supports_lora ||
         request.prefill != .Native || request.offload != .Fixed(0u32) {
         fail EngineError.InvalidConfig { msg: "--lora-modules requires unquantized Qwen3-VL (BF16 or --fp8) with no offload" }
     }

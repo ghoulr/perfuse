@@ -403,10 +403,6 @@ priv fn estimate_qwen4_target_weight_bytes(
     total
 }
 
-priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
-    parse_quantization_config(raw)? is .Exl3
-}
-
 priv fn load_indexed_weights(
     handle: u64,
     dir: str,
@@ -684,7 +680,7 @@ priv fn load_draft_dir(
         load_weights_dir(handle, dir, .DFlash2)?
         return (qwen_speculation(false, df_cfg.block_size - 1u32, mtp_config), "spec=dflash2(block=${df_cfg.block_size})")
     }
-    if target.vision.is_none() || target.qwen4.is_some() {
+    if !qwen3_vl(target) {
         fail EngineError.InvalidConfig { msg: "EAGLE3 requires a Qwen3-VL target" }
     }
     let vocab = eagle_vocab(text, target.config)?

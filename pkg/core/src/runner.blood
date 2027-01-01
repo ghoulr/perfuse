@@ -295,6 +295,11 @@ pub service ModelRunner {
         fail EngineError.InvalidConfig { msg: "this backend does not support image input" }
     }
     fn image_ready(_handle: u64, _id: u64) -> bool fails { EngineError } { true }
+    fn wait_image(handle: u64, id: u64) fails { EngineError } {
+        if !ModelRunner.image_ready(handle, id)? {
+            fail EngineError.Backend { msg: "backend cannot wait for an image" }
+        }
+    }
     fn release_image(_handle: u64, _id: u64) {}
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
     fn collect_embedding(_handle: u64, _slot: u32, mut _out: [f32]) fails { EngineError } {
@@ -539,6 +544,9 @@ pub fn LoadedModel.submit_step(
     m: LoadedModel,
     batch: StepBatch,
 ) -> StepTicket needs { ModelRunner } fails { EngineError } {
+    if batch.embedding_dim != 0u32 {
+        fail EngineError.InvalidConfig { msg: "pooling requires an embedding ticket" }
+    }
     let num_seqs = if batch.query_starts.is_empty() { 0u64 } else { batch.query_starts.len() - 1u64 }
     if !batch.adapter_ids.is_empty() && batch.adapter_ids.len() != num_seqs {
         fail EngineError.InvalidConfig {

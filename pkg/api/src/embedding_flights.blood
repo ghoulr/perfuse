@@ -1,0 +1,189 @@
+namespace api
+
+priv const EMBED_ROUTE: u32 = 11u32
+
+priv struct EmbeddingRoute {
+    model_id: str
+    image_input: Option<ImageInput>
+    max_seq_len: u32
+    vocab_size: u32
+}
+
+priv struct EmbeddingCodec {
+    route: EmbeddingRoute
+    tok: tokenizer.Tokenizer
+}
+
+/// The worker only receives the codec. Both loaded models stay on the GPU owner.
+pub linear struct EmbeddingEndpoint {
+    priv model: core.LoadedModel
+    priv codec: EmbeddingCodec
+}
+
+pub fn EmbeddingEndpoint.new(
+    move model: core.LoadedModel, move tok: tokenizer.Tokenizer, model_id: str, image_limit: core.ImageLimit,
+) -> EmbeddingEndpoint needs { core.ModelRunner } fails { core.EngineError } {
+    errdefer core.LoadedModel.close(move model)
+    core.validate_pooling_model(model.meta)?
+    if model_id.trim().is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "empty embedding model id" }
+    }
+    let image_input = if model.supports_images() && model.meta.vision is .Some(v) {
+        Option<ImageInput>.Some(ImageInput { token: v.image_token_id, limit: image_limit })
+    } else { Option<ImageInput>.None }
+    let cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
+    let route = EmbeddingRoute {
+        model_id: model_id.clone(), image_input,
+        max_seq_len: std.num.min(cap, model.meta.config.max_seq_len.to_u64()).to_u32(),
+        vocab_size: model.meta.config.vocab_size,
+    }
+    EmbeddingEndpoint { model: move model, codec: EmbeddingCodec { route, tok: move tok } }
+}
+
+pub fn close_embedding_endpoint(move endpoint: Option<EmbeddingEndpoint>) needs { core.ModelRunner } {
+    if move endpoint is .Some(e) {
+        let EmbeddingEndpoint { model, .. } = move e
+        core.LoadedModel.close(move model)
+    }
+}
+
+priv struct EmbeddingOutput {
+    model_id: str
+    prompt_tokens: u64
+    encoding: EmbeddingEncodingFormat
+}
+
+priv linear struct EmbeddingFlight {
+    meta: http.RequestMeta
+    output: EmbeddingOutput
+    job: http.OffloadJob<http.Outcome>
+    rx: std.sync.Channel<Result<Vec<Vec<f32>>, core.EngineError>>
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn detach_embedding(move f: EmbeddingFlight) -> http.OffloadJob<http.Outcome> {
+    let EmbeddingFlight { job, rx, cancel, .. } = move f
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Channel.close(rx)
+    std.sync.Channel.release(move rx)
+    move job
+}
+
+priv fn take_embedding(
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, id: u64,
+) -> Option<EmbeddingFlight> {
+    std.sync.Shared.with_mutex(flights, { mut s =>
+        let _ = s.pending_cpu.remove(id)
+        for i in 0u64..s.embeddings.len() {
+            if s.embeddings[i].meta.request_id == id { return (try s.embeddings.swap_remove(i)).ok() }
+        }
+        Option<EmbeddingFlight>.None
+    })
+}
+
+priv fn embedding_reply(
+    f: EmbeddingOutput, move result: Result<Vec<Vec<f32>>, core.EngineError>,
+) -> http.Response {
+    match move result {
+        .Err(.InvalidConfig { msg }) => error_reply(Error.BadRequest { msg })
+        .Err(err) => error_reply(Error.Internal { msg: "$err" })
+        .Ok(rows) => match (try encode_embeddings_response_json(f.model_id, rows.view_of(), f.prompt_tokens, f.encoding)) {
+            .Ok(body) => json_reply(200u16, move body)
+            .Err(err) => error_reply(err)
+        }
+    }
+}
+
+/// Move the existing admission and offload job back to a CPU worker. Large
+/// float arrays must not stall the reactor or hold the flights lock while encoding.
+priv fn poll_embeddings(
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, work_ch: std.sync.Channel<LlmWork>,
+) {
+    let ready = Vec.new_linear<(EmbeddingFlight, Result<Vec<Vec<f32>>, core.EngineError>)>()
+    std.sync.Shared.with_mutex(flights, { mut s =>
+        let i = 0u64
+        while i < s.embeddings.len() {
+            let next = s.embeddings[i].rx.try_recv()
+            if next is .Err(.Empty) { i += 1; continue }
+            let result = match move next {
+                .Err(_) => Result<Vec<Vec<f32>>, core.EngineError>.Err(core.EngineError.Backend { msg: "embedding engine stopped" })
+                .Ok(r) => move r
+            }
+            let .Ok(f) = try s.embeddings.swap_remove(i) else { assert false; break }
+            let _ = s.pending_cpu.insert(f.meta.request_id)
+            ready.push_linear((move f, move result))
+        }
+    })
+    for pair in move ready {
+        let (f, result) = move pair
+        let meta = f.meta
+        let payload = LlmPayload.Encode(f.output.clone(), move result)
+        let job = detach_embedding(move f)
+        let (back, err) = match work_ch.try_send(LlmWork { job: move job, meta, payload: move payload }) {
+            .Ok(()) => continue
+            .Err(.Full { item }) => (move item, Error.TooManyRequests { msg: "inference queue is full" })
+            .Err(.Closed { item }) => (move item, Error.Internal { msg: "inference workers stopped" })
+        }
+        let LlmWork { job: failed, .. } = move back
+        finish_cpu(flights, meta.request_id, move failed, error_reply(err))
+    }
+}
+
+priv fn submit_embedding(
+    body: [u8], cfg: LlmPreprocConfig, meta: http.RequestMeta, move job: http.OffloadJob<http.Outcome>,
+    tx: std.sync.Sink<engine.Command>, flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+) needs { std.sys.Fs } {
+    let id = meta.request_id
+    let prepared = try {
+        let .Some(codec) = cfg.embedding else { fail Error.NotFound { msg: "embeddings unavailable" } }
+        let req = parse_embedding_request(body)?
+        if req.model != codec.route.model_id {
+            fail Error.NotFound { msg: "embedding model '${req.model}' not found" }
+        }
+        let dims = req.dimensions
+        let encoding = req.encoding_format
+        let model_id = req.model.clone()
+        let items = provide { tokenizer.Encoding.Bpe(codec.tok) } {
+            prepare_embedding_items(move req, cfg.image_dir, codec.route.image_input, codec.route.max_seq_len, codec.route.vocab_size)?
+        }
+        (move items, dims, encoding, model_id)
+    } catch {
+        err => {
+            finish_cpu(flights, id, move job, error_reply(err))
+            return
+        }
+    }
+    let (items, dims, encoding, model_id) = move prepared
+    let prompt_tokens = 0u64
+    for item in items { prompt_tokens += item.ids.len() }
+    let rx = std.sync.Channel.new<Result<Vec<Vec<f32>>, core.EngineError>>(1)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let command = engine.Command.embed(move items, dims, cancel.share(), rx.sink())
+    let slot = Option<EmbeddingFlight>.Some(EmbeddingFlight {
+        meta, output: EmbeddingOutput { model_id, prompt_tokens, encoding },
+        job: move job, rx: move rx, cancel: move cancel,
+    })
+    std.sync.Shared.with_mutex(flights, { mut s =>
+        if s.pending_cpu.remove(id) {
+            if move std.mem.replace(mut slot, Option<EmbeddingFlight>.None) is .Some(f) {
+                s.embeddings.push_linear(move f)
+            }
+        }
+    })
+    if move slot is .Some(f) {
+        detach_embedding(move f).cancel()
+        engine.Command.drop_unused(move command)
+        return
+    }
+    let (item, err) = match tx.try_send(move command) {
+        .Ok(()) => return
+        .Err(.Full { item }) => (move item, Error.TooManyRequests { msg: "inference queue is full" })
+        .Err(.Closed { item }) => (move item, Error.Internal { msg: "inference engine stopped" })
+    }
+    let detached = take_embedding(flights, id)
+    engine.Command.drop_unused(move item)
+    if move detached is .Some(f) {
+        let _ = detach_embedding(move f).complete(http.Outcome.Reply(error_reply(err)))
+    }
+}

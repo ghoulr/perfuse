@@ -284,7 +284,16 @@ struct Model {
     template<class T, class R>
     void save(cudaStream_t stream, const R* hidden, int rows, int width, int layer, int layers) {
         int part = layer == 2 ? 0 : layer == layers/2 ? 1 : layer == layers-3 ? 2 : -1;
-        if (part >= 0) save_hidden<<<rows, 256, 0, stream>>>(hidden, features.as<T>(), width, part);
+        if (part < 0) return;
+#ifdef PERFUSE_SM89
+        // Draft widths are multiples of 256 up to 8192, so one 16-byte copy per thread fits.
+        if (width > 256 && std::is_same_v<T, R>) {
+            save_hidden<<<rows, width/8, 0, stream>>>(reinterpret_cast<const uint4*>(hidden),
+                                                     features.as<uint4>(), width/8, part);
+            return;
+        }
+#endif
+        save_hidden<<<rows, 256, 0, stream>>>(hidden, features.as<T>(), width, part);
     }
 
     void load_mapping(const uint8_t* data, int target) {

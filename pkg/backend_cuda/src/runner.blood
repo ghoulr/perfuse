@@ -73,6 +73,7 @@ shareable extern service CudaFfi {
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
     fn encode_image(handle: u64, data: [u8], rows: u32, cols: u32, adapter_id: u32, mut out_id: u64) -> i32 = "perfuse_cuda_encode_image"
     fn image_ready(handle: u64, id: u64) -> i32 = "perfuse_cuda_image_ready"
+    fn wait_image(handle: u64, id: u64) -> i32 = "perfuse_cuda_wait_image"
     fn release_image(handle: u64, id: u64) = "perfuse_cuda_release_image"
     fn load_weight(
         handle: u64,
@@ -347,7 +348,7 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         let max_sequences = 0u32
         check_cuda_config(CudaFfi.configure_eagle_rounds(handle, mut max_sequences))?
         core.Speculation {
-            max_drafts: 2u32, max_sequences, ragged_verify_budget: 32u32, supports_adapters: true,
+            max_drafts: 3u32, max_sequences, ragged_verify_budget: 32u32, supports_adapters: true,
             inline_greedy: true, external_proposals: true,
         }
     }
@@ -447,6 +448,10 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn image_ready(handle: u64, id: u64) -> bool fails { core.EngineError } {
         cuda_status(CudaFfi.image_ready(handle, id))? != 0i32
+    }
+
+    fn wait_image(handle: u64, id: u64) fails { core.EngineError } {
+        check_cuda(CudaFfi.wait_image(handle, id))?
     }
 
     fn release_image(handle: u64, id: u64) { CudaFfi.release_image(handle, id) }

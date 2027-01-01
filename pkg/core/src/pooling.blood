@@ -1,55 +1,223 @@
 namespace core
 
-/// One pooling request owns the model's scratch KV pages until collection.
-/// Only the final prefill chunk returns a vector. No token is sampled.
-pub fn LoadedModel.embed(
+pub struct PoolingItem {
+    pub ids: Vec<u32>
+    pub images: Vec<Image>
+}
+
+priv linear struct PoolingTicket {
+    owner: u64
+    slot: u32
+    count: u64
+}
+
+priv fn LoadedModel.submit_pooling(
+    m: LoadedModel, mut batch: StepBatch, dimensions: u32,
+) -> PoolingTicket needs { ModelRunner } fails { EngineError } {
+    batch.embedding_dim = dimensions
+    let slot = ModelRunner.submit_step(m.handle, batch)?
+    PoolingTicket { owner: m.handle, slot, count: batch.context_lens.len() * dimensions.to_u64() }
+}
+
+priv fn PoolingTicket.collect(move ticket: PoolingTicket) -> Vec<f32> needs { ModelRunner } fails { EngineError } {
+    let PoolingTicket { owner, slot, count } = move ticket
+    let out = Vec.filled(count, 0.0f32)
+    ModelRunner.collect_embedding(owner, slot, mut out.items.slice_mut(0, count))?
+    out
+}
+
+priv fn LoadedModel.pooling_budget(m: LoadedModel) -> u32 {
+    if m.meta.max_batched_tokens > 0u32 { m.meta.max_batched_tokens } else { 1024u32 }
+}
+
+priv fn pooling_pages(end: u32, block_size: u32) -> u32 {
+    (end - 1u32) / block_size + 1u32
+}
+
+priv fn LoadedModel.validate_pooling(
     m: LoadedModel, ids: [u32], images: [Image], dimensions: u32,
-) -> Vec<f32> needs { ModelRunner } fails { EngineError } {
+) fails { EngineError } {
     if ids.is_empty() || ids.len() > m.meta.config.max_seq_len.to_u64() ||
         ids.len() > m.num_kv_blocks.to_u64() * m.block_size.to_u64() ||
         dimensions == 0 || dimensions > m.meta.config.hidden_size {
         fail EngineError.InvalidConfig { msg: "invalid embedding input size or dimensions" }
     }
+    let end = 0u64
+    for image in images {
+        let start = image.start.to_u64()
+        let size = image.rows.to_u64() * image.cols.to_u64()
+        if start < end || size == 0u64 || start + size > ids.len() {
+            fail EngineError.InvalidConfig { msg: "invalid embedding image span" }
+        }
+        end = start + size
+    }
+}
+
+/// Each sequence starts at a page boundary, even when the previous one ended mid-page.
+priv fn StepBatch.add_pooling_query(
+    mut batch: StepBatch, ids: [u32], start: u32, end: u32, first_block: u32, block_size: u32,
+) {
+    if batch.query_starts.is_empty() { batch.query_starts.push(0u32) }
+    batch.work.add(false, start.to_u64(), (end - start).to_u64())
+    for i in start..end {
+        batch.token_ids.push(ids[i.to_u64()])
+        batch.positions.push(i)
+        batch.slot_mapping.push((first_block * block_size + i).to_i32())
+    }
+    batch.query_starts.push(batch.token_ids.len().to_u32())
+    batch.context_lens.push(end)
+    let blocks = pooling_pages(end, block_size)
+    for b in 0u32..batch.max_blocks_per_seq {
+        batch.block_tables.push(if b < blocks { (first_block + b).to_i32() } else { -1i32 })
+    }
+}
+
+/// Pack complete inputs into one prefill. Only the encoder's last lease may
+/// still be pending at submit. All leases stay live through result collection.
+priv fn LoadedModel.pool_group(
+    m: LoadedModel, items: [PoolingItem], stride: u32, dimensions: u32,
+) -> Vec<f32> needs { ModelRunner } fails { EngineError } {
     let leases: Vec<VisionLease> = []
     defer m.release_images(move leases)
-    let refs: Vec<VisionRef> = []
     let batch = StepBatch.new()
-    let chunk = if m.meta.max_batched_tokens > 0u32 { m.meta.max_batched_tokens } else { 1024u32 }
-    let start = 0u32
-    let total = ids.len().to_u32()
-    loop {
-        batch.clear()
-        let end = start + std.num.min(total - start, chunk)
-        // Only one encoding can be outstanding. Submit a slice of the first
-        // image before starting another one, including for adjacent images.
-        if refs.len() < images.len() && images[refs.len()].start < end {
-            let lease = m.encode_image(images[refs.len()])?
-            refs.push(lease.to_ref())
+    batch.max_blocks_per_seq = stride
+    let first = 0u32
+    for item in items {
+        let end = item.ids.len().to_u32()
+        batch.add_pooling_query(item.ids.view_of(), 0u32, end, first, m.block_size)
+        first += pooling_pages(end, m.block_size)
+        if !item.images.is_empty() {
+            if !leases.is_empty() { ModelRunner.wait_image(m.handle, leases[leases.len() - 1u64].id)? }
+            let lease = m.encode_image(item.images[0])?
+            batch.attach_vision_refs([lease.to_ref()], 0u32, 0u32, end)
             leases.push(move lease)
-            if refs.len() < images.len() { end = std.num.min(end, images[refs.len()].start) }
         }
-        batch.work.add(false, start.to_u64(), (end - start).to_u64())
-        batch.query_starts.push(0u32)
-        batch.query_starts.push(end - start)
-        batch.context_lens.push(end)
-        for i in start..end {
-            batch.token_ids.push(ids[i.to_u64()])
-            batch.positions.push(i)
-            batch.slot_mapping.push(i.to_i32())
+    }
+    let ticket = m.submit_pooling(mut batch, dimensions)?
+    PoolingTicket.collect(move ticket)?
+}
+
+/// Only the unfinished row owns scratch pages between turns. Completed image
+/// grids remain in refs for MRoPE after their feature leases are released.
+pub linear struct PoolingCursor {
+    priv start: u32 = 0
+    priv refs: Vec<VisionRef> = []
+    priv leases: Vec<VisionLease> = Vec.new_linear<VisionLease>()
+}
+
+pub fn PoolingCursor.new() -> PoolingCursor { PoolingCursor {} }
+
+pub fn PoolingCursor.pending(c: PoolingCursor) -> bool { c.start != 0 }
+
+pub fn PoolingCursor.close(move c: PoolingCursor) needs { ModelRunner } {
+    let PoolingCursor { leases, .. } = move c
+    std.Vec.drain_with(move leases, { move lease =>
+        let VisionLease { owner, id, .. } = move lease
+        ModelRunner.release_image(owner, id)
+    })
+}
+
+priv fn LoadedModel.pool_piece(
+    m: LoadedModel, mut c: PoolingCursor, ids: [u32], images: [Image], dimensions: u32,
+) -> Option<Vec<f32>> needs { ModelRunner } fails { EngineError } {
+    let start = c.start
+    if start == 0 { m.validate_pooling(ids, images, dimensions)? }
+    let total = ids.len().to_u32()
+    let end = start + std.num.min(total - start, m.pooling_budget())
+    // At most one new encoding can be pending at submission.
+    if c.refs.len() < images.len() && images[c.refs.len()].start < end {
+        let lease = m.encode_image(images[c.refs.len()])?
+        c.refs.push(lease.to_ref())
+        c.leases.push_linear(move lease)
+        if c.refs.len() < images.len() { end = std.num.min(end, images[c.refs.len()].start) }
+    }
+    let batch = StepBatch.new()
+    batch.max_blocks_per_seq = pooling_pages(end, m.block_size)
+    batch.add_pooling_query(ids, start, end, 0u32, m.block_size)
+    batch.attach_vision_refs(c.refs.view_of(), 0u32, start, end)
+    if end == total {
+        let ticket = m.submit_pooling(mut batch, dimensions)?
+        let row = PoolingTicket.collect(move ticket)?
+        PoolingCursor.close(std.mem.replace(mut c, PoolingCursor.new()))
+        return .Some(move row)
+    }
+    let ticket = m.submit_step(batch)?
+    let empty: Vec<u32> = []
+    let _ = m.collect_step(move ticket, mut empty.items.slice_mut(0, 0))?
+    let active = std.mem.replace(mut c.leases, Vec.new_linear<VisionLease>())
+    std.Vec.drain_with(move active, { move lease =>
+        if end >= lease.start + lease.rows * lease.cols {
+            m.release_image_id(lease.into_id())
+        } else {
+            c.leases.push_linear(move lease)
         }
-        batch.max_blocks_per_seq = (end - 1u32) / m.block_size + 1u32
-        for i in 0u32..batch.max_blocks_per_seq { batch.block_tables.push(i.to_i32()) }
-        batch.attach_vision_refs(refs.view_of(), 0u32, start, end)
-        if end == total {
-            batch.embedding_dim = dimensions
-            let vec = Vec.filled(dimensions.to_u64(), 0.0f32)
-            let StepTicket { slot, .. } = m.submit_step(batch)?
-            ModelRunner.collect_embedding(m.handle, slot, mut vec.items.slice_mut(0, vec.len()))?
-            return vec
+    })
+    c.start = end
+    .None
+}
+
+/// Submit and retire at most one prefill. An unfinished row must resume on
+/// the same model before another request can use its scratch pages.
+pub fn LoadedModel.embed_turn(
+    m: LoadedModel, mut c: PoolingCursor, items: [PoolingItem], dimensions: u32,
+    max_concurrent: u32, mut result: Vec<Vec<f32>>,
+) needs { ModelRunner } fails { EngineError } {
+    let start = result.len()
+    if start >= items.len() || max_concurrent == 0 {
+        fail EngineError.InvalidConfig { msg: "empty pooling batch" }
+    }
+    let budget = m.pooling_budget().to_u64()
+    let limit = m.working_pool_info().max_graph_batch
+    let cap = if limit == 0 { max_concurrent } else { std.num.min(limit, max_concurrent) }
+    let end = start
+    let tokens = 0u64
+    let blocks = 0u32
+    let stride = 0u32
+    while end < items.len() && end - start < cap.to_u64() {
+        let item = items[end]
+        if item.images.len() > 1u64 || item.ids.len() > budget - tokens { break }
+        m.validate_pooling(item.ids.view_of(), item.images.view_of(), dimensions)?
+        let pages = pooling_pages(item.ids.len().to_u32(), m.block_size)
+        if pages > m.num_kv_blocks - blocks { break }
+        stride = std.num.max(stride, pages)
+        blocks += pages
+        tokens += item.ids.len()
+        end += 1u64
+    }
+    if end == start {
+        let item = items[start]
+        if m.pool_piece(mut c, item.ids.view_of(), item.images.view_of(), dimensions)? is .Some(row) {
+            result.push(move row)
         }
-        let ticket = m.submit_step(batch)?
-        let empty: Vec<u32> = []
-        let _ = m.collect_step(move ticket, mut empty.items.slice_mut(0, 0))?
-        start = end
+        return
+    }
+    let out = m.pool_group(items[start..end], stride, dimensions)?
+    if end - start == 1u64 {
+        result.push(move out)
+    } else {
+        let dim = dimensions.to_u64()
+        for row in 0u64..end - start { result.push(out.slice(row * dim, (row + 1u64) * dim)) }
+    }
+}
+
+pub fn LoadedModel.embed_batch(
+    m: LoadedModel, items: [PoolingItem], dimensions: u32, max_concurrent: u32 = std.u32.MAX,
+) -> Vec<Vec<f32>> needs { ModelRunner } fails { EngineError } {
+    let cursor = PoolingCursor.new()
+    defer PoolingCursor.close(move cursor)
+    let result: Vec<Vec<f32>> = Vec.with_capacity(items.len())
+    while result.len() < items.len() {
+        m.embed_turn(mut cursor, items, dimensions, max_concurrent, mut result)?
+    }
+    result
+}
+
+pub fn LoadedModel.embed(
+    m: LoadedModel, ids: [u32], images: [Image], dimensions: u32,
+) -> Vec<f32> needs { ModelRunner } fails { EngineError } {
+    let cursor = PoolingCursor.new()
+    defer PoolingCursor.close(move cursor)
+    loop {
+        if m.pool_piece(mut cursor, ids, images, dimensions)? is .Some(row) { return move row }
     }
 }

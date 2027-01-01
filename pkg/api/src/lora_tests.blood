@@ -73,3 +73,16 @@ test "LoRA loading requires dense Qwen3-VL (BF16 or FP8) and allows EAGLE3 dir w
     probe.vision = .None
     assert (try probe.validate_lora(request)) is .Err(.InvalidConfig { .. })
 }
+
+@tag("architecture")
+test "an embedding endpoint has an independent identity from generation adapters and audio" {
+    let modules = [core.LoraModule { name: "writer", path: "/models/adapter" }]
+    assert parse_named_path("embed=/models/a=b", "--embedding-model")? == ("embed", "/models/a=b")
+    for invalid in ["bare", "=dir", "embed=", " =dir"] {
+        assert (try parse_named_path(invalid, "--embedding-model")) is .Err(.InvalidConfig { .. })
+    }
+    for name in ["base", "writer", "file", "live"] {
+        assert (try extract_lora_names(modules, "base", true, "file", "live", name)) is .Err(.InvalidConfig { .. })
+    }
+    assert extract_lora_names(modules, "base", true, "file", "live", "embed")? == ["writer"]
+}

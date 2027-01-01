@@ -202,6 +202,8 @@ int32_t perfuse_cuda_can_encode_image(uint64_t handle);
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
                                   uint32_t rows, uint32_t cols, uint32_t adapter_id, uint64_t* out_id);
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id);
+// Claim a pending image before queuing another for the same prefill.
+int32_t perfuse_cuda_wait_image(uint64_t handle, uint64_t id);
 void perfuse_cuda_release_image(uint64_t handle, uint64_t id);
 
 int32_t perfuse_cuda_load_lora(uint64_t handle, uint32_t id, const uint8_t* name, size_t name_len,
@@ -314,6 +316,7 @@ int32_t perfuse_cuda_submit_batch(
     uint32_t* out_slot
 );
 
+// Row-major output, count = context_lens_len * embedding_dim.
 int32_t perfuse_cuda_collect_embedding(uint64_t handle, uint32_t slot, float* out, size_t count);
 int32_t perfuse_cuda_collect_step(
     uint64_t handle,

@@ -247,6 +247,7 @@ add_perfuse_cuda_so_test(state_cache
 add_perfuse_cuda_so_test(xasr perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(concurrent ../../../tests/cuda_synthetic_qwen4.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(prefix perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(pooling perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(grouped_prefill ../../../tests/cuda_synthetic_qwen4.cuh qwen4_grouped_prefill.cuh qwen4_offload.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 
 set(DFLASH2_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_dflash2.cu")

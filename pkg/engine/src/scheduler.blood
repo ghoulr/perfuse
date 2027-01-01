@@ -1466,9 +1466,10 @@ priv fn enqueue(move request: Request, mut waiting: Vec<SeqState>, mut seq_id: u
 }
 
 priv fn drain_new_requests(
-    cmd_rx: std.sync.Channel<Request>,
+    cmd_rx: std.sync.Channel<Command>,
     mut waiting: Vec<SeqState>,
     mut next_seq_id: u64,
+    mut pooling: PoolQueue,
     block_wait: bool,
 ) -> bool needs { Notifier } {
     if block_wait {
@@ -1477,13 +1478,13 @@ priv fn drain_new_requests(
         } catch {
             std.sync.ChannelClosed { .. } => return false
         }
-        enqueue(move req, mut waiting, mut next_seq_id)
+        dispatch(move req, mut waiting, mut next_seq_id, mut pooling)
     }
     // Probe once past the snapshot for channel closure. Continuous producers
     // must yield to GPU retirement even when every freed slot is refilled.
     for _ in 0..=cmd_rx.len() {
         match cmd_rx.try_recv() {
-            .Ok(req) => enqueue(move req, mut waiting, mut next_seq_id)
+            .Ok(req) => dispatch(move req, mut waiting, mut next_seq_id, mut pooling)
             .Err(.Empty) => break
             .Err(.Closed) => return false
         }
@@ -4939,6 +4940,14 @@ priv fn step_once(
             }
             let f2 = flush_running_pending(mut running, mut cache, model)
             flushed = flushed || f2
+            // Collection can outlast an image encode. Wake the caller and poll
+            // vision and ingress again before committing to a blocking round.
+            if drained_woke && work.vision_active && !work.speech && !cache.policy.needs_state_anchor() {
+                if Notifier.trace_plans() {
+                    Notifier.log_timing("perfuse: replan reason=vision waiting=${waiting.len()} drain_us=${elapsed_ns(switch_start, Notifier.schedule_now_ns()) / 1000u64}")
+                }
+                return true
+            }
             // Wake HTTP reactor immediately so the first prefill token flushes while GPU runs round 1.
             if drained_woke || flushed { Notifier.wake() }
         }
@@ -5173,14 +5182,14 @@ pub fn PreparedEngine.close(move p: PreparedEngine) needs { core.ModelRunner } {
 /// (GPU L1 + Host Pinned L2), and general speculative decoding until `cmd_rx` closes.
 pub fn run_engine_actor(
     move model: core.LoadedModel,
-    move cmd_rx: std.sync.Channel<Request>,
+    move cmd_rx: std.sync.Channel<Command>,
     config: Config,
 ) needs { core.ModelRunner, Notifier } {
     let prepared = try {
         PreparedEngine.prepare(move model, config)?
     } catch {
         e => {
-            std.sync.Channel.close_drain(move cmd_rx, { move req => Request.drop_unused(move req) })
+            std.sync.Channel.close_drain(move cmd_rx, { move req => Command.drop_unused(move req) })
             Notifier.health_changed(false, false, "engine init failed: $e")
             return
         }
@@ -5190,13 +5199,17 @@ pub fn run_engine_actor(
 
 pub fn PreparedEngine.run(
     move p: PreparedEngine,
-    move cmd_rx: std.sync.Channel<Request>,
+    move cmd_rx: std.sync.Channel<Command>,
+    move pool_model: Option<core.LoadedModel> = .None,
 ) needs { core.ModelRunner, Notifier } {
     let PreparedEngine { model, cache, cfg } = move p
     defer Notifier.health_changed(false, false, "engine actor stopped")
     defer core.LoadedModel.close(move model)
-    defer std.sync.Channel.close_drain(move cmd_rx, { move req => Request.drop_unused(move req) })
+    defer std.sync.Channel.close_drain(move cmd_rx, { move req => Command.drop_unused(move req) })
     defer cache_close(move cache, model)
+    defer { if move pool_model is .Some(m) { core.LoadedModel.close(move m) } }
+    let pooling = PoolQueue {}
+    defer close_pool_queue(move pooling)
     let waiting = Vec.new_linear<SeqState>()
     let running = Vec.new_linear<SeqState>()
     let batch = core.StepBatch.new()
@@ -5209,14 +5222,14 @@ pub fn PreparedEngine.run(
     let timing = core.StepTimeModel.new()
     let history = RoundHistory {}
 
-    let init_healthy = model.is_healthy()
+    let init_healthy = model.is_healthy() && pooling_healthy(pool_model)
     Notifier.health_changed(true, init_healthy, if init_healthy { "" } else { "model backend unhealthy" })
     let last_healthy = init_healthy
     let cmd_closed = false
     let idle_trim_attempted = false
 
     while true {
-        let need_block = !cmd_closed && waiting.is_empty() && running.is_empty() && pending.is_none() &&
+        let need_block = !cmd_closed && pooling.items.is_empty() && waiting.is_empty() && running.is_empty() && pending.is_none() &&
             cache.inflight_kv_offloads.is_empty() && cache.inflight_ckpt_offloads.is_empty()
         if !need_block {
             idle_trim_attempted = false
@@ -5229,8 +5242,8 @@ pub fn PreparedEngine.run(
                     let timeout_ns = std.u64.saturating_mul(cfg.idle_trim_timeout_us, 1000)
                     match cmd_rx.recv_timeout(timeout_ns) {
                         .Ok(req) => {
-                            enqueue(move req, mut waiting, mut next_seq_id)
-                            if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, false) {
+                            dispatch(move req, mut waiting, mut next_seq_id, mut pooling)
+                            if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, mut pooling, false) {
                                 cmd_closed = true
                             }
                         }
@@ -5241,7 +5254,7 @@ pub fn PreparedEngine.run(
                                 cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
                             }
                             if (try model.trim_working_pool(IDLE_KEEP_SLOTS)).is_err() {
-                                let now_healthy = model.is_healthy()
+                                let now_healthy = model.is_healthy() && pooling_healthy(pool_model)
                                 if now_healthy != last_healthy {
                                     last_healthy = now_healthy
                                     Notifier.health_changed(
@@ -5256,12 +5269,12 @@ pub fn PreparedEngine.run(
                         }
                     }
                 } else {
-                    if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, true) {
+                    if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, mut pooling, true) {
                         cmd_closed = true
                     }
                 }
             } else {
-                if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, need_block) {
+                if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, mut pooling, need_block) {
                     cmd_closed = true
                 }
             }
@@ -5269,8 +5282,11 @@ pub fn PreparedEngine.run(
                 continue
             }
         }
-        if cmd_closed && waiting.is_empty() && running.is_empty() && pending.is_none() {
+        if cmd_closed && pooling.items.is_empty() && waiting.is_empty() && running.is_empty() && pending.is_none() {
             break
+        }
+        if !pooling.items.is_empty() {
+            pool_turn(mut pooling, pool_model, cfg.max_concurrent)
         }
         let woke = step_once(
             model, mut cache, cfg,
@@ -5280,7 +5296,7 @@ pub fn PreparedEngine.run(
             mut pending, mut timing, mut history,
             !cmd_closed,
         )
-        let now_healthy = model.is_healthy()
+        let now_healthy = model.is_healthy() && pooling_healthy(pool_model)
         if now_healthy != last_healthy {
             last_healthy = now_healthy
             Notifier.health_changed(true, now_healthy, if now_healthy { "" } else { "model backend unhealthy" })
@@ -5300,9 +5316,9 @@ pub fn PreparedEngine.run(
             if backpressured {
                 Notifier.wake()
             }
-            if !cmd_closed {
+            if !cmd_closed && pooling.items.is_empty() {
                 if cmd_rx.recv_timeout(100000u64) is .Ok(req) {
-                    enqueue(move req, mut waiting, mut next_seq_id)
+                    dispatch(move req, mut waiting, mut next_seq_id, mut pooling)
                 }
             }
         }

@@ -753,6 +753,7 @@ priv fn trim_terminal_prefix_hints(mut hints: Vec<u64>, total_len: u64) {
 
 @derive(Copy)
 pub struct Qwen3EncodeOptions {
+    pub add_generation_prompt: bool = true
     pub enable_thinking: bool = false
     pub vl: bool = false
 }
@@ -913,7 +914,9 @@ pub fn format_qwen3(
         push_prefix_hint(mut prefix_hints, token_ids.len())
     }
 
-    Encoding.append(qwen3_generation_prompt(options), true, mut token_ids)
+    if options.add_generation_prompt {
+        Encoding.append(qwen3_generation_prompt(options), true, mut token_ids)
+    }
     trim_terminal_prefix_hints(mut prefix_hints, token_ids.len())
     EncodedChat { token_ids, prefix_hints, breakpoints }
 }

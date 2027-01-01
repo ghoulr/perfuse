@@ -1,0 +1,133 @@
+namespace engine
+
+/// One mailbox wakes the GPU owner for either kind of inference.
+pub linear enum Command {
+    Generate(Request)
+    Embed(PoolingRequest)
+}
+
+pub linear struct PoolingRequest {
+    pub items: Vec<core.PoolingItem>
+    pub dimensions: u32
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    pub tx: std.sync.Sink<Result<Vec<Vec<f32>>, core.EngineError>>
+    priv vectors: Vec<Vec<f32>> = []
+}
+
+pub fn Command.drop_unused(move command: Command) {
+    match move command {
+        .Generate(r) => Request.drop_unused(move r)
+        .Embed(r) => {
+            let PoolingRequest { cancel, tx, .. } = move r
+            std.sync.Shared.release_atomic(move cancel)
+            std.sync.Sink.close(tx)
+            std.sync.Sink.release(move tx)
+        }
+    }
+}
+
+priv linear struct PoolQueue {
+    items: Vec<PoolingRequest> = Vec.new_linear<PoolingRequest>()
+    cursor: core.PoolingCursor = core.PoolingCursor.new()
+}
+
+priv fn close_pool_queue(move queue: PoolQueue) needs { core.ModelRunner } {
+    let PoolQueue { items, cursor } = move queue
+    core.PoolingCursor.close(move cursor)
+    std.Vec.drain_with(move items, { move r => PoolingRequest.close(move r) })
+}
+
+priv fn dispatch(
+    move command: Command,
+    mut waiting: Vec<SeqState>,
+    mut next_seq_id: u64,
+    mut pooling: PoolQueue,
+) needs { Notifier } {
+    match move command {
+        .Generate(r) => enqueue(move r, mut waiting, mut next_seq_id)
+        .Embed(r) => pooling.items.push_linear(move r)
+    }
+}
+
+/// A disconnect releases HTTP admission immediately. Retire every such
+/// request before spending this turn on GPU work, including those at the tail.
+priv fn PoolQueue.filter_cancelled(mut queue: PoolQueue) needs { core.ModelRunner } {
+    let cancelled = for i in 0u64..queue.items.len() {
+        if is_cancelled(queue.items[i].cancel) { break true }
+    } else { false }
+    if !cancelled { return }
+    let old = std.mem.replace(mut queue.items, Vec.new_linear<PoolingRequest>())
+    let head = true
+    for r in move old {
+        if is_cancelled(r.cancel) {
+            if head { core.PoolingCursor.close(std.mem.replace(mut queue.cursor, core.PoolingCursor.new())) }
+            PoolingRequest.close(move r)
+        } else {
+            queue.items.push_linear(move r)
+        }
+        head = false
+    }
+}
+
+priv fn pool_chunk(
+    m: core.LoadedModel, mut r: PoolingRequest, mut cursor: core.PoolingCursor, max_concurrent: u32,
+) needs { core.ModelRunner } fails { core.EngineError } {
+    m.embed_turn(mut cursor, r.items.view_of(), r.dimensions, max_concurrent, mut r.vectors)?
+}
+
+priv fn pool_turn(
+    mut queue: PoolQueue, model: Option<core.LoadedModel>, max_concurrent: u32,
+) needs { core.ModelRunner, Notifier } {
+    queue.filter_cancelled()
+    if queue.items.is_empty() { return }
+    let result = try {
+        let .Some(m) = model else {
+            fail core.EngineError.InvalidConfig { msg: "no embedding model loaded" }
+        }
+        pool_chunk(m, mut queue.items[0], mut queue.cursor, max_concurrent)?
+        Option<core.EngineError>.None
+    } catch {
+        e => Option<core.EngineError>.Some(e)
+    }
+    // Until the current row finishes, only generation can use the next turn.
+    if result.is_none() && queue.cursor.pending() { return }
+    let .Some(r) = queue.items.try_remove(0) else { assert false; return }
+    if result is .Some(e) {
+        core.PoolingCursor.close(std.mem.replace(mut queue.cursor, core.PoolingCursor.new()))
+        let _ = r.tx.try_send(.Err(e))
+    } else if r.vectors.len() < r.items.len() {
+        queue.items.push_linear(move r)
+        return
+    } else {
+        let _ = r.tx.try_send(.Ok(std.mem.replace(mut r.vectors, [])))
+    }
+    PoolingRequest.close(move r)
+    Notifier.wake()
+}
+
+priv fn pooling_healthy(model: Option<core.LoadedModel>) -> bool needs { core.ModelRunner } {
+    if model is .Some(m) { m.is_healthy() } else { true }
+}
+
+pub fn Command.generate(move req: Request) -> Command {
+    .Generate(move req)
+}
+
+pub fn Command.embed(
+    move items: Vec<core.PoolingItem>, dimensions: u32,
+    move cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    move tx: std.sync.Sink<Result<Vec<Vec<f32>>, core.EngineError>>,
+) -> Command {
+    .Embed(PoolingRequest { items, dimensions, cancel: move cancel, tx: move tx })
+}
+
+pub fn PoolingRequest.close(move req: PoolingRequest) {
+    Command.drop_unused(.Embed(move req))
+}
+
+pub fn Command.unpack(move command: Command) -> Result<Request, PoolingRequest> {
+    match move command {
+        .Generate(req) => .Ok(move req)
+        .Embed(req) => .Err(move req)
+    }
+}

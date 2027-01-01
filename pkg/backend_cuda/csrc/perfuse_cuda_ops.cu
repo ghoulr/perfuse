@@ -771,6 +771,7 @@ __global__ void rmsnorm_h1024_kernel(
     }
 }
 
+template<bool QueryEnds = false>
 __global__ void rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ weight,
@@ -778,11 +779,11 @@ __global__ void rmsnorm_kernel(
     int rows,
     int hidden_size,
     float eps,
-    const uint32_t* __restrict__ sample_indices = nullptr
+    const uint32_t* __restrict__ indices = nullptr
 ) {
     int s = blockIdx.x;
     if (s >= rows) return;
-    int row = sample_indices ? static_cast<int>(sample_indices[s]) : s;
+    int row = indices ? static_cast<int>(indices[s]) - int(QueryEnds) : s;
 
     const __nv_bfloat16* x_row = x + static_cast<size_t>(row) * hidden_size;
     __nv_bfloat16* out_row = out + static_cast<size_t>(s) * hidden_size;
@@ -2125,6 +2126,8 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
 // Last-token pooling. The compact MRL representation follows the FP16
 // storage round trip before its final normalization.
 __global__ void pool_embedding(const __nv_bfloat16* hidden, float* out, int dim, int width) {
+    hidden += size_t(blockIdx.x) * width;
+    out += size_t(blockIdx.x) * dim;
     float sum = 0.f;
     for (int i = threadIdx.x; i < dim; i += 32) {
         float v = float(hidden[i]);
@@ -2327,7 +2330,7 @@ struct SpecRoundTrace {
 // Both streams share the same compute buffers. A slot owns all host data until collect.
 struct StepSlot {
     bool verified = false;
-    uint32_t embedding_dim = 0;
+    bool pooling = false;
     PinnedBuf metadata;
     PinnedBuf tokens;
     PinnedBuf logit_masks;
@@ -4374,9 +4377,9 @@ struct Qwen3CudaState {
             throw std::runtime_error("invalid query_starts or context_lens");
         }
         const size_t num_seqs = context_lens_len;
-        if (embedding_dim && (embedding_dim > cfg.hidden_size || num_seqs != 1 || sample_token_indices_len ||
+        if (embedding_dim && (embedding_dim > cfg.hidden_size || sample_token_indices_len || prev_sample_slots_len ||
             qwen4 || draft || use_exl3 || cfg.use_fp8 || !adapters.pending.empty()))
-            throw std::runtime_error("pooling requires one dense BF16 input without sampling");
+            throw std::runtime_error("pooling requires dense BF16 inputs without sampling");
         if (adapter_count && (!adapter_ids || adapter_count != num_seqs))
             throw std::runtime_error("adapter count must match sequence count");
         for (size_t i = 0; i < adapter_count; ++i)
@@ -4552,15 +4555,15 @@ struct Qwen3CudaState {
                 throw std::runtime_error("sample_token_index out of range");
             }
         }
-        if (qwen4 && vision_len) {
-            vision_seqs.resize(num_seqs);
+        if ((qwen4 || embedding_dim) && vision_len) {
+            if (qwen4) vision_seqs.resize(num_seqs);
             for (size_t i = 0; i < vision_len; ++i) {
                 const auto& v = vision_ptr[i];
                 auto end = std::upper_bound(query_starts_ptr + 1, query_starts_ptr + query_starts_len, v.batch_offset);
                 if (size_t(v.batch_offset) + v.count > *end) {
                     throw std::runtime_error("vision slice crosses sequence boundary");
                 }
-                vision_seqs[end - query_starts_ptr - 1] = 1;
+                if (qwen4) vision_seqs[end - query_starts_ptr - 1] = 1;
             }
         }
         if (qwen4_mtp_rounds) {
@@ -4611,10 +4614,11 @@ struct Qwen3CudaState {
         }
         const size_t id_capacity = eagle ? std::max<size_t>(T, speculative::sample_rows) : T;
         slot.metadata.ensure(bytes + (adapters.max_rank ? id_capacity * sizeof(uint32_t) : 0));
-        size_t result_bytes = embedding_dim ? embedding_dim * sizeof(float) : NS * sizeof(uint32_t);
+        slot.pooling = embedding_dim != 0;
+        slot.count = slot.pooling ? num_seqs * embedding_dim : NS;
+        size_t result_bytes = slot.count * (slot.pooling ? sizeof(float) : sizeof(uint32_t));
         slot.snapshot.ensure(result_bytes);
         slot.tokens.ensure(result_bytes);
-        slot.embedding_dim = embedding_dim;
         StepMetadata meta(slot.metadata.ptr, T, NS, num_seqs);
         for (size_t i = 0; i < NS; ++i) {
             const auto& p = sampling_ptr[i];
@@ -4821,7 +4825,7 @@ struct Qwen3CudaState {
             prepare_step_penalties();
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
-            prepare_step_penalties();
+            if (!embedding_dim) prepare_step_penalties();
             auto pass = prime ? Pass::Prime : Pass::Normal;
             if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass, defer_sample);
             else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, defer_sample, bf16_prefill);
@@ -4874,9 +4878,14 @@ struct Qwen3CudaState {
 
         if (embedding_dim) {
             const int h = cfg.hidden_size;
-            launch_rmsnorm(hidden_buf.as<__nv_bfloat16>() + (T-1)*h, final_norm.as<__nv_bfloat16>(),
-                           sample_hidden_buf.as<__nv_bfloat16>(), 1);
-            pool_embedding<<<1, 32, 0, stream>>>(sample_hidden_buf.as<__nv_bfloat16>(),
+            // Each query ends at starts[s+1]-1. Reuse the T-row prefill scratch
+            // so pooled rows never need sampling slots or vocabulary logits.
+            StepMetadata device(d_meta_packed.ptr, T, NS, num_seqs);
+            auto* pooled = normed_buf.as<__nv_bfloat16>();
+            rmsnorm_kernel<true><<<num_seqs, 256, 0, stream>>>(hidden_buf.as<__nv_bfloat16>(),
+                final_norm.as<__nv_bfloat16>(), pooled, num_seqs, h, cfg.rms_norm_eps, device.starts + 1);
+            check_cuda(cudaGetLastError(), "gather pooled final norm");
+            pool_embedding<<<num_seqs, 32, 0, stream>>>(pooled,
                 slot.snapshot.as<float>(), embedding_dim, h);
             check_cuda(cudaGetLastError(), "pool last token");
         }
@@ -4956,7 +4965,7 @@ struct Qwen3CudaState {
             }
         }
         slot.pending = true;
-        slot.count = last_count = NS;
+        last_count = NS;
         uint32_t submitted = next_slot;
         next_slot ^= 1;
         return submitted;
@@ -4975,9 +4984,9 @@ struct Qwen3CudaState {
             if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->poisoned = true;
             check_cuda(sync_rc, "collect step");
         }
-        if (bool(slot.embedding_dim) != embedding ||
-            (embedding ? slot.embedding_dim : slot.count) != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
-        if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
+        if (slot.pooling != embedding || slot.count != count || (count && !tokens))
+            throw std::runtime_error("collect_step output length mismatch");
+        if (count) std::memcpy(tokens, slot.tokens.ptr, count * (embedding ? sizeof(float) : sizeof(uint32_t)));
         last_step_drafts = {};
         if (slot.verified) {
             const auto* drafts = slot.tokens.as<uint32_t>() + count;
@@ -6711,11 +6720,11 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
 #endif
 }
 
-int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
+static int32_t receive_image(uint64_t handle, uint64_t id, bool wait) {
     if (!handle) { set_error("invalid model handle"); return -1; }
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     try {
-        return reinterpret_cast<Qwen3CudaState*>(handle)->receive_image(id, false);
+        return reinterpret_cast<Qwen3CudaState*>(handle)->receive_image(id, wait);
     } catch (const std::exception& e) {
         set_error(e.what());
         return -1;
@@ -6724,6 +6733,14 @@ int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
     set_error("CUDA backend built without nvJPEG");
     return -1;
 #endif
+}
+
+int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
+    return receive_image(handle, id, false);
+}
+
+int32_t perfuse_cuda_wait_image(uint64_t handle, uint64_t id) {
+    return receive_image(handle, id, true) == 1 ? 0 : -1;
 }
 
 void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {

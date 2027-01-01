@@ -74,7 +74,9 @@ jobs:
       - name: Run tests
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
-        run: blood --self-profile --frozen test --slowest 5
+        run: |
+          blood --frozen test --tag architecture
+          blood --self-profile --frozen test --skip-tag architecture --slowest 5
 
       - name: Check inference verification tools
         run: python3 -m unittest discover -s benchmarks

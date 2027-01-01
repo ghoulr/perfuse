@@ -237,7 +237,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
         scope {
             let t_engine = fork {
                 let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(fix.tok_shared, { t => t.clone() })
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     assert req.sampling.temperature == 0.75f32 && req.max_new_tokens == 384u32
                     let decoded_prompt = tcopy.decode(req.prompt_ids.view_of(), false)
                     let out_ids: Vec<u32> = []
@@ -450,7 +450,7 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
         scope {
             let t_engine = fork {
                 let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(fix.tok_shared, { t => t.clone() })
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     let decoded = tcopy.decode(req.prompt_ids.view_of(), false)
                     if decoded.contains("TRIGGER_FAIL") {
                         let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: "simulated cuda fault" })
@@ -599,7 +599,7 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
         scope {
             let t_engine = fork {
                 let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(fix.tok_shared, { t => t.clone() })
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     if req.max_new_tokens == 0u32 {
                         // Instant Done (no wake race test): send Done immediately.
                         let _ = req.tx.try_send(engine.TokenEvent.Done {

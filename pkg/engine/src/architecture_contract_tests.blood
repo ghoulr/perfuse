@@ -1,0 +1,235 @@
+namespace engine
+
+// Each edge runs two requests through the real actor, from KV planning to delivery.
+// The base request is always eligible. Only the peer can require a grammar or an adapter.
+@derive(Copy, Show)
+priv struct ModelCase {
+    foreign: bool
+    fp8: bool
+    stable: bool
+    grammar: bool
+    adapter: bool
+    adapter_rounds: bool
+}
+
+@derive(Eq, Hash)
+priv struct BatchResult {
+    host_tokens: u64
+    prefix: bool
+    members: Vec<u64>
+    adapters: Vec<u32>
+    masked: bool
+    delivered: bool
+}
+
+@derive(Copy)
+priv struct ModelContract {}
+
+impl verify.Named<ModelCase> for ModelContract {
+    fn action_name(_m: Self, a: ModelCase) -> str { "$a" }
+}
+
+impl verify.Model<Option<BatchResult>, ModelCase> for ModelContract {
+    fn init(_m: Self, mut out: Vec<Option<BatchResult>>) { out.push(.None) }
+    fn actions(_m: Self, s: Option<BatchResult>, mut out: Vec<ModelCase>) {
+        if s.is_some() { return }
+        for i in 0u32..64u32 {
+            out.push(ModelCase {
+                foreign: i & 1 != 0, fp8: i & 2 != 0, stable: i & 4 != 0,
+                grammar: i & 8 != 0, adapter: i & 16 != 0, adapter_rounds: i & 32 != 0,
+            })
+        }
+    }
+    fn step(_m: Self, _s: Option<BatchResult>, a: ModelCase) -> Option<Option<BatchResult>> {
+        let both = !a.adapter || a.adapter_rounds
+        .Some(.Some(BatchResult {
+            host_tokens: if a.stable { 256 } else { 0 }, prefix: a.stable,
+            members: if both { [1, 2] } else { [1] },
+            adapters: if both { [0, if a.adapter { 1 } else { 0 }] } else { [0] },
+            masked: both && a.grammar,
+            delivered: true,
+        }))
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Fault { None, NameGate, PrecisionGate, BatchGrammar, BatchAdapter, LostAdapter }
+
+priv struct ActorProbe {
+    fault: Fault = .None
+    result: Option<BatchResult> = .None
+}
+
+priv fn peer_grammar(enabled: bool) -> Option<grammar.Matcher> fails { core.EngineError } {
+    if !enabled { return .None }
+    let gb = grammar.Builder.new()
+    let (root, start, end) = gb.new_rule()
+    let tail = gb.add_literal_str(start, "abcd")
+    gb.add_eps(tail, end)
+    .Some(grammar.Matcher.new(make_byte_vocab(1000u32)?, gb.finalize(root)))
+}
+
+priv fn run_model_case(a: ModelCase, fault: Fault) -> BatchResult fails { core.EngineError } {
+    let meta = if a.foreign { dense_meta(128, false) } else { qwen4_meta(128) }
+    meta.config.use_fp8 = if a.fp8 { 1 } else { 0 }
+    meta.kv_cache_dtype = .Int4
+    meta.lora_modules = [core.LoraModule { name: "peer", path: "memory://peer" }]
+    // A custom backend owns the model format, including the meaning of opaque metadata.
+    if a.foreign { meta.quantization_config = "custom" }
+    let arch = core.ArchSpec {
+        default_model_id: if a.foreign { "independent" } else { "qwen4-35b-a3b" },
+        supports_int4_kv: true, prefix_stable: a.stable, supports_lora: true,
+    }
+    let spec = core.Speculation { max_drafts: 2, max_sequences: 2, supports_adapters: a.adapter_rounds }
+    let adapter = if a.adapter { 1u32 } else { 0u32 }
+    // Mutate the inputs to real execution, never the observations or the reference model.
+    match fault {
+        .NameGate if arch.default_model_id == "independent" => spec.max_drafts = 0
+        .PrecisionGate if meta.config.use_fp8 != 0 => arch.prefix_stable = false
+        .BatchGrammar if a.grammar => spec.max_drafts = 0
+        .BatchAdapter if adapter != 0 && !spec.supports_adapters => spec.max_drafts = 0
+        .LostAdapter => adapter = 0
+        _ => ()
+    }
+    meta.architecture = .Some(move arch)
+    let plan = meta.resolve_kv_pool_plan(.{ kv_cache_tokens: 512, gpu_kv_tokens: 256, max_seq_len: 128 })?
+    let st = std.sync.Shared.new_mutex(SpecMockState {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
+        let model = core.LoadedModel.from_handle(1, move meta, plan.active_kv_blocks, core.KV_BLOCK_SIZE, spec)
+        let engine = PreparedEngine.prepare(move model, .{ host_cache_tokens: plan.host_l2_tokens, max_concurrent: 2 })?
+        errdefer PreparedEngine.close(move engine)
+        let (prefix, _, _) = engine.cache_settings()
+        let matcher = peer_grammar(a.grammar)?
+        let base = std.sync.Channel.new<TokenEvent>(8)
+        let peer = std.sync.Channel.new<TokenEvent>(8)
+        let commands = std.sync.Channel.new<Command>(2)
+        let tx = commands.sink()
+        send_req(tx, Request.new([10], 4, .{}, std.sync.Shared.new_atomic<bool>(false), base.sink()))
+        send_req(tx, Request.new([96], 4, .{}, std.sync.Shared.new_atomic<bool>(false), peer.sink(),
+            [], move matcher, [], [], adapter))
+        std.sync.Sink.release(move tx)
+        PreparedEngine.run(move engine, move commands)
+        let (x, fx) = collect_events(move base)
+        let (y, fy) = collect_events(move peer)
+        std.sync.Shared.with_mutex(st, { s =>
+            BatchResult {
+                host_tokens: plan.host_l2_tokens, prefix,
+                members: s.spec_batches_seen.get_cloned(0) ?? [],
+                adapters: s.spec_adapters_seen.clone(),
+                masked: s.masked_rounds > 0,
+                delivered: fx == .Some(.Length) && fy == fx && x == [11, 12, 13, 14] && y == [97, 98, 99, 100],
+            }
+        })
+    }
+}
+
+impl verify.Sut<Option<BatchResult>, ModelCase> for ActorProbe {
+    fn reset(mut p: Self) { p.result = .None }
+    fn apply(mut p: Self, a: ModelCase) fails { verify.Refused } {
+        let .Ok(result) = try run_model_case(a, p.fault) else { fail verify.Refused {} }
+        p.result = .Some(move result)
+    }
+    fn observe(p: Self) -> Option<BatchResult> { p.result.clone() }
+}
+
+@tag("architecture")
+test "architecture contract replays model substitution and isolated verification through the actor" {
+    let contract = verify.spec<ModelContract, Option<BatchResult>, ModelCase>(ModelContract {})
+    let space = contract.explore(.{ name: "model substitution and isolated verification" })
+    assert space.is_exhausted() && space.generated_edges() == 64 && space.states_len() == 11
+    let live = ActorProbe {}
+    contract.conform(space, mut live, .{})
+    for fault in [Fault.NameGate, Fault.PrecisionGate, Fault.BatchGrammar, Fault.BatchAdapter, Fault.LostAdapter] {
+        let mutant = ActorProbe { fault }
+        let proof = contract.try_conform(space, mut mutant, .{})
+        verify.breaks("$fault", proof, kind: .Some(.ConformDrift)).assert_caught()
+    }
+}
+
+priv fn check_lora_admission(metadata: core.ModelMeta) fails { core.EngineError } {
+    let meta = metadata.clone()
+    meta.lora_modules = [core.LoraModule { name: "peer", path: "memory://peer" }]
+    meta.validate_lora(.{ block_size: core.KV_BLOCK_SIZE, num_kv_blocks: 8 })?
+}
+
+@tag("architecture")
+test "architecture contract requires explicit pooling and LoRA on a foreign runner" {
+    let meta = dense_meta(128, false)
+    meta.config.hidden_size = core.DEFAULT_EMBEDDING_DIMENSIONS
+    assert (try core.validate_pooling_model(meta)) is .Err(.InvalidConfig { .. })
+    let hybrid = qwen4_meta(128, true)
+    hybrid.config.hidden_size = core.DEFAULT_EMBEDDING_DIMENSIONS
+    assert (try core.validate_pooling_model(hybrid)) is .Err(.InvalidConfig { .. })
+    meta.vision = test_vision(true)
+    core.validate_pooling_model(meta)?
+    check_lora_admission(meta)?
+    meta.config.use_fp8 = 1
+    assert (try core.validate_pooling_model(meta)) is .Err(.InvalidConfig { .. })
+    check_lora_admission(meta)?
+    meta.config.use_fp8 = 0
+    meta.quantization_config = r#"{"quant_method":"exl3"}"#
+    assert (try core.validate_pooling_model(meta)) is .Err(.InvalidConfig { .. })
+    assert (try check_lora_admission(meta)) is .Err(.InvalidConfig { .. })
+    meta.quantization_config = ""
+    let other = core.ArchSpec { default_model_id: "qwen3-vl", has_vision: true, prefix_stable: true }
+    meta.architecture = .Some(other.clone())
+    assert (try core.validate_pooling_model(meta)) is .Err(.InvalidConfig { .. })
+    assert (try check_lora_admission(meta)) is .Err(.InvalidConfig { .. })
+    other.default_model_id = "independent"
+    other.supports_pooling = true
+    meta.architecture = .Some(other.clone())
+    core.validate_pooling_model(meta)?
+    assert (try check_lora_admission(meta)) is .Err(.InvalidConfig { .. })
+    other.supports_lora = true
+    meta.architecture = .Some(move other)
+    check_lora_admission(meta)?
+    meta.config.hidden_size = 2560
+    assert (try core.validate_pooling_model(meta)) is .Err(.InvalidConfig { .. })
+}
+
+@tag("architecture")
+test "architecture contract checks the same codec before explicit and automatic KV placement" {
+    for int4 in [false, true] {
+        for tiered in [false, true] {
+            let meta = dense_meta(128, false)
+            meta.architecture = .Some(core.ArchSpec {
+                default_model_id: "independent", prefix_stable: true,
+                supports_int4_kv: int4, supports_tiered_kv: tiered,
+            })
+            for dtype in [core.KvCacheDType.Fp16, core.KvCacheDType.Int4] {
+                meta.kv_cache_dtype = dtype
+                let valid = dtype == .Fp16 || int4
+                let can_tier = dtype == .Int4 && int4 && tiered
+                assert (try meta.validate_kv_cache_dtype()).is_ok() == valid
+                let blocks = core.TIERED_KV_AUTO_TRIGGER_BLOCKS + 1
+                let hot = core.TIERED_KV_AUTO_GPU_BLOCKS
+                meta.gpu_kv_blocks = 0
+                let auto = try meta.resolve_gpu_kv_blocks(blocks)
+                assert auto.is_ok() == valid
+                if auto is .Ok(n) { assert n == (if can_tier { hot } else { 0 }) }
+                meta.gpu_kv_blocks = hot
+                assert (try meta.resolve_gpu_kv_blocks(blocks)).is_ok() == can_tier
+                let total = (blocks * core.KV_BLOCK_SIZE).to_u64()
+                let plan = try meta.resolve_kv_pool_plan(.{
+                    kv_cache_tokens: total, gpu_kv_tokens: (hot * core.KV_BLOCK_SIZE).to_u64(), active_kv_tokens: total,
+                })
+                assert plan.is_ok() == can_tier
+                if plan is .Ok(p) { assert p.gpu_kv_blocks_arg == hot && p.active_kv_blocks == blocks }
+            }
+        }
+    }
+}
+
+@tag("architecture")
+test "architecture contract keeps all explicitly resident pages when prefix reuse is off" {
+    let meta = dense_meta(128, false)
+    meta.kv_cache_dtype = .Int4
+    meta.architecture = .Some(core.ArchSpec {
+        default_model_id: "independent", prefix_stable: false, supports_int4_kv: true, supports_tiered_kv: true,
+    })
+    let hot = (core.MAX_TIERED_ACTIVE_BLOCKS + 1) * core.KV_BLOCK_SIZE
+    let plan = meta.resolve_kv_pool_plan(.{ kv_cache_tokens: hot.to_u64() * 2, gpu_kv_tokens: hot.to_u64() })?
+    assert plan.host_l2_tokens == 0 && plan.total_kv_tokens == hot.to_u64() && plan.gpu_kv_tokens == hot.to_u64()
+    assert plan.active_kv_blocks * core.KV_BLOCK_SIZE == hot
+}

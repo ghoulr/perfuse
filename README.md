@@ -63,7 +63,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 ### Qwen3-VL 的 LoRA 与向量服务
 
-每个进程只加载 `--model` 指定的底座。下面是两种可独立启动的 BF16 配置。生成模式默认仅提供底座，按需添加一个或多个静态 PEFT 目录。每个目录需包含 `adapter_config.json` 和 `adapter_model.safetensors`。
+生成服务通过 `--model` 选择底座。按需添加静态 LoRA、一个草稿目录和一个独立的向量模型。每个 LoRA 目录需包含 `adapter_config.json` 和 `adapter_model.safetensors`。
 
 ```sh
 build/perfuse --model "$QWEN3_VL_4B" --model-id base --vision \
@@ -88,18 +88,28 @@ Qwen3-VL 可在上面的启动命令加 `--draft-model "$RELEASE/draft"`，让�
 
 上例面向 24 GiB 的 RTX 4090。Web 小图 OCR 使用 `--image-min-pixels 1024`，默认下限为 65536 像素。图像网格仍按 32 像素对齐。对比冷、热推理时，启动日志中的 `prefix_caching`、`vision_caching` 和 `host_l2_tokens` 给出实际生效的配置。需要每次都重新编码图片和预填输入时，同时指定 `--no-vision-caching --no-prefix-caching`。
 
-**Qwen3-VL-Embedding-2B** 使用 `--runner pooling`，提供 `/health`、`/v1/models` 和 `/v1/embeddings`。默认维度为 2048，也可指定 512。仅支持 `float` 输出。单个请求使用 `input` 传一个字符串或至多 2048 个字符串，或使用与聊天相同的 `messages` 传一组图文消息。两者互斥。省略系统消息时默认使用 `Represent the user's input.`。
+#### 同端口提供图文向量
+
+在生成命令上添加 `--embedding-model NAME=DIR` 即可启用 `POST /v1/embeddings`。向量名称会出现在 `GET /v1/models`，必须与生成底座、LoRA 和语音模型的名称区分开。向量请求和生成请求共用 `--max-queue`，容量用尽时返回 429。未配置向量模型时不会为它分配显存。
 
 ```sh
-build/perfuse --runner pooling --model "$QWEN3_VL_EMBEDDING_2B" --model-id embed \
-  --vision --port 8001 --kv-cache-tokens 4K --max-seq-len 4096
+build/perfuse --model "$QWEN3_VL_4B" --model-id base --vision --fp8 \
+  --lora-modules detect="$RELEASE/detect" ocr="$RELEASE/ocr" marks="$RELEASE/marks" \
+  --draft-model "$RELEASE/draft" --embedding-model "qwen2b-embedding=$QWEN3_VL_EMBEDDING_2B" \
+  --max-seq-len 8192 --kv-cache-tokens 24K --concurrent 12 --max-batched-tokens 4096
 
-curl -fsS http://127.0.0.1:8001/v1/embeddings \
+curl -fsS http://127.0.0.1:8000/v1/embeddings \
   -H 'Content-Type: application/json' \
-  -d '{"model":"embed","input":["示例一","示例二"],"dimensions":512}'
+  -d '{"model":"qwen2b-embedding","input":["示例一","示例二"],"dimensions":512}'
 ```
 
-向量模式按顺序处理请求和数组元素，使用 `--max-batched-tokens` 控制单次预填充长度。GPU 对末尾的 `<|endoftext|>` 隐状态做归一化，跳过词表投影和采样。512 维结果取前 512 个分量，归一化后经 FP16 舍入再归一化。该模式目前不能与 LoRA 或生成模式混用。
+Qwen3-VL-Embedding-2B 使用独立的 BF16 权重、分词器和最多 4096 token 的临时 KV。生成侧的 FP8、草稿、LoRA 和前缀缓存只作用于生成底座。每轮调度最多取一批向量，按并发上限和 token 预算切分长数组，按输入顺序返回。只有向量需求时也可单独运行 `build/perfuse --runner pooling --model "$QWEN3_VL_EMBEDDING_2B" --model-id qwen2b-embedding --vision`。
+
+- OpenAI 格式的 `input` 支持字符串、字符串数组、token ID 数组和多组 ID。ID 直接送入模型，调用方负责模板与末尾的池化 token。越界 ID 和裸媒体占位符会被拒绝。
+- vLLM 风格的图文输入可用 `input` 或 `messages` 传一组消息或多组独立消息，两字段互斥。单批最多 2048 项，图片总量最多 16 MiB。省略系统消息时使用 `Represent the user's input.`。`add_generation_prompt` 默认开启，关闭后仍会添加池化 token。
+- `dimensions` 可选 2048（默认）或 512。`encoding_format` 可选 `float`（默认）或 `base64`（小端 float32）。GPU 在最后一个 token 的隐状态上做归一化，跳过词表投影和采样。512 维结果取前 512 个分量，归一化后经 FP16 舍入再归一化。
+
+模型能力声明、KV 存储约束和调度契约的检查方式见[新模型接入契约](pkg/core/README.md)。
 
 ### Qwen4 FITQ 2.0
 
@@ -138,7 +148,7 @@ Qwen4 支持两种无损投机解码方案（互斥，不可同时传入），`G
 
 Qwen3-VL 的投机解码需要 CUDA 12.8+ 和 128 维注意力头。使用 `--draft-model DIR` 加载 EAGLE3 时，BF16 和在线 FP8 底座支持多 LoRA，最多 32 路；EXL3 最多 8 路，不支持 LoRA。`--draft-model ngram` 仅支持未注册 LoRA 的单路 BF16 或 EXL3。
 
-在 BF16 或在线 FP8 上，EAGLE3 通过通用调度器验证带文法、惩罚或随机采样的请求。原生接口支持每路 1～3 个候选，服务默认最多 2 个。动态调度按 32 个验证行分配预算，超过 10 路时每路仍可验证 1 个候选。剩余生成长度或可用 KV 不足时，调度器会单独缩短该路的草稿。换批时按请求保留最近 256 行草稿 KV 和尚未投影的已确认特征。
+在 BF16 或在线 FP8 上，EAGLE3 通过通用调度器验证带文法、惩罚或随机采样的请求。显式验证每路支持 1～3 个候选。旧草稿在第二、三位命中偏低时，可搭配 `--draft-model` 传入 `--max-draft-tokens 2`，保留自适应调度并限制显式验证宽度。动态调度按 32 个验证行分配预算，超过 10 路时每路仍可验证 1 个候选。剩余生成长度或可用 KV 不足时，调度器会单独缩短该路的草稿。换批时按请求保留最近 256 行草稿 KV 和尚未投影的已确认特征。
 
 目标模型按原请求的 LoRA、惩罚历史和文法状态逐位置采样。每路只提交连续匹配的候选和紧随其后的一个目标采样，遇到 EOS 即结束。连续的无约束贪心批次可在普通步内验证多分支草稿。两条路径均计入 `/health` 的 `mtp_stats`，按每路实际执行的验证计数，已经验收并排队的 token 出队时不重复统计。EXL3 的 EAGLE3 与 n-gram 目前只支持连续、无惩罚、无文法掩码的贪心验证。
 
