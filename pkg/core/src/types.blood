@@ -236,6 +236,7 @@ pub enum KvCodecKind {
 pub enum ChatProtocolKind {
     Qwen3ChatML
     Qwen4XmlTools
+    Glm5
 }
 
 @derive(Copy, Eq, Show)
@@ -248,6 +249,7 @@ pub enum SpeculativeKind {
 @derive(Eq, Show)
 pub struct ArchSpec {
     pub default_model_id: str
+    pub max_concurrent: u32 = std.u32.MAX
     pub kv_codec: KvCodecKind = .Fp16
     pub state_mode: PrefixStateMode = .PureKv
     /// Declare whether equal prefixes yield reusable state across batch and chunk boundaries.
@@ -292,6 +294,7 @@ pub struct ModelMeta {
     pub architecture: Option<ArchSpec> = .None
     pub vision: Option<VisionConfig> = .None
     pub qwen4: Option<Qwen4Config> = .None
+    pub glm5: bool = false
     pub kv_cache_dtype: KvCacheDType = .Fp16
     pub gpu_kv_blocks: u32 = 0u32
     pub max_position_embeddings: u32 = 0u32
@@ -412,10 +415,21 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
     let spec = m.resolve_arch_spec()?
     let storage = kv_storage(spec, m.kv_cache_dtype)?
     if req.max_seq_len > 0u32 { let _ = context_blocks(req.max_seq_len)? }
+    let budget = req
+    if m.glm5 {
+        if req.max_seq_len > m.max_position_embeddings {
+            fail EngineError.InvalidConfig { msg: "--max-seq-len exceeds GLM-5.3 context limit ${m.max_position_embeddings}" }
+        }
+        if req.kv_cache_tokens == 0 && req.max_seq_len == 0 { budget.kv_cache_tokens = 262144 }
+        // Compressed MLA allocates on demand and keeps the whole active pool resident.
+        if req.gpu_kv_tokens == 0 {
+            budget.gpu_kv_tokens = std.num.min(budget.kv_cache_tokens, MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64())
+        }
+    }
     let p = storage.plan(.{
         block_size: KV_BLOCK_SIZE, max_blocks: MAX_KV_BLOCKS, max_position_embeddings: m.max_position_embeddings,
         reuse_prefix: spec.reuse_prefix(req.prefix_caching), max_seq_len: req.max_seq_len,
-        kv_cache_tokens: req.kv_cache_tokens, gpu_kv_tokens: req.gpu_kv_tokens, active_kv_tokens: req.active_kv_tokens,
+        kv_cache_tokens: budget.kv_cache_tokens, gpu_kv_tokens: budget.gpu_kv_tokens, active_kv_tokens: req.active_kv_tokens,
     }) catch {
         kvplan.Invalid { msg } => fail EngineError.InvalidConfig { msg }
     }

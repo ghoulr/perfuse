@@ -169,7 +169,7 @@ struct DeviceBuf {
     T* as() const { return reinterpret_cast<T*>(ptr); }
 };
 
-// Contiguous GPU slab pool for permanent Qwen4 model weights, avoiding tens of
+// Contiguous GPU slab pool for permanent model weights, avoiding tens of
 // thousands of small cudaMalloc calls and sub-allocator VRAM fragmentation.
 struct WeightArena {
     static constexpr size_t ALIGN = 256;
@@ -186,10 +186,10 @@ struct WeightArena {
         return bytes > 0 && bytes <= MAX_TENSOR_BYTES;
     }
 
-    DeviceBuf try_alloc(size_t bytes) {
+    DeviceBuf try_alloc(size_t bytes, size_t fixed_slab_bytes = 0) {
         const size_t aligned = (bytes + ALIGN - 1) & ~(ALIGN - 1);
         if (!cur_base || cur_cap - cur_used < aligned) {
-            const size_t grow_cap = std::min<size_t>(
+            const size_t grow_cap = fixed_slab_bytes ? fixed_slab_bytes : std::min<size_t>(
                 MAX_SLAB_BYTES,
                 MIN_SLAB_BYTES << std::min<size_t>(slabs.size(), 3));
             const size_t slab_bytes = std::max(grow_cap, aligned);
@@ -2426,6 +2426,10 @@ struct KvLayout {
 #include "qwen4_dflash2_rounds.cuh"
 #include "eagle_rounds.cuh"
 #include "state_cache.cuh"
+#include "glm5.cuh"
+template<bool Bf16ToFp16>
+__global__ void convert_16bit_weight_inplace_kernel(uint16_t*, size_t);
+#include "glm5_rounds.cuh"
 
 static_assert(sizeof(PerfuseCudaDFlash2Config) == 112,
               "PerfuseCudaDFlash2Config ABI layout must be 112 bytes");
@@ -2597,6 +2601,69 @@ bool fixed_attention_layout(const PerfuseCudaModelConfig& cfg, uint32_t page_siz
     return cfg.head_dim == 128 && page_size == 16;
 }
 
+// GLM-5.3 Flash EXL3 2.5 bpw has 288 routed experts per MoE layer. Pack
+// 32 experts per slab so the 2.5 MiB trellises never leave a partial slab.
+struct Glm5ExpertArena {
+    static constexpr size_t TRELLIS_BYTES = 4096ULL * 2048 * 5 / 16;
+    static constexpr size_t EXPERT_BYTES = 3 * TRELLIS_BYTES;
+    static constexpr size_t SLAB_BYTES = 32 * EXPERT_BYTES;
+    static constexpr int FIRST_MOE = 3;
+    static constexpr int MAPPED_LAYERS = 7;
+    static constexpr size_t MAPPED_BYTES = MAPPED_LAYERS * 288 * EXPERT_BYTES;
+
+    static constexpr size_t MTP_MATRIX = 4096ULL * 2048 * 2;
+    static constexpr size_t MTP_MAPPED = 27 * SLAB_BYTES;
+    static constexpr size_t MTP_DEVICE = 288 * 3 * MTP_MATRIX - MTP_MAPPED;
+    size_t mtp_bytes = 0;
+    static_assert(SLAB_BYTES % (3 * MTP_MATRIX) == 0);
+
+    WeightArena device;
+    std::vector<std::unique_ptr<PinnedBuf>> mapped;
+    uint8_t* mapped_device = nullptr;
+    size_t mapped_bytes = 0;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    DeviceBuf upload_mapped(const uint8_t* data, size_t bytes = TRELLIS_BYTES, size_t limit = MAPPED_BYTES) {
+        if (mapped_bytes + bytes > limit || mapped_bytes % SLAB_BYTES + bytes > SLAB_BYTES)
+            throw std::runtime_error("GLM expert mapping budget exceeded");
+        const size_t offset = mapped_bytes % SLAB_BYTES;
+        if (!offset) {
+            // Leave room for the OS, loader and runtime allocations while pinning experts.
+            const auto available = tiered_cache::query_host_available_bytes();
+            if (available && available < limit - mapped_bytes + (4ULL << 30)) {
+                throw std::runtime_error("insufficient host memory for mapped GLM experts");
+            }
+            auto slab = std::make_unique<PinnedBuf>();
+            check_cuda(hipHostMalloc(&slab->ptr, SLAB_BYTES, hipHostMallocMapped), "pin GLM expert slab");
+            slab->bytes = SLAB_BYTES;
+            check_cuda(cudaHostGetDevicePointer(&mapped_device, slab->ptr, 0), "map GLM expert slab");
+            mapped.push_back(std::move(slab));
+        }
+        std::memcpy(mapped.back()->as<uint8_t>() + offset, data, bytes);
+        mapped_bytes += bytes;
+        return DeviceBuf::pooled_view(mapped_device + offset, bytes);
+    }
+#endif
+
+    DeviceBuf upload(const std::string& name, const uint8_t* data, size_t bytes, bool mtp = false) {
+        if (bytes != (mtp ? MTP_MATRIX : TRELLIS_BYTES)) throw std::runtime_error("unexpected GLM expert tensor size: " + name);
+#if defined(__HIP_PLATFORM_AMD__)
+        int layer;
+        if (std::sscanf(name.c_str(), "model.layers.%d", &layer) != 1)
+            throw std::runtime_error("invalid GLM expert name: " + name);
+        if (mtp) {
+            // Upload device tensors before pinning the final slabs, keeping the file cache available.
+            mtp_bytes += bytes;
+            if (mtp_bytes > MTP_DEVICE) return upload_mapped(data, bytes, MAPPED_BYTES + MTP_MAPPED);
+        } else if (layer >= FIRST_MOE && layer < FIRST_MOE + MAPPED_LAYERS) return upload_mapped(data);
+#endif
+        auto buf = device.try_alloc(bytes, SLAB_BYTES);
+        if (!buf.ptr) buf.ensure(bytes);
+        check_cuda(cudaMemcpy(buf.ptr, data, bytes, cudaMemcpyHostToDevice), "upload GLM expert");
+        return buf;
+    }
+};
+
 struct Qwen3CudaState {
     std::unique_ptr<speculative::Decoder> draft;
     std::unique_ptr<eagle::Model> eagle;
@@ -2620,6 +2687,7 @@ struct Qwen3CudaState {
     std::unordered_map<int, GraphEntry> decode_graphs;
 
     WeightArena weight_arena;
+    Glm5ExpertArena glm5_experts;
     lora::Adapters adapters;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
@@ -2661,6 +2729,9 @@ struct Qwen3CudaState {
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
     DeviceBuf image_grid;
     bool use_exl3 = false;
+    bool use_glm5 = false;
+    glm5::Engine glm;
+    std::unique_ptr<glm5::Rounds> glm_rounds;
     bool use_fitq = false;
     fitq_load::Store fitq_store;
     std::unique_ptr<qwen4::OffloadPool> qwen4_offload;
@@ -2943,7 +3014,7 @@ struct Qwen3CudaState {
     DeviceBuf take_scale(const std::string& key, int size) {
         // Newer checkpoints store half scales, including the per-output scale.
         // Older ones only store the signs, packed least-significant bit first.
-        if (raw_weights.count(key + "h")) return take_weight(key + "h", {size});
+        if (raw_weights.count(key + "h")) return take_weight(key + "h", {size}, use_glm5 ? 1u : 0u);
         auto signs = take_weight(key, {size / 16}, 6);
         DeviceBuf result;
         result.ensure(size * sizeof(__half));
@@ -3060,6 +3131,21 @@ struct Qwen3CudaState {
             result.dense = nullptr;
         }
         return result;
+    }
+
+    void glm_linear(const Linear& w, const __half* x, __half* y, int rows) {
+        if (w.weight.ptr) return glm_dense(w.weight.as<__half>(), x, y, rows, w.inputs, w.outputs);
+        int offset = 0;
+        for (const auto& m : w.quantized) {
+            exl3::project(stream, m, rows, w.inputs, w.outputs, x, y + offset, exl_scratch, false);
+            offset += m.outputs;
+        }
+        check_cuda(cudaGetLastError(), "GLM EXL3 projection");
+    }
+
+    void glm_dense(const __half* w, const __half* x, __half* y, int rows, int inputs, int outputs) {
+        if (!glm5::try_dense_gemv(stream, w, x, y, rows, inputs, outputs))
+            run_cublas_gemm(rows, outputs, inputs, x, w, y, false);
     }
 
     void apply_lora(const Linear& op, int rows, const DeviceBuf& input, DeviceBuf& output,
@@ -3477,20 +3563,22 @@ struct Qwen3CudaState {
             moved |= adapters.low.ensure(T_pad * adapters.max_rank * sizeof(float));
         }
         if (eagle) moved |= eagle->features.ensure(T_pad*3*H*sizeof(__nv_bfloat16));
-        if (use_exl3) {
+        if (use_exl3 && !use_glm5) {
             size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
             size_t samples = lm_head.quantized.empty() ? 0 : std::min<size_t>(NS_pad, exl3::chunk_rows);
             size_t projection = std::max(rows*exl_outputs, samples*V);
             size_t input = std::max(rows*exl_inputs, samples*H);
             moved |= exl_scratch.ensure(stream, input, projection);
         }
-        moved |= hidden_buf.ensure(T_pad * H * (use_exl3 ? sizeof(float) : sizeof(__nv_bfloat16)));
-        moved |= normed_buf.ensure(T_pad * H * sizeof(__nv_bfloat16));
-        moved |= qkv_buf.ensure(T_pad * QKV_DIM * sizeof(__nv_bfloat16));
-        moved |= q_buf.ensure(T_pad * Q_DIM * sizeof(__nv_bfloat16));
-        moved |= attn_out_buf.ensure(T_pad * Q_DIM * sizeof(__nv_bfloat16));
-        moved |= gate_up_buf.ensure(T_pad * (2 * I) * sizeof(__nv_bfloat16));
-        moved |= mlp_act_buf.ensure(T_pad * I * sizeof(__nv_bfloat16));
+        if (!use_glm5) {
+            moved |= hidden_buf.ensure(T_pad * H * (use_exl3 ? sizeof(float) : sizeof(__nv_bfloat16)));
+            moved |= normed_buf.ensure(T_pad * H * sizeof(__nv_bfloat16));
+            moved |= qkv_buf.ensure(T_pad * QKV_DIM * sizeof(__nv_bfloat16));
+            moved |= q_buf.ensure(T_pad * Q_DIM * sizeof(__nv_bfloat16));
+            moved |= attn_out_buf.ensure(T_pad * Q_DIM * sizeof(__nv_bfloat16));
+            moved |= gate_up_buf.ensure(T_pad * (2 * I) * sizeof(__nv_bfloat16));
+            moved |= mlp_act_buf.ensure(T_pad * I * sizeof(__nv_bfloat16));
+        }
         if (cfg.use_fp8 != 0) {
             moved |= act_fp8_buf.ensure(std::max<size_t>(T_pad, NS_pad) * max_act_k);
             if (stable_rows())
@@ -4150,6 +4238,19 @@ struct Qwen3CudaState {
             hot_blocks = tiered_cache::AUTO_GPU_KV_BLOCKS;
         if (hot_blocks == n_blocks) hot_blocks = 0;
 
+        if (use_glm5) {
+            if (dense_int4 || !use_exl3 || qwen4 || draft || cfg.int8_prefill)
+                throw std::runtime_error("GLM requires EXL3, FP16 KV and native prefill");
+            if (glm_rounds && glm_rounds->mtp) glm_rounds->mtp->load(*this);
+            glm.load(*this);
+            cublas_workspace.ensure(WORKSPACE_BYTES);
+            for (auto& slot : slots) slot.init();
+            penalty_state.finalize(cfg.vocab_size, glm5::max_sequences, stream);
+            (void)ensure_sampling_workspace(glm5::max_sequences);
+            init_state_pools();
+            finalized = true;
+            return;
+        }
         if (qwen4) {
             qwen4->tiered_kv_blocks = hot_blocks;
             if (qwen4_offload) {
@@ -4360,7 +4461,8 @@ struct Qwen3CudaState {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
         if (slot.pending) throw std::runtime_error("step slot still pending");
-        if ((eagle_rounds && eagle_rounds->pending) ||
+        if ((glm_rounds && glm_rounds->pending) ||
+            (eagle_rounds && eagle_rounds->pending) ||
             (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
             (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
             throw std::runtime_error("cannot call submit_step while a speculative round is pending");
@@ -4384,14 +4486,16 @@ struct Qwen3CudaState {
             throw std::runtime_error("adapter count must match sequence count");
         for (size_t i = 0; i < adapter_count; ++i)
             if (adapter_ids[i] > adapters.pending.size()) throw std::runtime_error("unknown LoRA adapter");
-        if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4) && seq_ids_len != num_seqs)) {
+        if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4 || use_glm5) && seq_ids_len != num_seqs)) {
             throw std::runtime_error("seq_ids length mismatch");
         }
-        if (qwen4) {
+        if (use_glm5 && (num_seqs > glm5::max_sequences || vision_len))
+            throw std::runtime_error("GLM supports up to four text sequences");
+        if (qwen4 || use_glm5) {
             for (size_t s = 0; s < num_seqs; ++s) {
                 for (size_t j = 0; j < s; ++j) {
                     if (seq_ids_ptr[s] == seq_ids_ptr[j]) {
-                        throw std::runtime_error("Qwen4 submit_step has duplicate seq_id");
+                        throw std::runtime_error("submit_step has duplicate seq_id");
                     }
                 }
             }
@@ -4493,12 +4597,12 @@ struct Qwen3CudaState {
                 any_penalties = true;
             }
         }
-        const bool defer_sample = has_logit_mask || any_penalties;
+        const bool defer_sample = use_glm5 || has_logit_mask || any_penalties;
         const size_t T = token_ids_len, NS = sample_token_indices_len;
         // Layout describes the forward only. Logit processing selects a sampling
         // variant after layout validation, independently of the request protocol.
         const size_t graph_limit = qwen4 ? qwen4::Engine::MAX_DECODE_GRAPH_BATCH : GRAPH_MAX_BATCH;
-        bool decode_layout = !vision_len && T == num_seqs && NS == num_seqs &&
+        bool decode_layout = !use_glm5 && !vision_len && T == num_seqs && NS == num_seqs &&
                              num_seqs <= graph_limit && max_blocks_per_seq <= size_t(graph_max_blocks);
 
         std::vector<uint8_t> vision_seqs;
@@ -4591,6 +4695,21 @@ struct Qwen3CudaState {
                 prev_sample_slots_ptr, prev_sample_slots_len, grouped_micro_chunk);
 
         // Reject invalid batches before recovery can clear the preceding step's exports.
+        glm5::Segment segments[glm5::max_sequences]{};
+        if (use_glm5) {
+            for (size_t s = 0; s < num_seqs; ++s) {
+                const int start = query_starts_ptr[s];
+                const int rows = query_starts_ptr[s + 1] - start;
+                const int pos = context_lens_ptr[s] - rows;
+                const int index = penalty_state.get_or_alloc_standalone_slot(seq_ids_ptr[s], stream);
+                if (index >= glm5::max_sequences || (pos && glm.length[index] != pos))
+                    throw std::runtime_error("GLM requires contiguous sequence state");
+                for (int j = 0; j < rows; ++j)
+                    if (positions_ptr[start + j] != uint32_t(pos + j))
+                        throw std::runtime_error("invalid GLM token position");
+                segments[s] = {index, pos, start, rows};
+            }
+        }
         bool q4_state_mutated = false;
         try {
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
@@ -4821,6 +4940,20 @@ struct Qwen3CudaState {
                                decode_layout, defer_sample);
             }
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
+        } else if (use_glm5) {
+            prepare_step_penalties();
+            StepMetadata device(d_meta_packed.ptr, T, NS, num_seqs);
+            for (size_t s = 0; s < num_seqs; ++s) {
+                const auto& seg = segments[s];
+                glm.length[seg.slot] = 0;
+                if (glm_rounds) glm_rounds->remember(*this, device.tokens + seg.start, seg.rows,
+                                                      seg.slot, seg.pos, out_tokens_dev.as<uint32_t>());
+            }
+            glm.forward(*this, device.tokens, T, segments, num_seqs, device.indices, NS, logits_buf.as<__half>());
+            if (glm_rounds && glm_rounds->mtp) {
+                for (size_t s = 0; s < num_seqs; ++s)
+                    glm_rounds->mtp->prefill(*this, segments[s], glm_rounds->history.as<uint32_t>());
+            }
         } else if (graph) {
             prepare_step_penalties();
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
@@ -4964,6 +5097,8 @@ struct Qwen3CudaState {
                 qwen4->set_committed_len(seq_ids_ptr[s], context_lens_ptr[s]);
             }
         }
+        if (use_glm5)
+            for (size_t s = 0; s < num_seqs; ++s) glm.length[segments[s].slot] = context_lens_ptr[s];
         slot.pending = true;
         last_count = NS;
         uint32_t submitted = next_slot;
@@ -4979,6 +5114,7 @@ struct Qwen3CudaState {
         cudaError_t sync_rc = cudaEventSynchronize(slot.copied);
         if (qwen4) qwen4_grouped_prefill.on_step_collected(index);
         if (sync_rc != cudaSuccess) {
+            if (glm_rounds) glm_rounds->poisoned = true;
             if (eagle_rounds) eagle_rounds->poisoned = true;
             if (qwen4_mtp_rounds && qwen4_mtp) qwen4_mtp->poisoned = true;
             if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->poisoned = true;
@@ -5535,8 +5671,8 @@ struct Qwen3CudaState {
         uint8_t reset_first
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
-        if (eagle_rounds && eagle_rounds->pending)
-            throw std::runtime_error("cannot seed penalties during an EAGLE3 round");
+        if ((glm_rounds && glm_rounds->pending) || (eagle_rounds && eagle_rounds->pending))
+            throw std::runtime_error("cannot seed penalties during a speculative round");
         if ((seen_tokens_len > 0 && !seen_tokens_ptr) || (gen_tokens_len > 0 && !gen_tokens_ptr)) {
             throw std::runtime_error("null token pointer in seed_penalty_state");
         }
@@ -6141,6 +6277,13 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
         if (!state || state->finalized || state->draft || state->qwen4_dflash2 || !state->raw_weights.empty()) {
             throw std::runtime_error("configure speculation once before loading weights");
         }
+        if (state->use_glm5) {
+            if ((vocab_size && vocab_size != state->cfg.vocab_size) || state->glm_rounds)
+                throw std::runtime_error("invalid GLM draft configuration");
+            state->glm_rounds = std::make_unique<glm5::Rounds>();
+            if (vocab_size) state->glm_rounds->mtp = std::make_unique<glm5::Mtp>();
+            return 0;
+        }
         if (state->qwen4 || CUDART_VERSION < 12080 || state->cfg.head_dim != 128 ||
             state->cfg.max_seq_len > INT_MAX - (speculative::max_batch+1)*eagle::candidates) {
             throw std::runtime_error("speculation requires CUDA 12.8+ and 128-wide heads");
@@ -6190,12 +6333,27 @@ int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
     return 0;
 }
 
+int32_t perfuse_cuda_configure_glm5(uint64_t handle) {
+    return ffi_call([&]() -> int32_t {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (!state || !state->use_exl3 || state->use_glm5 || state->qwen4 || state->draft ||
+            state->finalized || !state->raw_weights.empty())
+            throw std::runtime_error("configure GLM once before loading EXL3 weights");
+        const auto& c = state->cfg;
+        if (c.hidden_size != glm5::width || c.num_hidden_layers != glm5::layer_count ||
+            c.vocab_size != glm5::vocab || c.num_attention_heads != 64 || c.head_dim != 256)
+            throw std::runtime_error("unsupported GLM-5.3 Flash dimensions");
+        state->use_glm5 = true;
+        return 0;
+    });
+}
+
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len) {
     return ffi_call([&]() -> int32_t {
         if (!handle || !config) { set_error("invalid Qwen4 configuration"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-        if (state->qwen4 || state->draft || state->dense_int4 || state->finalized || !state->raw_weights.empty()) {
+        if (state->qwen4 || state->use_glm5 || state->draft || state->dense_int4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 must be configured once on an empty model without a draft");
         }
         if (state->cfg.use_fp8) {
@@ -6837,11 +6995,26 @@ int32_t perfuse_cuda_load_weight(
         }
 
         LoadedWeight lw;
-        if (raw_fitq) {
+        if (state->use_glm5 && dtype_code == 6 && name.find(".mlp.experts.") != std::string::npos) {
             lw.dtype = dtype_code;
-            lw.buf.ensure(data_len);
+            lw.buf = state->glm5_experts.upload(name, data_ptr, data_len);
+        } else if (state->glm_rounds && state->glm_rounds->mtp && state->glm_rounds->mtp->fp8 &&
+                   dtype_code == 0 && (name.rfind("model.layers.45.mlp.experts.", 0) == 0 ||
+                                       name.rfind("model.layers.45.mlp.shared_experts.", 0) == 0)) {
+            lw.dtype = dtype_code;
+            lw.buf = state->glm_rounds->mtp->upload_fp8(data_ptr, shape, state->stream);
+        } else if (state->glm_rounds && state->glm_rounds->mtp && dtype_code == 0 &&
+                   name.rfind("model.layers.45.mlp.experts.", 0) == 0) {
+            lw.dtype = dtype_code;
+            lw.buf = state->glm5_experts.upload(name, data_ptr, data_len, true);
+        } else if (raw_fitq || (state->use_glm5 && dtype_code != 8)) {
+            lw.dtype = dtype_code;
+            if (state->use_glm5 && state->weight_arena.can_alloc(data_len)) {
+                lw.buf = state->weight_arena.try_alloc(data_len);
+            }
+            if (!lw.buf.ptr) lw.buf.ensure(data_len);
             if (data_len > 0) {
-                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, data_len, cudaMemcpyHostToDevice), "upload FITQ weight");
+                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, data_len, cudaMemcpyHostToDevice), "upload raw weight");
             }
         } else if (dtype_code == 8) {
             if (shape_len) throw std::runtime_error("expected scalar codebook marker: " + name);
@@ -6916,6 +7089,7 @@ int32_t perfuse_cuda_is_healthy(uint64_t handle) {
     if (handle == 0) return 0;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     if (!state->finalized) return 0;
+    if (state->glm_rounds && state->glm_rounds->poisoned) return 0;
     if (state->eagle_rounds && state->eagle_rounds->poisoned) return 0;
     if (state->qwen4_mtp && state->qwen4_mtp->poisoned) return 0;
     if (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->poisoned) return 0;
@@ -6937,6 +7111,12 @@ int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
         return -1;
     }
     *out = state->qwen4_offload ? state->qwen4_offload->placement : PerfuseCudaMemoryInfo{};
+    if (state->use_glm5) {
+        out->expert_bytes = state->glm5_experts.mapped_bytes;
+        const size_t target = std::min<size_t>(out->expert_bytes, Glm5ExpertArena::MAPPED_BYTES);
+        out->experts = target / Glm5ExpertArena::EXPERT_BYTES +
+                       (out->expert_bytes - target) / (3 * Glm5ExpertArena::MTP_MATRIX);
+    }
     out->free_bytes = free_bytes;
     out->total_bytes = total_bytes;
     return 0;
@@ -7020,6 +7200,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
             return -1;
         }
         if (state->slots[0].pending || state->slots[1].pending ||
+            (state->glm_rounds && state->glm_rounds->pending) ||
             (state->eagle_rounds && state->eagle_rounds->pending) ||
             (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
             (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending) ||
@@ -7254,6 +7435,13 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
         state->sample_steps.erase(seq_id);
     }
     if (state->eagle_rounds) state->eagle_rounds->release(*state, seq_id);
+    if (state->use_glm5) {
+        auto it = state->penalty_state.standalone_seq_map.find(seq_id);
+        if (it != state->penalty_state.standalone_seq_map.end() &&
+            !state->glm.release(it->second, state->stream)) state->finalized = false;
+        if (it != state->penalty_state.standalone_seq_map.end() && state->glm_rounds && state->glm_rounds->mtp &&
+            !state->glm_rounds->mtp->attention.slots[it->second].release(state->stream)) state->finalized = false;
+    }
     state->penalty_state.release_seq(seq_id, state->qwen4 != nullptr);
     if (state->qwen4) {
         if (((state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
@@ -7490,14 +7678,18 @@ int32_t perfuse_cuda_submit_speculative_round_masked(
     };
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
-        if (!state->finalized || (!state->qwen4 && !state->eagle_rounds)) {
+        if (!state->finalized || (!state->qwen4 && !state->eagle_rounds && !state->glm_rounds)) {
             throw std::runtime_error("speculative rounds mode is not enabled and finalized");
         }
         if (!seqs || num_seqs == 0) {
             throw std::runtime_error("submit_speculative_round requires non-empty seqs");
         }
         const bool any_step_pending = state->slots[0].pending || state->slots[1].pending;
-        if (state->eagle_rounds) {
+        if (state->glm_rounds) {
+            *out_slot = state->glm_rounds->submit(
+                *state, any_step_pending, seqs, num_seqs, block_tables, block_tables_len,
+                external_draft_tokens, external_draft_tokens_len, out_drafts, out_drafts_len, mutated_gpu);
+        } else if (state->eagle_rounds) {
             *out_slot = state->eagle_rounds->submit(
                 *state, any_step_pending, seqs, num_seqs, block_tables, block_tables_len,
                 external_draft_tokens, external_draft_tokens_len, out_drafts, out_drafts_len, mutated_gpu);
@@ -7559,10 +7751,14 @@ int32_t perfuse_cuda_collect_speculative_round_masked(
     return ffi_call([&]() -> int32_t {
         if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        if (!state->finalized || (!state->qwen4 && !state->eagle_rounds)) {
+        if (!state->finalized || (!state->qwen4 && !state->eagle_rounds && !state->glm_rounds)) {
             throw std::runtime_error("speculative rounds mode is not enabled and finalized");
         }
-        if (state->eagle_rounds) {
+        if (state->glm_rounds) {
+            state->glm_rounds->collect(
+                *state, slot, masks, masks_len, out_tokens, out_tokens_len, out_counts, out_counts_len,
+                out_suffix_ready, out_suffix_ready_len);
+        } else if (state->eagle_rounds) {
             state->eagle_rounds->collect(
                 *state, slot, masks, masks_len, out_tokens, out_tokens_len, out_counts, out_counts_len,
                 out_suffix_ready, out_suffix_ready_len);

@@ -1,0 +1,104 @@
+namespace api
+
+priv fn glm5_tokenizer() -> tokenizer.Tokenizer needs { std.sys.Fs, std.sys.Env } fails { core.EngineError } {
+    if std.sys.Env.var("PERFUSE_GLM5_DIR") is .Some(dir) {
+        return tokenizer.Tokenizer.from_dir(dir)?
+    }
+    make_byte_test_tokenizer([
+        (300, "[gMASK]"), (301, "<sop>"), (302, "<|system|>"), (303, "<|user|>"),
+        (304, "<|assistant|>"), (305, "<|observation|>"),
+    ], [
+        (306, "<think>"), (307, "</think>"), (308, "<tool_call>"), (309, "</tool_call>"),
+        (310, "<arg_key>"), (311, "</arg_key>"), (312, "<arg_value>"), (313, "</arg_value>"),
+        (314, "<tool_response>"), (315, "</tool_response>"),
+    ])?
+}
+
+priv fn glm5_prompt(body: [u8]) -> Vec<u32> needs { PromptFormatter } fails { Error } {
+    let req = PromptFormatter.parse_request(body, .{})?
+    encode_chat_releasing_tools(mut req, true)?.token_ids
+}
+
+test "GLM5 matches the native multi-turn template, preserves reasoning and orders tool results" {
+    provide { std.sys.Host } {
+        let tok = glm5_tokenizer()?
+        provide { tokenizer.Encoding.Bpe(tok), PromptFormatter.Glm5 } {
+            let ids = glm5_prompt(r#"{"model":"glm","reasoning_effort":"high","messages":[
+                {"role":"system","content":"中文"},{"role":"user","content":"1+1？"},
+                {"role":"assistant","reasoning_content":"计算","content":"　2 "},
+                {"role":"user","content":[{"type":"text","text":"再加12"},"345？"]}
+            ]}"#)?
+            assert ids == tok.encode("[gMASK]<sop><|system|>Reasoning Effort: High<|system|>中文<|user|>1+1？<|assistant|><think>计算</think>2<|user|>再加12345？<|assistant|><think>")
+            if std.sys.Env.var("PERFUSE_GLM5_DIR").is_some() {
+                assert ids == [154822u32, 154824, 154826, 25062, 287, 29905, 371, 25, 5124, 154826, 102169,
+                    154827, 16, 10, 16, 11314, 154828, 154841, 99653, 154842, 17, 154827, 118792, 108714, 100461,
+                    11314, 154828, 154841]
+            }
+            let tools = glm5_prompt(r#"{"model":"glm","reasoning_effort":null,"chat_template_kwargs":{"reasoning_effort":"low","clear_thinking":true},
+                "tools":[{"type":"function","function":{"name":"get","description":"查询","strict":false}}],
+                "messages":[{"role":"assistant","content":"<think>old</think> OK "},{"role":"user","content":"天气"},
+                {"role":"assistant","content":"<think>查</think>","tool_calls":[
+                    {"id":"a","function":{"name":"get","arguments":"{\"city\":\"北京\",\"n\":3}"}},
+                    {"id":"b","function":{"name":"get","arguments":{}}}]},
+                {"role":"tool","tool_call_id":"b","content":"B"},{"role":"tool","tool_call_id":"a","content":"A"}]}"#)?
+            let text = tok.decode(tools.view_of(), false)
+            assert text.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>\n# Tools\n")
+            assert text.contains("\n<tools>\n{\"name\": \"get\", \"description\": \"查询\"}\n</tools>")
+            assert text.ends_with("<|assistant|><think></think>OK<|user|>天气<|assistant|><think>查</think><tool_call>get<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>n</arg_key><arg_value>3</arg_value></tool_call><tool_call>get</tool_call><|observation|><tool_response>A</tool_response><tool_response>B</tool_response><|assistant|><think>")
+            assert tools == tok.encode(text)
+
+            let replay = glm5_prompt(r#"{"model":"glm","chat_template_kwargs":{"clear_thinking":true},"messages":[
+                {"role":"assistant","reasoning_content":"","content":"print </think> literally","tool_calls":[
+                    {"id":"a","function":{"name":"get","arguments":{}}},{"id":"b","function":{"name":"get","arguments":{}}}]},
+                {"role":"tool","tool_call_id":"b","content":"B"},{"role":"tool","tool_call_id":"a","content":"A"},
+                {"role":"tool","tool_call_id":"b","content":"B2"},{"role":"user","content":"next"}]}"#)?
+            let history = tok.decode(replay.view_of(), false)
+            assert history.contains("<think></think>print </think> literally<tool_call>")
+            assert history.contains("<|observation|><tool_response>B</tool_response><tool_response>A</tool_response><tool_response>B2</tool_response>")
+        }
+    }
+}
+
+test "GLM5 HTTP chat separates reasoning, parses typed tool calls and honors no-thinking SSE stops" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = glm5_tokenizer()?
+        let fix = loopback_fixture_new(tok)?
+        defer loopback_fixture_close(move fix)
+        let endpoint = "/v1/chat/completions"
+        scope {
+            let engine_task = fork {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
+                    let prompt = tok.decode(req.prompt_ids.view_of(), false)
+                    let answer = if prompt.contains("# Tools") {
+                        "思考</think>查询<tool_call>weather<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>n</arg_key><arg_value>3</arg_value></tool_call>"
+                    } else {
+                        assert prompt == "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>你好<|assistant|><think></think>"
+                        if tok.vocab_size() == 154856 {
+                            assert req.prompt_ids == [154822u32, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154827, 109377, 154828, 154841, 154842]
+                        }
+                        "你好！END隐藏"
+                    }
+                    send_reply(fix.handle, move req, tok.encode(answer).view_of())
+                }
+            }
+            let server_task = fork { loopback_run_llm_server(fix, .{ protocol: .Glm5, model_id: "glm" }) }
+            defer std.tasks.Task.join_ok<()>(move engine_task)
+            defer std.tasks.Task.join_ok<()>(move server_task)
+            defer loopback_shutdown(fix)
+
+            let tool = test_post(fix.port, endpoint, "application/json", r#"{"model":"glm","messages":[{"role":"user","content":"天气"}],
+                "tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"n":{"type":"integer"}}}}}]}"#)?
+            let choice = std.json.Cursor.new(tool.body.view_of()).field("choices")?.index(0)?
+            assert choice.field("finish_reason")?.as_str()? == "tool_calls"
+            let msg = choice.field("message")?
+            assert msg.field("reasoning_content")?.as_str()? == "思考"
+            assert msg.field("content")?.as_str()? == "查询"
+            let call = msg.field("tool_calls")?.index(0)?.field("function")?
+            assert call.field("name")?.as_str()? == "weather"
+            assert call.field("arguments")?.as_str()? == r#"{"city":"北京","n":3}"#
+            let stream = test_post(fix.port, endpoint, "application/json", r#"{"model":"glm","messages":[{"role":"user","content":"你好"}],
+                "stream":true,"stop":"END","chat_template_kwargs":{"enable_thinking":false}}"#)?
+            assert_sse_stream_matches(stream.body.view_of(), true, "你好！", "stop", 0, false)?
+        }
+    }
+}

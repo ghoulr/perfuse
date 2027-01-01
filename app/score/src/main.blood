@@ -3,7 +3,7 @@ namespace score
 priv fn score(model: core.LoadedModel, tokens: Vec<u32>)
     needs { core.ModelRunner, backend_cuda.ScoreFfi, backend_cuda.CudaFfi, std.sys.Stdio }
     fails { core.EngineError, std.sys.IoError } {
-    let vocab = model.meta.config.vocab_size
+    let vocab = backend_cuda.logits_vocab(model.meta)
     let limit = model.meta.max_position_embeddings
     if limit > 0 && tokens.len() - 1 > limit.to_u64() {
         fail core.EngineError.InvalidConfig { msg: "prefix exceeds model context of $limit tokens" }

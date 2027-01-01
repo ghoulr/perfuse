@@ -6,6 +6,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --model-id NAME            Override the served model name
   --host HOST --port PORT    Bind to localhost, 127.0.0.1 or 0.0.0.0 (default 127.0.0.1:8000)
   --concurrent auto|N        Optional concurrency cap (default auto: elastic VRAM/KV-driven)
+  GLM-5.3 Flash defaults to 4 lanes, 256K on-demand FP16 KV and no prefix reuse.
   --max-queue N              In-flight request limit (default 64)
   --max-seq-len SIZE         Per-request context limit, K/M suffix (default: auto from model/pool, or 4096)
   --kv-cache-tokens SIZE     Unified KV cache pool size (GPU + Host LRU), K/M suffix (default: max(8K, max-seq-len))
@@ -16,7 +17,8 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --no-prefix-caching        Disable cross-request KV prefix reuse
   --no-vision-caching        Disable image feature reuse and in-flight deduplication
   --mtp [N|auto]             Qwen4 defaults to adaptive MTP unless --draft-model is set (1-7=fixed drafts, 0=off)
-  --draft-model ngram|DIR    Qwen4 DFlash2 or Qwen3-VL EAGLE3 directory, or greedy Qwen3 ngram
+  --draft-model ngram|DIR    Qwen4 DFlash2, Qwen3-VL EAGLE3 or GLM-5.3 NextN directory, or Qwen3/GLM-5.3 ngram
+  GLM-5.3 NextN uses indexed weights in DIR with greedy sampling and optional --mtp 1, 2 or 3.
   --max-draft-tokens N       Cap explicit verification width with --draft-model (adaptive by default)
   --vision                   Enable image input on the primary model
   --image-min-pixels N       Minimum image area before encoding (default 65536)
@@ -233,11 +235,11 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     }
     let image_limit = core.ImageLimit.from_pixels(image_max_pixels, image_min_pixels)?
     let mode = mtp ?? cli.MtpMode.Off
-    if mode != .Off && !draft_model.is_empty() {
-        fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
-    }
     if max_draft_tokens.is_some() && draft_model.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "--max-draft-tokens requires --draft-model" }
+    }
+    if max_draft_tokens.is_some() && mode is .Fixed(_) {
+        fail core.EngineError.InvalidConfig { msg: "--max-draft-tokens conflicts with fixed --mtp" }
     }
     let draft_steps = if mode is .Fixed(n) {
         if n >= max_batched_tokens {
@@ -245,9 +247,8 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         }
         n
     } else { max_draft_tokens ?? core.MAX_SPEC_DRAFTS }
-    let max_concurrent = if runner == .Pooling { 1u32 } else { explicit_concurrent ?? engine.DEFAULT_CONCURRENT }
     let engine_cfg = engine.Config {
-        max_concurrent,
+        max_concurrent: if runner == .Pooling { 1u32 } else { engine.DEFAULT_CONCURRENT },
         host_cache_tokens: 0u64,
         prefix_caching: kv_pool_req.prefix_caching,
         vision_caching,
@@ -293,6 +294,14 @@ priv fn run_server(
 } fails { core.EngineError } {
     let loaded = try {
         let probe = core.ModelRunner.inspect_model(cfg.model_dir, core.ModelOptions { use_fp8: cfg.use_fp8, enable_vision: cfg.enable_vision })?
+        if (cfg.mtp ?? .Off) != .Off && !cfg.draft_model.is_empty() {
+            if !probe.glm5 || cfg.draft_model == "ngram" {
+                fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
+            }
+            if cfg.mtp is .Some(.Fixed(n)) && n > 3u32 {
+                fail core.EngineError.InvalidConfig { msg: "GLM-5.3 supports at most 3 MTP drafts" }
+            }
+        }
         let draft_model = cli.resolve_draft_model(cfg.mtp, cfg.draft_model, probe.capabilities().speculative)
         let base_id = if cfg.model_id.is_empty() { probe.capabilities().default_model_id } else { cfg.model_id.clone() }
         if !cfg.lora_modules.is_empty() || cfg.embedding.is_some() {
@@ -317,6 +326,7 @@ priv fn run_server(
         probe.kv_cache_dtype = cfg.kv_cache_dtype
         let plan = probe.resolve_kv_pool_plan(cfg.kv_pool_req)?
         let engine_cfg = cfg.engine_cfg
+        engine_cfg.max_concurrent = cli.resolve_concurrent(cfg.explicit_concurrent, engine_cfg.max_concurrent, probe.arch_spec().max_concurrent)?
         engine_cfg.host_cache_tokens = plan.host_l2_tokens
 
         let active_kv_tokens = plan.active_kv_blocks.to_u64() * core.KV_BLOCK_SIZE.to_u64()

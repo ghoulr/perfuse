@@ -1587,6 +1587,33 @@ test "adapter-aware rounds preserve masked and sampled rows while ordinary greed
     }
 }
 
+test "serial drafts widen on sustained acceptance and back off on rejections" {
+    let st = std.sync.Shared.new_mutex(SpecMockState {
+        accept_pattern: [2u32, 2u32, 3u32, 3u32, 3u32, 4u32, 1u32, 1u32],
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    let wc = std.sync.Shared.new_mutex(WakeCounter {})
+    defer std.sync.Shared.release_mutex(move wc)
+    provide { SpecMockRunner(st, .None), CountingNotifier(wc) } {
+        let model = test_qwen4_model(32u32, 4u32, 128u32, true)?
+        defer core.LoadedModel.close(move model)
+        model.speculation = core.Speculation { max_drafts: 3, max_sequences: 1, adapt_by_rate: true }
+        let cfg = Config { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 32u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let ch = std.sync.Channel.new<TokenEvent>(64u64)
+        enqueue(Request.new([10u32, 11u32], 32u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert fin == .Some(.Length) && toks.len() == 32u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.drafts_seen[0] == 1u32 && s.drafts_seen[2] == 2u32
+            assert s.drafts_seen[6] == 3u32 && s.drafts_seen[7] == 1u32
+        })
+    }
+}
+
 test "general speculation: adaptive width, 31-token wide suffix trim, budget=1/2, and draft stats" {
     let st = std.sync.Shared.new_mutex(SpecMockState {
         accept_pattern: [4u32, 5u32, 8u32, 1u32, 1u32, 1u32, 3u32, 1u32],
@@ -11503,5 +11530,45 @@ test "explicit and prefill-only requests retain greedy and same-page checkpoints
             let (_, shared) = fresh.run_single(model, cfg, fork, 1, [], greedy, [point])
             assert shared == point
         }
+    }
+}
+
+test "GLM-5.3 cold replay keeps four recurrent slots contiguous and releases them for reuse" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let meta = dense_meta(16, false)
+        meta.glm5 = true
+        let loaded = core.ModelRunner.load_model(move meta, .{ num_kv_blocks: 4, block_size: 4 })?
+        let prepared = PreparedEngine.prepare(move loaded, .{ max_num_batched_tokens: 8 })?
+        defer PreparedEngine.close(move prepared)
+        let cfg = prepared.cfg
+        let model = prepared.model
+        assert cfg.max_concurrent == 4 && !prepared.cache.prefix_enabled
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let channels = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+        // Four prompts fill the pool. Decode forces preemption before any request can finish.
+        for _ in 0..4 {
+            let ch = std.sync.Channel.new<TokenEvent>(16)
+            enqueue(Request.new([11, 12], 6, .{ temperature: 0.7f32, seed: 123 },
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            channels.push_linear(move ch)
+        }
+        while !d.idle() { let _ = d.step(model, cfg) }
+        std.Vec.drain_with(move channels, { move ch =>
+            let (tokens, finish, cached) = collect_events_with_cache(move ch)
+            assert tokens.len() == 6 && finish == .Some(.Length) && cached == 0
+        })
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.step_batches_seq_ids[0].len() == 4 && s.preempt_calls > 0
+            assert s.seq_len.is_empty() && s.seq_state.is_empty() && s.seq_rng_step.is_empty()
+        })
+        let (first, _) = d.run_single(model, cfg, make_prompt(10, 13), 2)
+        let (second, cached) = d.run_single(model, cfg, make_prompt(10, 13), 2)
+        assert first == second && cached == 0 && cache_num_free(d.cache) == 4
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.seq_len.is_empty() && s.ckpt_saves == 0 && s.ckpt_restores == 0 && s.kv_copies == 0
+        })
     }
 }

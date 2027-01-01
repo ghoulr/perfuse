@@ -1112,7 +1112,7 @@ priv fn prepare_chat_request(
     tok: tokenizer.Vocabulary,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) -> PreparedGeneration needs { std.sys.Fs, PromptFormatter, OutputCodec } fails { Error } {
-    let chat_req = parse_chat_request(body, cfg.defaults)?
+    let chat_req = PromptFormatter.parse_request(body, cfg.defaults)?
     let adapter_id = resolve_model_adapter(chat_req.model, cfg.model_id, cfg.lora_names.view_of())?
     if (!PromptFormatter.supports_tools() || !OutputCodec.supports_tools()) && (!chat_req.tools.is_empty() || chat_req.has_tool_history) {
         fail Error.BadRequest {
@@ -2223,6 +2223,9 @@ pub fn serve_on_signals(
                 serve_with_adapters(move model, tok.vocab, move signals, options, move embedding)?
             }
             .Qwen4XmlTools => provide { PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
+                serve_with_adapters(move model, tok.vocab, move signals, options, move embedding)?
+            }
+            .Glm5 => provide { PromptFormatter.Glm5, OutputCodec.Glm5 } {
                 serve_with_adapters(move model, tok.vocab, move signals, options, move embedding)?
             }
         }

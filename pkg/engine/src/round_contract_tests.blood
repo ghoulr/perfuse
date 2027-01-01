@@ -61,9 +61,18 @@ priv fn check_peer(s: PeerCase, mut broken: Vec<verify.FailureId>) fails { core.
             widths != (if both { [2u32, 1u32] } else { [2u32] }) {
             broken.push(verify.FailureId.invariant("members", .Custom("unsafe peer or lost base row")))
         }
+        let greedy = core.Speculation { max_drafts: 3, max_sequences: 1, greedy_only: true }
+        let eligible = !s.masked && !s.penalty && !s.cancelled && !s.last_token && !s.adapter
+        if !spec_candidate(running[0], 128, greedy) || spec_candidate(running[1], 128, greedy) != eligible {
+            broken.push(verify.FailureId.invariant("greedy", .Custom("invalid greedy verification selection")))
+        }
         let work = next_work(running, mut waiting, .{ first: .None, limit: 2u64 }, cache, 128u64, spec, false)
         if !s.cancelled && (s.masked || s.penalty || s.single) && work.candidates == 0u64 {
             broken.push(verify.FailureId.invariant("relay", .Custom("peer disabled verification of the base row")))
+        }
+        running[0].sampling.temperature = 0.7f32
+        if spec_candidate(running[0], 128, greedy) {
+            broken.push(verify.FailureId.invariant("temperature", .Custom("random sample admitted for greedy verification")))
         }
     }
 }

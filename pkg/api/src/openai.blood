@@ -315,6 +315,10 @@ priv fn parse_include_usage_field(stream_options: Option<std.json.Cursor>) -> bo
 }
 
 pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> ChatRequest fails { Error } {
+    parse_chat_for_template(body, defaults, false)?
+}
+
+priv fn parse_chat_for_template(body: [u8], defaults: GenerationDefaults, glm5: bool) -> ChatRequest fails { Error } {
     try {
         let fields = scan_request_fields(body, "invalid JSON in chat completion request")?
         let model = parse_model_field(body, fields.model)?
@@ -327,19 +331,23 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
             span_cursor(body, fields.response_format),
             span_cursor(body, fields.tool_choice),
         )?
-        let tools = parse_tools_value_for_choice(span_cursor(body, fields.tools), structured.tool_choice)?
+        let tools = parse_tools_value_for_choice(span_cursor(body, fields.tools), structured.tool_choice, glm5)?
         validate_structured_options_for_tools(structured, tools.view_of())?
         let max_tokens = parse_max_tokens_fields(body, fields, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
         let sampling = parse_sampling_fields(body, fields, defaults.sampling)?
         let (stream, return_token_ids) = parse_output_flags(body, fields)?
         let include_usage = parse_include_usage_field(span_cursor(body, fields.stream_options))?
         let stop = parse_stop_value(span_cursor(body, fields.stop))?
-        let thinking = parse_thinking_controls_fields(
-            span_cursor(body, fields.enable_thinking),
-            span_cursor(body, fields.reasoning_effort),
-            span_cursor(body, fields.preserve_thinking),
-            span_cursor(body, fields.chat_template_kwargs),
-        )?
+        let thinking = if glm5 {
+            glm5_thinking(body, fields)?
+        } else {
+            parse_thinking_controls_fields(
+                span_cursor(body, fields.enable_thinking),
+                span_cursor(body, fields.reasoning_effort),
+                span_cursor(body, fields.preserve_thinking),
+                span_cursor(body, fields.chat_template_kwargs),
+            )?
+        }
         ChatRequest {
             model,
             part_messages: parsed_msgs.part_messages,

@@ -3,7 +3,7 @@ Verification & benchmark suite for Milestone J3:
   - Strata GPU-Assisted KV I/O (FP16 & INT4 KV + QSA pooled K + QSA MRoPE pos + MTP KV)
   - DeepInfer integrity verification (per-page & per-checkpoint 64-bit checksums, corruption rejection)
   - Multi-checkpoint L1 (GPU) + L2 (Host Pinned) pool & lazy host slab allocation
-  - Optional end-to-end 3.0 bpw Qwen4-35B-A3B zero-offload test (--model <dir>):
+  - Optional end-to-end EXL3 Qwen4-35B-A3B zero-offload test (--model <dir>):
       * A -> B -> A multi-prefix switch with non-aligned Exact-End (103 tokens) & block remapping
       * 31K (31,272 tokens) INT4 KV + 61.6 MiB Checkpoint PCIe offload/reload bandwidth & token-exactness
 
@@ -30,6 +30,7 @@ Build & run:
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -650,7 +651,7 @@ void test_subblock_tiered_strata_and_cow() {
 }
 
 // ============================================================================
-// Minimal Safetensors Loader for Real 3.0 bpw Qwen4-35B-A3B End-to-End Test
+// Minimal Safetensors Loader for Real EXL3 Qwen4-35B-A3B End-to-End Test
 // ============================================================================
 
 uint32_t dtype_from_str(const std::string& d) {
@@ -800,10 +801,10 @@ std::vector<uint32_t> run_decode_steps(
 }
 
 // ============================================================================
-// Test 4: Real 3.0 bpw Qwen4-35B-A3B Zero-Offload E2E Verification & PCIe Bench
+// Test 4: Real EXL3 Qwen4-35B-A3B Zero-Offload E2E Verification & PCIe Bench
 // ============================================================================
 
-void test_real_qwen4_3bpw(const std::string& model_dir) {
+void test_real_qwen4_exl3(const std::string& model_dir) {
     const uint32_t max_seq_len = 32768;
     const uint32_t block_size = 16;
     const uint32_t num_kv_blocks = 2048; // 32,768 tokens
@@ -868,9 +869,17 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     require_api(perfuse_cuda_configure_kv_cache_dtype(handle, PERFUSE_CUDA_KV_CACHE_INT4), "configure_kv_cache_dtype");
     require_api(perfuse_cuda_configure_qwen4_mtp_rounds(handle), "configure_qwen4_mtp_rounds");
 
-    std::printf("[INFO] Loading Qwen4-35B-A3B 3.0 bpw shards (zero offload, INT4 KV, MTP)...\n");
-    load_safetensors_shard(handle, model_dir + "/model-00001-of-00002.safetensors");
-    load_safetensors_shard(handle, model_dir + "/model-00002-of-00002.safetensors");
+    std::vector<std::string> shards;
+    for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+        const auto& path = entry.path();
+        if (path.filename().string().rfind("model-", 0) == 0 && path.extension() == ".safetensors")
+            shards.push_back(path.string());
+    }
+    require(!shards.empty(), "no Qwen4 EXL3 shards in " + model_dir);
+    std::sort(shards.begin(), shards.end());
+    std::printf("[INFO] Loading %zu Qwen4 EXL3 shards from %s (zero offload, INT4 KV, MTP)...\n",
+                shards.size(), model_dir.c_str());
+    for (const auto& path : shards) load_safetensors_shard(handle, path);
     require_api(perfuse_cuda_finalize(handle, num_kv_blocks, block_size), "finalize");
 
     // Configure 4M token Host Pinned L2 pool (262,144 pages, lazy slab allocation).
@@ -960,7 +969,7 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     perfuse_cuda_release_seq(handle, 3);
     perfuse_cuda_checkpoint_free(handle, ckpt_a);
     perfuse_cuda_kv_host_free(handle, a_host_slots.data(), a_host_slots.size(), a_host_gens.data(), a_host_gens.size());
-    require(perfuse_cuda_checkpoint_trim_gpu_pool(handle, 0) > 0, "trim_gpu_pool frees pooled 3.0bpw GPU ckpt");
+    require(perfuse_cuda_checkpoint_trim_gpu_pool(handle, 0) > 0, "trim_gpu_pool frees pooled GPU ckpt");
 
     for (size_t i = 0; i < ref_a.size(); ++i) {
         if (got_a[i] != ref_a[i]) {
@@ -968,10 +977,10 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
                                      ": got=" + std::to_string(got_a[i]) + " ref=" + std::to_string(ref_a[i]));
         }
     }
-    std::printf("[PASS] 3.0 bpw A->B->A Exact-End (103 tokens, non-aligned, remapped GPU blocks): 16/16 tokens exact match!\n");
+    std::printf("[PASS] EXL3 A->B->A Exact-End (103 tokens, non-aligned, remapped GPU blocks): 16/16 tokens exact match!\n");
 
     // ------------------------------------------------------------------------
-    // 4a-bis. 3.0 bpw Restored MTP Rounds + Back-to-Back copy_blocks + seq_id=0 (#1, #5, #10)
+    // 4a-bis. EXL3 Restored MTP Rounds + Back-to-Back copy_blocks + seq_id=0 (#1, #5, #10)
     // ------------------------------------------------------------------------
     std::vector<uint32_t> prompt_mtp(192);
     for (uint32_t i = 0; i < 192; ++i) {
@@ -1079,7 +1088,7 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
         34, 400, "L2-reloaded MTP rounds (400..411) must match cold MTP rounds exactly");
     perfuse_cuda_checkpoint_free(handle, ckpt_mtp);
     perfuse_cuda_kv_host_free(handle, mtp_hslots.data(), 12, mtp_hgens.data(), 12);
-    std::printf("[PASS] 3.0 bpw seq_id=0 MTP + back-to-back CoW (200..211 & 300..311) + L2 reload (400..411): 4 rounds (%zu tokens) x3 exact match!\n",
+    std::printf("[PASS] EXL3 seq_id=0 MTP + back-to-back CoW (200..211 & 300..311) + L2 reload (400..411): 4 rounds (%zu tokens) x3 exact match!\n",
                 tok_400_count);
 
     // ------------------------------------------------------------------------
@@ -1192,7 +1201,7 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     }
 
     const double total_l2_recover_ms = kv_load_ms + ckpt_load_ms + ckpt_restore_ms;
-    std::printf("[PASS] 3.0 bpw 31K (31,272 tok = %u INT4+QSA+MTP pages, %.1f MiB KV + %.2f MiB Ckpt): 8/8 tokens exact match!\n",
+    std::printf("[PASS] EXL3 31K (31,272 tok = %u INT4+QSA+MTP pages, %.1f MiB KV + %.2f MiB Ckpt): 8/8 tokens exact match!\n",
                 pages_31k, kv_total_bytes / (1024.0 * 1024.0),
                 static_cast<double>(info.checkpoint_bytes) / (1024.0 * 1024.0));
     std::printf("  Cold 31K prefill : %.1f ms\n", prefill_31k_ms);
@@ -1223,9 +1232,9 @@ int main(int argc, char** argv) {
         test_unaligned_cow_generation_and_overflow();
         test_subblock_tiered_strata_and_cow();
 
-        // Real 3.0 bpw RTX 4090 verification (when --model is supplied)
+        // Real Qwen4 EXL3 verification (when --model is supplied)
         if (!model_dir.empty()) {
-            test_real_qwen4_3bpw(model_dir);
+            test_real_qwen4_exl3(model_dir);
         }
 
         std::printf("ALL STATE CACHE & STRATA I/O TESTS PASSED\n");

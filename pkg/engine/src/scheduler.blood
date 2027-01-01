@@ -983,6 +983,7 @@ priv linear struct SeqState {
     generated_count: u32
     // Accepted drafts per round, in eighths of a token. Start at 1.5 drafts.
     recent_drafts: u32 = 12u32
+    acceptance_pct: u32 = 75u32
     full_rounds: u32 = 0u32
     suffix_ready: bool = false
     max_new_tokens: u32
@@ -4181,6 +4182,11 @@ priv fn seq_spec_draft_width(
     if !cfg.dynamic_draft || (spec.full_width_single && allow_wide_suffix) {
         return limit.to_u32()
     }
+    if spec.adapt_by_rate {
+        // The second and third serial drafts need progressively higher acceptance to pay for themselves.
+        let width = if s.acceptance_pct >= 88u32 { 3u32 } else if s.acceptance_pct >= 80u32 { 2u32 } else { 1u32 }
+        return std.num.min(width.to_u64(), limit).to_u32()
+    }
     // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.
     let width = if (s.recent_drafts >= 20u32 || s.full_rounds >= 2u32) && limit == ceiling.to_u64() { ceiling }
         else if s.recent_drafts > 12u32 { 4u32 }
@@ -4193,6 +4199,7 @@ priv fn seq_spec_draft_width(
 /// Accepts both retired decoding sequences and sequences whose in-flight `pending`
 /// ticket carries a sampled token (re-checked after draining `pending`).
 priv fn spec_candidate(s: SeqState, capacity: u64, spec: core.Speculation) -> bool {
+    if spec.greedy_only && !s.sampling.is_plain_greedy(s.grammar.is_some()) { return false }
     if !spec.can_verify(s.adapter_id) || is_cancelled(s.cancel) || s.pending_error.is_some() ||
         s.media_pending || !s.pending_events.is_empty() ||
         s.pending_finish || s.resources_released {
@@ -4596,7 +4603,9 @@ priv fn run_speculative_round(
     }
 
     // Record verification counters for valid submitted members even if delivery stops at EOS or disconnect.
-    if record_stats {
+    if record_stats && model.speculation.greedy_only {
+        Notifier.report_drafts(model.last_step_drafts())
+    } else if record_stats {
         for i in 0u64..b {
             if running[members[i]].pending_error.is_some() { continue }
             let cnt = out_counts[i]
@@ -4712,6 +4721,9 @@ priv fn run_speculative_round(
                 0u32
             }
             seq.recent_drafts = seq.recent_drafts - (seq.recent_drafts + 4u32) / 8u32 + std.num.min(accepted, model.speculation.max_drafts)
+            if model.speculation.adapt_by_rate && drafts > 0u32 {
+                seq.acceptance_pct = (7u32 * seq.acceptance_pct + 100u32 * accepted / drafts + 4u32) / 8u32
+            }
             seq.suffix_ready = suffix_ok
             seq.prev_computed = pos.to_u32()
             seq.num_computed = (pos + count).to_u32()
@@ -5158,8 +5170,10 @@ pub fn PreparedEngine.prepare(
             msg: "max_concurrent and max_num_batched_tokens must be positive"
         }
     }
-    let cache = cache_init(model, config)?
-    PreparedEngine { model, cache, cfg: config }
+    let cfg = config
+    cfg.max_concurrent = std.num.min(cfg.max_concurrent, model.meta.arch_spec().max_concurrent)
+    let cache = cache_init(model, cfg)?
+    PreparedEngine { model, cache, cfg }
 }
 
 pub fn PreparedEngine.is_healthy(p: PreparedEngine) -> bool needs { core.ModelRunner } {
