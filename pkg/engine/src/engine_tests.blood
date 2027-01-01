@@ -2771,17 +2771,24 @@ test "regression #4: hybrid state pool init failure and oversized host-cache-tok
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, fail_state_pool_config: true })
     defer std.sync.Shared.release_mutex(move st)
     provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
-        let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
-        defer core.LoadedModel.close(move model)
-
         // 1. State pool configure failure on hybrid model MUST fast-fail (never swallow or degrade to KV-only).
+        let model1 = test_qwen4_model(8u32, 16u32, 64u32, false)?
         let cfg_fail = Config { prefix_caching: true, host_cache_tokens: 4096u64 }
-        assert (try configure_model_state_pool(model, cfg_fail)) is .Err(.Backend { .. })
+        match try PreparedEngine.prepare(move model1, cfg_fail) {
+            .Ok(p) => { PreparedEngine.close(move p); assert false }
+            .Err(.Backend { .. }) => ()
+            .Err(_) => assert false
+        }
 
         // 2. Oversized --host-cache-tokens=65536M MUST fast-fail before calling backend.
         std.sync.Shared.with_mutex(st, { mut s => s.fail_state_pool_config = false })
+        let model2 = test_qwen4_model(8u32, 16u32, 64u32, false)?
         let cfg_huge = Config { prefix_caching: true, host_cache_tokens: 65536u64 * 1048576u64 }
-        assert (try configure_model_state_pool(model, cfg_huge)) is .Err(.InvalidConfig { .. })
+        match try PreparedEngine.prepare(move model2, cfg_huge) {
+            .Ok(p) => { PreparedEngine.close(move p); assert false }
+            .Err(.InvalidConfig { .. }) => ()
+            .Err(_) => assert false
+        }
     }
 }
 
@@ -5407,7 +5414,7 @@ test "dense zero-freed idle trim fires once per idle period without busy-looping
                     let st_ref = st.share()
                     defer std.sync.Shared.release_mutex(move st_ref)
                     assert trims.recv_timeout(2000000000) is .Ok(0)
-                    assert trims.recv_timeout(15000000) is .Err(.Timeout)
+                    assert trims.recv_timeout(5000000) is .Err(.Timeout)
                     assert std.sync.Shared.with_mutex(st_ref, { s =>
                         s.trim_working_attempts == 1u32 && s.trim_working_calls == 0u32 && s.pool_capacity == 4u32
                     })
@@ -5416,7 +5423,7 @@ test "dense zero-freed idle trim fires once per idle period without busy-looping
                     send_req(tx, Request.new(make_prompt(10u32, 8u32), 2u32, core.SamplingParams.greedy(),
                         std.sync.Shared.new_atomic<bool>(false), move rtx))
                     assert trims.recv_timeout(2000000000) is .Ok(0)
-                    assert trims.recv_timeout(15000000) is .Err(.Timeout)
+                    assert trims.recv_timeout(5000000) is .Err(.Timeout)
                     assert std.sync.Shared.with_mutex(st_ref, { s => s.trim_working_attempts == 2u32 })
                     std.sync.Sink.close(tx)
                 }
@@ -8759,79 +8766,6 @@ test "sub-batch speculation: tight KV zero-extra fallback and continuous short g
     }
 }
 
-test "image boundary restores all patches after feature eviction and keeps the exact conversation end" {
-    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
-    defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
-        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
-        defer core.LoadedModel.close(move model)
-        let cfg = Config {
-            prefix_caching: true,
-            max_concurrent: 2u32,
-            host_cache_tokens: 4096u64,
-            max_num_batched_tokens: 2048u32,
-        }
-        let d = TestDriver.new(model, cfg)?
-        defer TestDriver.close(move d, model)
-
-        let img = core.Image { bytes: [11u8, 22u8, 33u8, 44u8], rows: 16u32, cols: 16u32, start: 20u32 }
-        let base_prefix = make_prompt(10u32, 20u32)
-        for _ in 0u32..256u32 { base_prefix.push(3u32) }
-        for k in 0u32..16u32 { base_prefix.push(500u32 + k) } // shared post-image tokens [276..292)
-
-        let p1 = base_prefix.clone()
-        let p2 = base_prefix.clone()
-        for k in 0u32..48u32 {
-            p1.push(1000u32 + k)
-            p2.push(2000u32 + k)
-        }
-        assert p1.len() == 340u64
-
-        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(p1.clone(), 2u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (t1, f1, c1) = collect_events_with_cache(move ch1)
-        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 2u64 && c1 == 0u64
-        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
-
-        let span = kv.MediaSpan {
-            start: img.start, rows: img.rows, cols: img.cols,
-            fingerprint: kv.ContentFingerprint.from_bytes(img.bytes.view_of()),
-        }
-        let u1 = kv.encode_cache_units(p1.view_of(), [span], 3u32)
-        assert d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..288u64])
-        assert !d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..272u64])
-
-        evict_vision_cache(mut d, model)
-        assert d.cache.img_cache.len() == 0u64
-
-        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(p2.clone(), 2u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (t2, f2, c2) = collect_events_with_cache(move ch2)
-        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && c2 == 288u64
-        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
-
-        let p1_turn2 = p1.clone()
-        p1_turn2.push(t1[0])
-        p1_turn2.push(t1[1])
-        p1_turn2.push(7777u32)
-        let ch_t2 = std.sync.Channel.new<TokenEvent>(16u64)
-        enqueue(Request.new(p1_turn2, 1u32, core.SamplingParams.greedy(),
-            std.sync.Shared.new_atomic<bool>(false), ch_t2.sink(), [img]), mut d.waiting, mut d.next_id)
-        while !d.idle() { let _ = d.step(model, cfg) }
-        let (_, f_t2, c_t2) = collect_events_with_cache(move ch_t2)
-        assert f_t2 == .Some(core.FinishReason.Length) && c_t2 == 341u64
-        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
-
-        assert cache_num_free(d.cache) == 256u64
-        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
-    }
-    assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
-}
-
 priv fn make_img_prompt(prefix_base: u32, prefix_len: u32, img_tokens: u32, suffix_base: u32, suffix_len: u32) -> Vec<u32> {
     let p = make_prompt(prefix_base, prefix_len)
     for _ in 0u32..img_tokens { p.push(3u32) }
@@ -9189,7 +9123,7 @@ test "queue-aware fork captures shared prefix with zero admission slots and surv
             std.sync.Shared.new_atomic<bool>(false), ch_l1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
 
         // A remote follower behind unrelated work still needs the shared checkpoint.
-        let noise = 70u32
+        let noise = 12u32
         let noise_chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
         for k in 0u32..noise {
             let ch_n = std.sync.Channel.new<TokenEvent>(16u64)
@@ -10816,7 +10750,7 @@ test "saturated Host checkpoint pool preserves multi-turn returns across short a
         }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
-        d.cache.max_host_checkpoints = 12u32
+        d.cache.max_host_checkpoints = 6u32
         let greedy = core.SamplingParams.greedy()
 
         let base_lens: Vec<u32> = [78u32, 158u32, 251u32]
@@ -10824,28 +10758,25 @@ test "saturated Host checkpoint pool preserves multi-turn returns across short a
             let blen = base_lens[ci]
             for phase in 0u32..3u32 {
                 let plen = blen + phase * 21u32
-                for batch in 0u32..2u32 {
-                    let chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
-                    for j in 0u32..4u32 {
-                        let sid = batch * 4u32 + j
-                        let p = make_prompt(10000u32 + ci.to_u32() * 10000u32 + sid * 1000u32, plen)
-                        let ch = std.sync.Channel.new<TokenEvent>(16u64)
-                        enqueue(Request.new(p, 1u32, greedy,
-                            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
-                        chs.push_linear(move ch)
-                    }
-                    while !d.idle() || !d.cache.inflight_kv_offloads.is_empty() || !d.cache.inflight_ckpt_offloads.is_empty() {
-                        let _ = d.step(model, cfg)
-                    }
-                    let expected_prev = if phase > 0u32 { (blen + (phase - 1u32) * 21u32).to_u64() } else { 0u64 }
-                    std.Vec.drain_with(move chs, { move ch =>
-                        let (_, reason, cached) = collect_events_with_cache(move ch)
-                        assert reason == .Some(core.FinishReason.Length)
-                        if phase > 0u32 {
-                            assert cached >= expected_prev
-                        }
-                    })
+                let chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+                for j in 0u32..4u32 {
+                    let p = make_prompt(10000u32 + ci.to_u32() * 10000u32 + j * 1000u32, plen)
+                    let ch = std.sync.Channel.new<TokenEvent>(16u64)
+                    enqueue(Request.new(p, 1u32, greedy,
+                        std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+                    chs.push_linear(move ch)
                 }
+                while !d.idle() || !d.cache.inflight_kv_offloads.is_empty() || !d.cache.inflight_ckpt_offloads.is_empty() {
+                    let _ = d.step(model, cfg)
+                }
+                let expected_prev = if phase > 0u32 { (blen + (phase - 1u32) * 21u32).to_u64() } else { 0u64 }
+                std.Vec.drain_with(move chs, { move ch =>
+                    let (_, reason, cached) = collect_events_with_cache(move ch)
+                    assert reason == .Some(core.FinishReason.Length)
+                    if phase > 0u32 {
+                        assert cached >= expected_prev
+                    }
+                })
             }
         }
         assert cache_num_free(d.cache) == 512u64

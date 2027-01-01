@@ -139,22 +139,12 @@ void verify_prefill(TestState& st, const glm5::Ffn& f) {
     auto* x = ws.input.as<__half>();
     auto* y = ws.projected.as<float>();
     init_prefill<<<count * H / 256, 256, 0, st.stream>>>(x);
-    auto measure = [&](auto project) {
-        project();
-        check_cuda(cudaStreamSynchronize(st.stream), "warm up prefill");
-        const auto start = std::chrono::steady_clock::now();
-        for (int i = 0; i < 5; ++i) project();
-        check_cuda(cudaStreamSynchronize(st.stream), "time prefill");
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 5;
-    };
     auto compare = [&](const qwen4::ExpertPtrTable& table, int inputs, int outputs) {
-        double old_ms = measure([&] {
-            qwen4::launch_moe_grouped_down_slice(st.stream, x, groups, table, y,
-                qwen4::moe_grouped_max_tiles(count, E), inputs, outputs, 0, outputs);
-        });
+        qwen4::launch_moe_grouped_down_slice(st.stream, x, groups, table, y,
+            qwen4::moe_grouped_max_tiles(count, E), inputs, outputs, 0, outputs);
         auto ref = read_gpu(y, count * outputs);
         check_cuda(cudaMemsetAsync(y, 0, count * outputs * sizeof(float), st.stream), "clear prefill output");
-        double new_ms = measure([&] { launch_prefill(st.stream, x, groups, table, y, count, inputs, outputs); });
+        launch_prefill(st.stream, x, groups, table, y, count, inputs, outputs);
         auto got = read_gpu(y, count * outputs);
         double err = 0, norm = 0;
         for (size_t i = 0; i < ref.size(); ++i) {
@@ -163,8 +153,7 @@ void verify_prefill(TestState& st, const glm5::Ffn& f) {
             norm += ref[i] * ref[i];
         }
         const double rel = std::sqrt(err / norm);
-        std::printf("prefill rows=%d %d->%d old_ms=%.3f new_ms=%.3f speedup=%.3f relative_l2=%.6g\n",
-                    Chunk, inputs, outputs, old_ms, new_ms, old_ms / new_ms, rel);
+        std::printf("prefill rows=%d %d->%d relative_l2=%.6g\n", Chunk, inputs, outputs, rel);
         require(rel < 0.0001, "grouped prefill mismatch");
     };
     compare(f.routed_gate.table, H, I);
@@ -195,14 +184,6 @@ void verify(TestState& st, int layer) {
         if (rows > max_rows) continue;
         f.forward(st, x.as<__half>(), y.as<__half>(), rows, 0, 0);
         auto output = read_gpu(y.as<__half>(), rows * H);
-        if (rows == 1) {
-            const auto start = std::chrono::steady_clock::now();
-            for (int i = 0; i < 32; ++i) f.forward(st, x.as<__half>(), y.as<__half>(), rows, 0, i);
-            check_cuda(cudaStreamSynchronize(st.stream), "time FFN");
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            std::printf("layer=%d decode_us=%.2f\n", layer,
-                        std::chrono::duration<double, std::micro>(elapsed).count() / 32);
-        }
         for (int t : {0, 1, 64, 288}) {
             if (t >= rows) continue;
             auto& ref = t == 1 ? second : first;

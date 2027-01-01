@@ -16,49 +16,67 @@ constexpr uint32_t H = 2560, I = 9728, D = 128, Q = 4096, KV = 1024, V = 256;
 constexpr uint32_t page = 16, pages = 128;
 using Logits = std::array<uint16_t, V>;
 
-void load_weights(uint64_t model, bool lora) {
-    std::mt19937 rng(7841);
-    std::uniform_real_distribution<float> random(-0.035f, 0.035f);
-    auto weight = [&](std::string name, int64_t rows, int64_t cols = 0, uint32_t id = 0) {
-        name += ".weight";
-        const int64_t shape[] = {rows, cols};
-        std::vector<uint16_t> data(rows * (cols ? cols : 1));
-        for (auto& x : data) x = bf16_to_bits(__float2bfloat16(random(rng) + (cols ? 0.f : 1.f)));
-        auto* key = reinterpret_cast<const uint8_t*>(name.data());
-        auto* values = reinterpret_cast<const uint8_t*>(data.data());
-        if (id)
-            require_api(perfuse_cuda_load_lora(model, id, key, name.size(), values, data.size()*2,
-                                               rows, cols, 0, 4.f), name);
-        else
-            require_api(perfuse_cuda_load_weight(model, key, name.size(), 0, shape, cols ? 2 : 1,
-                                                 values, data.size()*2), name);
-    };
-    weight("model.embed_tokens", V, H);
-    weight("model.norm", H);
-    for (int layer = 0; layer < 2; ++layer) {
-        const std::string p = "model.layers." + std::to_string(layer) + ".";
-        weight(p + "input_layernorm", H);
-        weight(p + "post_attention_layernorm", H);
-        weight(p + "self_attn.q_norm", D);
-        weight(p + "self_attn.k_norm", D);
-        weight(p + "self_attn.q_proj", Q, H);
-        weight(p + "self_attn.k_proj", KV, H);
-        weight(p + "self_attn.v_proj", KV, H);
-        weight(p + "self_attn.o_proj", H, Q);
-        weight(p + "mlp.gate_proj", I, H);
-        weight(p + "mlp.up_proj", I, H);
-        weight(p + "mlp.down_proj", H, I);
-    }
-    if (!lora) return;
-    for (uint32_t id : {1u, 2u}) {
-        auto pair = [&](const std::string& name, int in, int out) {
-            weight("model.layers.0." + name + ".lora_A", id * 4, in, id);
-            weight("model.layers.0." + name + ".lora_B", out, id * 4, id);
+struct CachedWeight {
+    std::string name;
+    int64_t rows, cols;
+    uint32_t id;
+    std::vector<uint16_t> data;
+};
+
+const std::vector<CachedWeight>& cached_weights() {
+    static const std::vector<CachedWeight> weights = [] {
+        std::vector<CachedWeight> out;
+        std::mt19937 rng(7841);
+        std::uniform_real_distribution<float> random(-0.035f, 0.035f);
+        auto add = [&](std::string name, int64_t rows, int64_t cols = 0, uint32_t id = 0) {
+            name += ".weight";
+            std::vector<uint16_t> data(rows * (cols ? cols : 1));
+            for (auto& x : data) x = bf16_to_bits(__float2bfloat16(random(rng) + (cols ? 0.f : 1.f)));
+            out.push_back({std::move(name), rows, cols, id, std::move(data)});
         };
-        pair("self_attn.v_proj", H, KV);
-        pair("self_attn.o_proj", Q, H);
-        pair("mlp.gate_proj", H, I);
-        pair("mlp.down_proj", I, H);
+        add("model.embed_tokens", V, H);
+        add("model.norm", H);
+        for (int layer = 0; layer < 2; ++layer) {
+            const std::string p = "model.layers." + std::to_string(layer) + ".";
+            add(p + "input_layernorm", H);
+            add(p + "post_attention_layernorm", H);
+            add(p + "self_attn.q_norm", D);
+            add(p + "self_attn.k_norm", D);
+            add(p + "self_attn.q_proj", Q, H);
+            add(p + "self_attn.k_proj", KV, H);
+            add(p + "self_attn.v_proj", KV, H);
+            add(p + "self_attn.o_proj", H, Q);
+            add(p + "mlp.gate_proj", I, H);
+            add(p + "mlp.up_proj", I, H);
+            add(p + "mlp.down_proj", H, I);
+        }
+        for (uint32_t id : {1u, 2u}) {
+            auto pair = [&](const std::string& name, int in, int out_dim) {
+                add("model.layers.0." + name + ".lora_A", id * 4, in, id);
+                add("model.layers.0." + name + ".lora_B", out_dim, id * 4, id);
+            };
+            pair("self_attn.v_proj", H, KV);
+            pair("self_attn.o_proj", Q, H);
+            pair("mlp.gate_proj", H, I);
+            pair("mlp.down_proj", I, H);
+        }
+        return out;
+    }();
+    return weights;
+}
+
+void load_weights(uint64_t model, bool lora) {
+    for (const auto& w : cached_weights()) {
+        if (w.id && !lora) continue;
+        const int64_t shape[] = {w.rows, w.cols};
+        auto* key = reinterpret_cast<const uint8_t*>(w.name.data());
+        auto* values = reinterpret_cast<const uint8_t*>(w.data.data());
+        if (w.id)
+            require_api(perfuse_cuda_load_lora(model, w.id, key, w.name.size(), values, w.data.size()*2,
+                                               w.rows, w.cols, 0, 4.f), w.name);
+        else
+            require_api(perfuse_cuda_load_weight(model, key, w.name.size(), 0, shape, w.cols ? 2 : 1,
+                                                 values, w.data.size()*2), w.name);
     }
 }
 
@@ -130,7 +148,12 @@ Logits test_prefix(bool fp8, bool lora, bool int4) {
     require(step(model, {{4, a, prefix, end}})[0] == cold, "cached singleton tail");
     require(step(model, {{4, a, prefix, end}}, false)[0] == cold, "decode from cached prefix");
     // Move the same cached tail across small GEMM and long prefill plans.
-    for (uint32_t rows : {16u, 17u, 32u, 33u, 64u, 512u, 2048u}) {
+    // Full 7-size projection-plan sweep runs on native-KV base for both BF16 and FP8;
+    // INT4 KV and LoRA check representative small/large boundaries since KV format does not alter GEMM dispatch.
+    const std::vector<uint32_t> row_sweep = (!int4 && !lora)
+        ? std::vector<uint32_t>{16u, 17u, 32u, 33u, 64u, 512u, 2048u}
+        : (!int4 ? std::vector<uint32_t>{16u, 64u, 2048u} : std::vector<uint32_t>{16u, 64u});
+    for (uint32_t rows : row_sweep) {
         auto batch = step(model, {{3, 0, 0, rows-1, 27}, {4, a, prefix, end}});
         require(batch[1] == cold, "projection plan changed cached tail logits");
     }

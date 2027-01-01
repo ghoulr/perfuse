@@ -309,13 +309,6 @@ priv fn parse_thinking_controls_fields(
     resolve_thinking_controls(mut enable_opt, mut effort_opt, mut preserve_opt, kwargs_cur)?
 }
 
-pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails { std.json.Bad, Error } {
-    let enable_opt = read_opt_bool_strict_val(cur.get_field("enable_thinking")?, "enable_thinking")?
-    let effort_opt = read_opt_effort_strict_val(cur.get_field("reasoning_effort")?, "reasoning_effort")?
-    let preserve_opt = read_opt_bool_strict_val(cur.get_field("preserve_thinking")?, "preserve_thinking")?
-    resolve_thinking_controls(mut enable_opt, mut effort_opt, mut preserve_opt, cur.get_field("chat_template_kwargs")?)?
-}
-
 priv fn parse_tools_value_for_choice(
     tools_cur: Option<std.json.Cursor>,
     choice: ToolChoice,

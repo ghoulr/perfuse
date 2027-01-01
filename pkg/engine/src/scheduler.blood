@@ -240,18 +240,6 @@ priv fn checkpoint_limit(policy: core.PrefixCachePolicy, lanes: u32) -> u32 {
     policy.max_gpu_anchors + std.num.min(lanes, policy.max_host_anchors)
 }
 
-pub fn configure_model_state_pool(
-    model: core.LoadedModel,
-    config: Config,
-) -> core.StatePoolInfo needs { core.ModelRunner } fails { core.EngineError } {
-    let spec = model.meta.arch_spec()
-    if !model.supports_state_pool() || !spec.reuse_prefix(config.prefix_caching) {
-        return core.StatePoolInfo {}
-    }
-    let policy = core.PrefixCachePolicy.from_arch_spec(spec, host_anchor_backing_tokens(model, config))
-    configure_state_pool(model, config, policy)?
-}
-
 priv fn configure_state_pool(
     model: core.LoadedModel,
     config: Config,

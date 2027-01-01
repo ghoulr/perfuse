@@ -873,6 +873,23 @@ priv fn assert_plan_compatible(meta: ModelMeta, plan: KvPoolPlan) fails { Engine
     }
 }
 
+priv fn assert_kv_plan(
+    meta: ModelMeta,
+    req: KvPoolRequest,
+    max_seq: u32,
+    total_tok: u64,
+    gpu_tok: u64,
+    active_blks: u32,
+    gpu_arg: u32,
+    host_l2: u64,
+) fails { EngineError } {
+    let p = meta.resolve_kv_pool_plan(req)?
+    assert p.max_seq_len == max_seq && p.total_kv_tokens == total_tok
+    assert p.gpu_kv_tokens == gpu_tok && p.active_kv_blocks == active_blks
+    assert p.gpu_kv_blocks_arg == gpu_arg && p.host_l2_tokens == host_l2
+    assert_plan_compatible(meta, p)?
+}
+
 test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast-fail validation" {
     let base_cfg = ModelConfig {
         vocab_size: 248320u32, hidden_size: 2048u32, intermediate_size: 512u32,
@@ -881,381 +898,102 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
         tie_word_embeddings: 0u8,
     }
     let q4_int4 = ModelMeta {
-        qwen4: .Some(test_qwen4_config()),
-        kv_cache_dtype: .Int4,
-        max_position_embeddings: 1048576u32,
-        config: base_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        qwen4: .Some(test_qwen4_config()), kv_cache_dtype: .Int4,
+        max_position_embeddings: 1048576u32, config: base_cfg,
+        eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     let q3_cfg = base_cfg
     q3_cfg.head_dim = 128u32
     let q3_fp16 = ModelMeta {
-        kv_cache_dtype: .Fp16,
-        max_position_embeddings: 262144u32,
-        config: q3_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        kv_cache_dtype: .Fp16, max_position_embeddings: 262144u32, config: q3_cfg,
+        eos_token_ids: [1u32], bos_token_id: 1u32,
     }
 
-    // 1. Default (neither --kv-cache-tokens nor --context): 4096 seq, 8K GPU pool, 0 L2.
-    let p_def = q4_int4.resolve_kv_pool_plan(KvPoolRequest {})?
-    assert p_def.max_seq_len == 4096u32 && p_def.total_kv_tokens == 8192u64
-    assert p_def.gpu_kv_tokens == 8192u64 && p_def.active_kv_blocks == 512u32
-    assert p_def.gpu_kv_blocks_arg == 0u32 && p_def.host_l2_tokens == 0u64
-    assert_plan_compatible(q4_int4, p_def)?
-
-    // 2. 1-flag Qwen4 INT4 --kv-cache-tokens 256K: pure GPU, max_seq_len=256K, host_l2=0.
-    let p_256k = q4_int4.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 262144u64 })?
-    assert p_256k.max_seq_len == 262144u32 && p_256k.total_kv_tokens == 262144u64
-    assert p_256k.gpu_kv_tokens == 262144u64 && p_256k.active_kv_blocks == 16384u32
-    assert p_256k.gpu_kv_blocks_arg == 0u32 && p_256k.host_l2_tokens == 0u64
-    assert_plan_compatible(q4_int4, p_256k)?
-
-    // 3. 1-flag Qwen4 INT4 --kv-cache-tokens 1M: auto 64K tiered, max_seq_len=1M, host_l2=0.
-    let p_1m = q4_int4.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 1048576u64 })?
-    assert p_1m.max_seq_len == 1048576u32 && p_1m.total_kv_tokens == 1048576u64
-    assert p_1m.gpu_kv_tokens == 65536u64 && p_1m.active_kv_blocks == 65536u32
-    assert p_1m.gpu_kv_blocks_arg == 4096u32 && p_1m.host_l2_tokens == 0u64
-    assert_plan_compatible(q4_int4, p_1m)?
-
-    // 4. 2-flag Qwen4 INT4 --kv-cache-tokens 4M --gpu-kv-tokens 128K: 1M tiered active + 3M L2 = 4M total.
-    let p_4m = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-    })?
-    assert p_4m.max_seq_len == 1048576u32 && p_4m.total_kv_tokens == 4194304u64
-    assert p_4m.gpu_kv_tokens == 131072u64 && p_4m.active_kv_blocks == 65536u32
-    assert p_4m.gpu_kv_blocks_arg == 8192u32 && p_4m.host_l2_tokens == 3145728u64
-    assert_plan_compatible(q4_int4, p_4m)?
-
-    // 5. Qwen4 INT4 --kv-cache-tokens 4M --gpu-kv-tokens 256K --context 256K: pure GPU 256K + 3.75M L2.
-    let p_pure = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 262144u64,
-        max_seq_len: 262144u32,
-    })?
-    assert p_pure.max_seq_len == 262144u32 && p_pure.total_kv_tokens == 4194304u64
-    assert p_pure.gpu_kv_tokens == 262144u64 && p_pure.active_kv_blocks == 16384u32
-    assert p_pure.gpu_kv_blocks_arg == 0u32 && p_pure.host_l2_tokens == 3932160u64
-    assert_plan_compatible(q4_int4, p_pure)?
-
-    // 6. Qwen4 INT4 --kv-cache-tokens 320K --gpu-kv-tokens 320K: explicit full GPU > 256K disables auto-tiering.
-    let p_320k = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 327680u64,
-        gpu_kv_tokens: 327680u64,
-    })?
-    assert p_320k.max_seq_len == 327680u32 && p_320k.total_kv_tokens == 327680u64
-    assert p_320k.gpu_kv_tokens == 327680u64 && p_320k.active_kv_blocks == 20480u32
-    assert p_320k.gpu_kv_blocks_arg == 20480u32 && p_320k.host_l2_tokens == 0u64
-    assert_plan_compatible(q4_int4, p_320k)?
-
-    // 7. Qwen3 FP16 --kv-cache-tokens 1M --gpu-kv-tokens 32K: pure GPU 32K + 992K L2, auto max_seq_len=32K.
-    let p_q3 = q3_fp16.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: 32768u64,
-    })?
-    assert p_q3.max_seq_len == 32768u32 && p_q3.total_kv_tokens == 1048576u64
-    assert p_q3.gpu_kv_tokens == 32768u64 && p_q3.active_kv_blocks == 2048u32
-    assert p_q3.gpu_kv_blocks_arg == 0u32 && p_q3.host_l2_tokens == 1015808u64
-    assert_plan_compatible(q3_fp16, p_q3)?
-
-    // 8. Qwen3 FP16 auto GPU with --kv-cache-tokens 1M (both auto and explicit max_seq_len).
-    let p_q3_auto = q3_fp16.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 1048576u64 })?
-    assert p_q3_auto.max_seq_len == 65536u32 && p_q3_auto.gpu_kv_tokens == 65536u64
-    assert p_q3_auto.active_kv_blocks == 4096u32 && p_q3_auto.gpu_kv_blocks_arg == 0u32
-    assert p_q3_auto.host_l2_tokens == 983040u64
-    assert_plan_compatible(q3_fp16, p_q3_auto)?
-
-    let p_q3_128k = q3_fp16.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        max_seq_len: 131072u32,
-    })?
-    assert p_q3_128k.max_seq_len == 131072u32 && p_q3_128k.gpu_kv_tokens == 131072u64
-    assert p_q3_128k.active_kv_blocks == 8192u32 && p_q3_128k.gpu_kv_blocks_arg == 0u32
-    assert p_q3_128k.host_l2_tokens == 917504u64
-    assert_plan_compatible(q3_fp16, p_q3_128k)?
-
-    // 9. --no-prefix-caching zeros host_l2_tokens on both tiered and non-tiered plans.
-    let p_q3_noprefix = q3_fp16.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: 32768u64,
-        prefix_caching: false,
-    })?
-    assert p_q3_noprefix.active_kv_blocks == 2048u32 && p_q3_noprefix.host_l2_tokens == 0u64
-    assert p_q3_noprefix.total_kv_tokens == 32768u64
-    assert_plan_compatible(q3_fp16, p_q3_noprefix)?
-
-    let p_q4_noprefix = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        prefix_caching: false,
-    })?
-    assert p_q4_noprefix.max_seq_len == 1048576u32
-    assert p_q4_noprefix.active_kv_blocks == 262144u32 && p_q4_noprefix.gpu_kv_blocks_arg == 8192u32
-    assert p_q4_noprefix.host_l2_tokens == 0u64 && p_q4_noprefix.total_kv_tokens == 4194304u64
-    assert_plan_compatible(q4_int4, p_q4_noprefix)?
-
-    // 9b. --no-prefix-caching on tiered-KV clamps huge --kv-cache-tokens to MAX_TIERED_ACTIVE_BLOCKS (8M),
-    // and activates tiered active pool even when max_seq_len == gpu_kv_tokens.
-    let p_q4_noprefix_cap = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 16777216u64,
-        gpu_kv_tokens: 131072u64,
-        prefix_caching: false,
-    })?
-    assert p_q4_noprefix_cap.max_seq_len == 1048576u32
-    assert p_q4_noprefix_cap.active_kv_blocks == MAX_TIERED_ACTIVE_BLOCKS && p_q4_noprefix_cap.gpu_kv_blocks_arg == 8192u32
-    assert p_q4_noprefix_cap.host_l2_tokens == 0u64 && p_q4_noprefix_cap.total_kv_tokens == 8388608u64
-    assert_plan_compatible(q4_int4, p_q4_noprefix_cap)?
-
-    let p_q4_noprefix_256k = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 262144u64,
-        max_seq_len: 262144u32,
-        prefix_caching: false,
-    })?
-    assert p_q4_noprefix_256k.max_seq_len == 262144u32
-    assert p_q4_noprefix_256k.active_kv_blocks == 262144u32 && p_q4_noprefix_256k.gpu_kv_blocks_arg == 16384u32
-    assert p_q4_noprefix_256k.host_l2_tokens == 0u64 && p_q4_noprefix_256k.total_kv_tokens == 4194304u64
-    assert_plan_compatible(q4_int4, p_q4_noprefix_256k)?
-
-    // 9c. Explicit --active-kv-tokens decouples active tiered KV pool from max_seq_len.
-    // 4M active + 0 L2 with prefix caching enabled.
-    let p_act_4m = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 4194304u64,
-        prefix_caching: true,
-    })?
-    assert p_act_4m.max_seq_len == 1048576u32 && p_act_4m.total_kv_tokens == 4194304u64
-    assert p_act_4m.gpu_kv_tokens == 131072u64 && p_act_4m.active_kv_blocks == 262144u32
-    assert p_act_4m.gpu_kv_blocks_arg == 8192u32 && p_act_4m.host_l2_tokens == 0u64
-    assert_plan_compatible(q4_int4, p_act_4m)?
-
-    // 4M active + 4M L2 = 8M total.
-    let p_act_4m_l2 = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 8388608u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 4194304u64,
-        prefix_caching: true,
-    })?
-    assert p_act_4m_l2.max_seq_len == 1048576u32 && p_act_4m_l2.total_kv_tokens == 8388608u64
-    assert p_act_4m_l2.gpu_kv_tokens == 131072u64 && p_act_4m_l2.active_kv_blocks == 262144u32
-    assert p_act_4m_l2.gpu_kv_blocks_arg == 8192u32 && p_act_4m_l2.host_l2_tokens == 4194304u64
-    assert_plan_compatible(q4_int4, p_act_4m_l2)?
-
-    // 8M active (exact MAX_TIERED_ACTIVE_BLOCKS boundary) + 0 L2.
-    let p_act_8m = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 8388608u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 8388608u64,
-        prefix_caching: true,
-    })?
-    assert p_act_8m.max_seq_len == 1048576u32 && p_act_8m.active_kv_blocks == MAX_TIERED_ACTIVE_BLOCKS
-    assert p_act_8m.gpu_kv_blocks_arg == 8192u32 && p_act_8m.host_l2_tokens == 0u64
-    assert_plan_compatible(q4_int4, p_act_8m)?
-
-    // Explicit --active-kv-tokens > gpu_kv_tokens activates tiered KV even when max_seq_len == gpu_kv_tokens.
-    let p_act_decoupled = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 262144u64,
-        active_kv_tokens: 1048576u64,
-        max_seq_len: 262144u32,
-        prefix_caching: true,
-    })?
-    assert p_act_decoupled.max_seq_len == 262144u32 && p_act_decoupled.total_kv_tokens == 4194304u64
-    assert p_act_decoupled.gpu_kv_tokens == 262144u64 && p_act_decoupled.active_kv_blocks == 65536u32
-    assert p_act_decoupled.gpu_kv_blocks_arg == 16384u32 && p_act_decoupled.host_l2_tokens == 3145728u64
-    assert_plan_compatible(q4_int4, p_act_decoupled)?
-
-    // Unaligned active_kv_tokens rounds up to KV_BLOCK_SIZE.
-    let p_act_unaligned = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 2097153u64, // 2M + 1 -> rounds up to 2M + 16
-        prefix_caching: true,
-    })?
-    assert p_act_unaligned.active_kv_blocks == 131073u32
-    assert p_act_unaligned.host_l2_tokens == 4194304u64 - 2097168u64
-    assert_plan_compatible(q4_int4, p_act_unaligned)?
+    // 1-9c. Unified pool modes, auto-tiering, --no-prefix-caching, and --active-kv-tokens.
+    assert_kv_plan(q4_int4, KvPoolRequest {}, 4096, 8192, 8192, 512, 0, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 262144 }, 262144, 262144, 262144, 16384, 0, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 1048576 }, 1048576, 1048576, 65536, 65536, 4096, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072 }, 1048576, 4194304, 131072, 65536, 8192, 3145728)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 262144, max_seq_len: 262144 }, 262144, 4194304, 262144, 16384, 0, 3932160)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 327680, gpu_kv_tokens: 327680 }, 327680, 327680, 327680, 20480, 20480, 0)?
+    assert_kv_plan(q3_fp16, KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 32768 }, 32768, 1048576, 32768, 2048, 0, 1015808)?
+    assert_kv_plan(q3_fp16, KvPoolRequest { kv_cache_tokens: 1048576 }, 65536, 1048576, 65536, 4096, 0, 983040)?
+    assert_kv_plan(q3_fp16, KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 32768, prefix_caching: false }, 32768, 32768, 32768, 2048, 0, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, prefix_caching: false }, 1048576, 4194304, 131072, 262144, 8192, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 16777216, gpu_kv_tokens: 131072, prefix_caching: false }, 1048576, 8388608, 131072, MAX_TIERED_ACTIVE_BLOCKS, 8192, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 262144, max_seq_len: 262144, prefix_caching: false }, 262144, 4194304, 262144, 262144, 16384, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, active_kv_tokens: 4194304 }, 1048576, 4194304, 131072, 262144, 8192, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 8388608, gpu_kv_tokens: 131072, active_kv_tokens: 4194304 }, 1048576, 8388608, 131072, 262144, 8192, 4194304)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 8388608, gpu_kv_tokens: 131072, active_kv_tokens: 8388608 }, 1048576, 8388608, 131072, MAX_TIERED_ACTIVE_BLOCKS, 8192, 0)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 262144, active_kv_tokens: 1048576, max_seq_len: 262144 }, 262144, 4194304, 262144, 65536, 16384, 3145728)?
+    assert_kv_plan(q4_int4, KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, active_kv_tokens: 2097153 }, 1048576, 4194304, 131072, 131073, 8192, 4194304u64 - 2097168u64)?
 
     // 10. Fast-fail error cases.
-    // Non-tiered explicit max_seq_len > gpu_kv_tokens.
-    assert (try q3_fp16.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: 32768u64,
-        max_seq_len: 65536u32,
-    })).is_err()
-    // kv_cache_tokens < max_seq_len.
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 32768u64,
-        max_seq_len: 65536u32,
-    })).is_err()
-    // gpu_kv_tokens > kv_cache_tokens.
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 262144u64,
-        gpu_kv_tokens: 524288u64,
-    })).is_err()
-    // Tiered gpu_kv_tokens < 16K minimum.
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: 8192u64,
-    })).is_err()
-    // Oversized kv_cache_tokens exceeding uint32 page limit.
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 68719476736u64,
-    })).is_err()
-    // u64.MAX alignment overflow in kv_cache_tokens and gpu_kv_tokens.
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: std.u64.MAX,
-    })).is_err()
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: std.u64.MAX,
-    })).is_err()
-    // Invalid --active-kv-tokens fast-fail cases:
-    // alignment overflow
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: std.u64.MAX,
-    })).is_err()
-    // active_kv_tokens < seq_aligned
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 524288u64,
-    })).is_err()
-    // active_kv_tokens > total_kv_tokens
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 2097152u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 4194304u64,
-    })).is_err()
-    // active_kv_tokens > max_tiered_active_tokens (8M)
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 16777216u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 8388624u64,
-    })).is_err()
-    // active_kv_tokens > gpu_kv_tokens on non-tiered models (Qwen3 FP16 and Qwen4 FP16)
-    assert (try q3_fp16.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: 32768u64,
-        active_kv_tokens: 65536u64,
-    })).is_err()
     let q4_fp16 = ModelMeta {
-        qwen4: .Some(test_qwen4_config()),
-        kv_cache_dtype: .Fp16,
-        max_position_embeddings: 1048576u32,
-        config: base_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        qwen4: .Some(test_qwen4_config()), kv_cache_dtype: .Fp16,
+        max_position_embeddings: 1048576u32, config: base_cfg,
+        eos_token_ids: [1u32], bos_token_id: 1u32,
     }
-    assert (try q4_fp16.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        active_kv_tokens: 1048576u64,
-    })).is_err()
-    // explicit gpu_kv_tokens > active_kv_tokens
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 131072u64,
-        max_seq_len: 65536u32,
-        active_kv_tokens: 65536u64,
-    })).is_err()
-    // tiered activation via active_kv_tokens with gpu_kv_tokens < 16K minimum
-    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 4194304u64,
-        gpu_kv_tokens: 8192u64,
-        max_seq_len: 8192u32,
-        active_kv_tokens: 1048576u64,
-    })).is_err()
+    for req in [
+        KvPoolRequest { kv_cache_tokens: 32768, max_seq_len: 65536 },
+        KvPoolRequest { kv_cache_tokens: 262144, gpu_kv_tokens: 524288 },
+        KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 8192 },
+        KvPoolRequest { kv_cache_tokens: 68719476736 },
+        KvPoolRequest { kv_cache_tokens: std.u64.MAX },
+        KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: std.u64.MAX },
+        KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, active_kv_tokens: std.u64.MAX },
+        KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, active_kv_tokens: 524288 },
+        KvPoolRequest { kv_cache_tokens: 2097152, gpu_kv_tokens: 131072, active_kv_tokens: 4194304 },
+        KvPoolRequest { kv_cache_tokens: 16777216, gpu_kv_tokens: 131072, active_kv_tokens: 8388624 },
+        KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, max_seq_len: 65536, active_kv_tokens: 65536 },
+        KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 8192, max_seq_len: 8192, active_kv_tokens: 1048576 },
+    ] {
+        assert (try q4_int4.resolve_kv_pool_plan(req)).is_err()
+    }
+    assert (try q3_fp16.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 32768, max_seq_len: 65536 })).is_err()
+    assert (try q3_fp16.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 32768, active_kv_tokens: 65536 })).is_err()
+    assert (try q4_fp16.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 4194304, gpu_kv_tokens: 131072, active_kv_tokens: 1048576 })).is_err()
 
     // 11. Edge max_position_embeddings: missing (0 -> 256K fallback), tiny (< 4096), and huge (clamped).
     let q4_no_pos = ModelMeta {
-        qwen4: .Some(test_qwen4_config()),
-        kv_cache_dtype: .Int4,
-        max_position_embeddings: 0u32,
-        config: base_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        qwen4: .Some(test_qwen4_config()), kv_cache_dtype: .Int4,
+        max_position_embeddings: 0u32, config: base_cfg, eos_token_ids: [1u32], bos_token_id: 1u32,
     }
-    let p_no_pos = q4_no_pos.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 1048576u64 })?
-    assert p_no_pos.max_seq_len == 262144u32 && p_no_pos.gpu_kv_tokens == 65536u64
-    assert p_no_pos.active_kv_blocks == 16384u32 && p_no_pos.gpu_kv_blocks_arg == 4096u32
-    assert p_no_pos.host_l2_tokens == 786432u64 && p_no_pos.total_kv_tokens == 1048576u64
-    assert_plan_compatible(q4_no_pos, p_no_pos)?
+    assert_kv_plan(q4_no_pos, KvPoolRequest { kv_cache_tokens: 1048576 }, 262144, 1048576, 65536, 16384, 4096, 786432)?
 
     let q3_tiny_pos = ModelMeta {
-        kv_cache_dtype: .Fp16,
-        max_position_embeddings: 2048u32,
-        config: q3_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        kv_cache_dtype: .Fp16, max_position_embeddings: 2048u32, config: q3_cfg,
+        eos_token_ids: [1u32], bos_token_id: 1u32,
     }
-    let p_tiny = q3_tiny_pos.resolve_kv_pool_plan(KvPoolRequest {})?
-    assert p_tiny.max_seq_len == 2048u32 && p_tiny.total_kv_tokens == 8192u64
-    assert p_tiny.gpu_kv_tokens == 8192u64 && p_tiny.active_kv_blocks == 512u32
-    assert p_tiny.host_l2_tokens == 0u64
-    assert_plan_compatible(q3_tiny_pos, p_tiny)?
+    assert_kv_plan(q3_tiny_pos, KvPoolRequest {}, 2048, 8192, 8192, 512, 0, 0)?
 
     let q4_huge_pos = ModelMeta {
-        qwen4: .Some(test_qwen4_config()),
-        kv_cache_dtype: .Int4,
-        max_position_embeddings: 0xFFFFFFFFu32,
-        config: base_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        qwen4: .Some(test_qwen4_config()), kv_cache_dtype: .Int4,
+        max_position_embeddings: 0xFFFFFFFFu32, config: base_cfg, eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     let max_active_tok = MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
-    let p_huge = q4_huge_pos.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: max_active_tok + 65536u64,
-    })?
-    assert p_huge.max_seq_len == MAX_KV_BLOCKS * KV_BLOCK_SIZE
-    assert p_huge.active_kv_blocks == MAX_KV_BLOCKS && p_huge.gpu_kv_blocks_arg == 4096u32
-    assert p_huge.host_l2_tokens == 65536u64 && p_huge.total_kv_tokens == max_active_tok + 65536u64
-    assert_plan_compatible(q4_huge_pos, p_huge)?
+    assert_kv_plan(q4_huge_pos, KvPoolRequest { kv_cache_tokens: max_active_tok + 65536u64 },
+        MAX_KV_BLOCKS * KV_BLOCK_SIZE, max_active_tok + 65536u64, 65536, MAX_KV_BLOCKS, 4096, 65536)?
 
     // 12. Quantization precision alone cannot authorize reuse. A certified row-wise backend can.
     let fp8_cfg = q3_cfg
     fp8_cfg.use_fp8 = 1u8
     let q3_fp8 = ModelMeta {
-        kv_cache_dtype: .Fp16,
-        max_position_embeddings: 262144u32,
-        config: fp8_cfg,
-        eos_token_ids: [1u32],
-        bos_token_id: 1u32,
+        kv_cache_dtype: .Fp16, max_position_embeddings: 262144u32, config: fp8_cfg,
+        eos_token_ids: [1u32], bos_token_id: 1u32,
     }
-    let p_fp8 = q3_fp8.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64,
-        gpu_kv_tokens: 32768u64,
-        prefix_caching: true,
-    })?
-    assert p_fp8.max_seq_len == 32768u32 && p_fp8.gpu_kv_tokens == 32768u64
-    assert p_fp8.active_kv_blocks == 2048u32 && p_fp8.gpu_kv_blocks_arg == 0u32
-    assert p_fp8.host_l2_tokens == 0u64 && p_fp8.total_kv_tokens == 32768u64
-    assert_plan_compatible(q3_fp8, p_fp8)?
+    assert_kv_plan(q3_fp8, KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 32768 }, 32768, 32768, 32768, 2048, 0, 0)?
     let certified = q3_fp8.arch_spec()
     certified.prefix_stable = true
     q3_fp8.architecture = .Some(move certified)
-    let p_stable = q3_fp8.resolve_kv_pool_plan(KvPoolRequest {
-        kv_cache_tokens: 1048576u64, gpu_kv_tokens: 32768u64,
-    })?
-    assert p_stable.active_kv_blocks == p_fp8.active_kv_blocks
-    assert p_stable.host_l2_tokens == 1015808u64 && p_stable.total_kv_tokens == 1048576u64
-    assert_plan_compatible(q3_fp8, p_stable)?
+    assert_kv_plan(q3_fp8, KvPoolRequest { kv_cache_tokens: 1048576, gpu_kv_tokens: 32768 }, 32768, 1048576, 32768, 2048, 0, 1015808)?
 
     // 13. Malformed quantization_config on Qwen4 must fast-fail in resolve_kv_pool_plan.
     for bad_qcfg in ["{}", r#"{"quant_method":123}"#] {
         let bad_meta = ModelMeta {
-            qwen4: .Some(test_qwen4_config()),
-            kv_cache_dtype: .Int4,
-            max_position_embeddings: 1048576u32,
-            quantization_config: bad_qcfg.clone(),
-            config: base_cfg,
-            eos_token_ids: [1u32],
-            bos_token_id: 1u32,
+            qwen4: .Some(test_qwen4_config()), kv_cache_dtype: .Int4,
+            max_position_embeddings: 1048576u32, quantization_config: bad_qcfg.clone(),
+            config: base_cfg, eos_token_ids: [1u32], bos_token_id: 1u32,
         }
         match try bad_meta.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 262144u64 }) {
             .Err(.InvalidConfig { msg }) => assert msg == "invalid quantization_config"

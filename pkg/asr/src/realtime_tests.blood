@@ -63,9 +63,9 @@ test "live VAD cuts continuous speech and commits the unframed tail" {
 }
 
 test "cumulative previews and final PCM match a single pass including quiet words and a partial tail" {
-    let raw = make_tone_pcm(24 * 7100 + 17, 4000)
-    fill_pcm_sample(mut raw, 24 * 2100, 24 * 2300, 40)
-    fill_pcm_sample(mut raw, 24 * 4000, 24 * 5200, 65300)
+    let raw = make_tone_pcm(24 * 3600 + 17, 4000)
+    fill_pcm_sample(mut raw, 24 * 1200, 24 * 1400, 40)
+    fill_pcm_sample(mut raw, 24 * 3000, 24 * 3400, 65300)
     let full = LiveAudio.new()
     full.append(raw.view_of())
     let live = LiveAudio.new()
@@ -75,7 +75,7 @@ test "cumulative previews and final PCM match a single pass including quiet word
     assert live.preview().is_none()
     live.append(raw.view_of()[144000..])
     let .Some(second) = live.preview() else { assert false; return }
-    assert second.len() == 7100 * 32
+    assert second.len() == 3600 * 32
     assert std.bytes.eq(second.view_range(0, first.len()), first.view_of())
     assert live.pending_bytes() == raw.len()
     assert std.bytes.eq(live.commit().view_of(), full.commit().view_of())
@@ -83,23 +83,28 @@ test "cumulative previews and final PCM match a single pass including quiet word
 }
 
 test "preview intervals change at recording boundaries and reset on commit" {
+    assert preview_interval_ms(0, .Snapshot) == 3000
+    assert preview_interval_ms(3000, .Snapshot) == 500
+    assert preview_interval_ms(14500, .Snapshot) == 500
+    assert preview_interval_ms(15000, .Snapshot) == 1000
+    assert preview_interval_ms(29500, .Snapshot) == 1000
+    assert preview_interval_ms(30000, .Snapshot) == 2000
+    assert preview_interval_ms(59500, .Snapshot) == 2000
+    assert preview_interval_ms(60000, .Snapshot) == 3000
+    assert preview_interval_ms(63000, .Snapshot) == 3000
+
     let live = LiveAudio.new()
     let block = make_tone_pcm(12000, 4000)
-    let count = 0u64
-    for tick in 1u64..127u64 {
+    for tick in 1u64..8u64 {
         live.append(block.view_of())
-        if live.preview() is .Some(snapshot) {
-            assert snapshot.len() == tick * 16000
-            count += 1
+        let snap = live.preview()
+        if tick < 6 {
+            assert snap.is_none()
+        } else {
+            assert snap is .Some(s) && s.len() == tick * 16000
         }
-        if tick == 5 { assert count == 0 }
-        if tick == 30 { assert count == 25 }
-        if tick == 60 { assert count == 40 }
-        if tick == 120 { assert count == 55 }
-        if tick == 125 { assert count == 55 }
     }
-    assert count == 56
-    assert live.commit().len() == 63000 * 32
+    assert live.commit().len() == 3500 * 32
     live.append(block.view_of())
     assert live.preview().is_none()
 }

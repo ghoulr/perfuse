@@ -27,7 +27,7 @@
 //   accumulation (falling back to kExactF32 on targets compiled below SM 8.0).
 //
 // Concurrency and aliasing contract:
-//   - All async operations (project, dequantize_rows) follow standard CUDA
+//   - All async operations (project) follow standard CUDA
 //     stream ordering. Cross-stream reads/writes to the same weight or
 //     workspace buffers require caller-managed CUDA events or stream sync.
 //   - X, Y, bias, and workspace buffers must not overlap (add_residual reads
@@ -933,29 +933,6 @@ __device__ __forceinline__ void dequantize_block(
     }
 }
 
-template <typename OutT>
-__global__ void q5k_dequantize_rows_kernel(
-    const Block* __restrict__ blocks,
-    int nb,
-    int row_offset,
-    int num_rows,
-    OutT* __restrict__ out,
-    int out_stride) {
-    constexpr int kWarpsPerBlock = 4;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const size_t block_linear = static_cast<size_t>(blockIdx.x) * kWarpsPerBlock + warp;
-    const size_t total_blocks = static_cast<size_t>(num_rows) * nb;
-    if (block_linear >= total_blocks) {
-        return;
-    }
-    const int local_row = static_cast<int>(block_linear / nb);
-    const int b = static_cast<int>(block_linear % nb);
-    const Block& blk = blocks[static_cast<size_t>(row_offset + local_row) * nb + b];
-    OutT* dst = out + static_cast<size_t>(local_row) * out_stride + b * kBlockElements;
-    dequantize_block(blk, lane, dst);
-}
-
 template <typename InT, typename OutT, int BM>
 cudaError_t launch_gemv(
     cudaStream_t stream,
@@ -1250,46 +1227,6 @@ cudaError_t project(
         row_offset += chunk_rows;
     }
     return cudaSuccess;
-}
-
-// Dequantizes a contiguous slice of rows [row_offset, row_offset + num_rows)
-// without expanding the entire matrix. Useful for verification and row gathers.
-template <typename OutT = float>
-cudaError_t dequantize_rows(
-    cudaStream_t stream,
-    const MatrixView& weight,
-    int row_offset,
-    int num_rows,
-    OutT* out,
-    int out_stride = 0) noexcept {
-    static_assert(detail::is_supported_type<OutT>::value, "Unsupported output type for q5_k::dequantize_rows");
-
-    if (!weight.valid() || row_offset < 0 || num_rows < 0 ||
-        row_offset > weight.outputs || num_rows > weight.outputs - row_offset) {
-        return cudaErrorInvalidValue;
-    }
-    if (num_rows == 0) {
-        return cudaSuccess;
-    }
-    if (out == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    const int stride = out_stride == 0 ? weight.inputs : out_stride;
-    if (stride < weight.inputs) {
-        return cudaErrorInvalidValue;
-    }
-
-    const int nb = weight.blocks_per_row();
-    const size_t total_blocks = static_cast<size_t>(num_rows) * nb;
-    constexpr int kWarpsPerBlock = 4;
-    const size_t grid_x = (total_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    if (grid_x > 2147483647u) {
-        return cudaErrorInvalidValue;
-    }
-
-    detail::q5k_dequantize_rows_kernel<OutT><<<static_cast<unsigned int>(grid_x), 128, 0, stream>>>(
-        weight.blocks, nb, row_offset, num_rows, out, stride);
-    return cudaGetLastError();
 }
 
 } // namespace q5_k

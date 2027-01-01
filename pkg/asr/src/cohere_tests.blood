@@ -311,23 +311,23 @@ test "Cohere.load validates metadata, prompt_for, and token decoding" {
 }
 
 test "Cohere.load rejects invalid architecture, quantization, params, prompt, and vocab with Unavailable" {
-    // Share a complete valid 16k vocab across cases so every rejection must come from the tested check.
+    // Pre-vocab metadata checks reject before parsing the 16k vocabulary table.
+    let empty_kvs: [u8] = b""
+    expect_load_unavailable(CohereMetaOverrides { arch: "whisper" }, empty_kvs, 0u64, "unsupported GGUF architecture")
+    expect_load_unavailable(CohereMetaOverrides { file_type: 1u32 }, empty_kvs, 0u64, "general.file_type")
+    expect_load_unavailable(CohereMetaOverrides { quant_ver: 1u32 }, empty_kvs, 0u64, "general.quantization_version")
+    expect_load_unavailable(CohereMetaOverrides { enc_layers: 24u32 }, empty_kvs, 0u64, "cohere_transcribe_v2.encoder.n_layers")
+    expect_load_unavailable(CohereMetaOverrides { qk_norm: false }, empty_kvs, 0u64, "cohere_transcribe_v2.encoder.qk_norm")
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: 0.5f32 }, empty_kvs, 0u64, "cohere_transcribe_v2.encoder.rms_norm_eps")
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: std.f32.NAN }, empty_kvs, 0u64, "cohere_transcribe_v2.encoder.rms_norm_eps")
+    expect_load_unavailable(CohereMetaOverrides { dec_kv_heads: 8u32 }, empty_kvs, 0u64, "cohere_transcribe_v2.decoder.n_kv_heads")
+    expect_load_unavailable(CohereMetaOverrides { sample_rate: 8000u32 }, empty_kvs, 0u64, "cohere_transcribe_v2.audio.sample_rate")
+    expect_load_unavailable(CohereMetaOverrides { preemphasis: 0.5f32 }, empty_kvs, 0u64, "cohere_transcribe_v2.audio.preemphasis")
+    expect_load_unavailable(CohereMetaOverrides { dither: 0.5f32 }, empty_kvs, 0u64, "cohere_transcribe_v2.audio.dither")
+
+    // Share a complete valid 16k vocab across post-vocab and prompt-resolution rejections.
     let vocab_kvs = make_cohere_vocab_kvs(true, true, COHERE_VOCAB_SIZE.to_u64())
     let v = vocab_kvs.view_of()
-
-    expect_load_unavailable(CohereMetaOverrides { arch: "whisper" }, v, 2u64, "unsupported GGUF architecture")
-    expect_load_unavailable(CohereMetaOverrides { file_type: 1u32 }, v, 2u64, "general.file_type")
-    expect_load_unavailable(CohereMetaOverrides { quant_ver: 1u32 }, v, 2u64, "general.quantization_version")
-    expect_load_unavailable(CohereMetaOverrides { enc_layers: 24u32 }, v, 2u64, "cohere_transcribe_v2.encoder.n_layers")
-    expect_load_unavailable(CohereMetaOverrides { qk_norm: false }, v, 2u64, "cohere_transcribe_v2.encoder.qk_norm")
-    expect_load_unavailable(CohereMetaOverrides { enc_eps: 0.5f32 }, v, 2u64, "cohere_transcribe_v2.encoder.rms_norm_eps")
-    expect_load_unavailable(CohereMetaOverrides { enc_eps: std.f32.NAN }, v, 2u64, "cohere_transcribe_v2.encoder.rms_norm_eps")
-    expect_load_unavailable(CohereMetaOverrides { dec_kv_heads: 8u32 }, v, 2u64, "cohere_transcribe_v2.decoder.n_kv_heads")
-    expect_load_unavailable(CohereMetaOverrides { sample_rate: 8000u32 }, v, 2u64, "cohere_transcribe_v2.audio.sample_rate")
-    expect_load_unavailable(CohereMetaOverrides { preemphasis: 0.5f32 }, v, 2u64, "cohere_transcribe_v2.audio.preemphasis")
-    expect_load_unavailable(CohereMetaOverrides { dither: 0.5f32 }, v, 2u64, "cohere_transcribe_v2.audio.dither")
-
-    // Post-vocab and prompt-resolution rejections.
     expect_load_unavailable(CohereMetaOverrides { start_token: 600u32 }, v, 2u64, "decoder.start_token_id")
     expect_load_unavailable(CohereMetaOverrides { include_clean_mode: false }, v, 2u64, "transcript_modes")
     expect_load_unavailable(CohereMetaOverrides { eos_language: true }, v, 2u64, "resolved to EOS token")

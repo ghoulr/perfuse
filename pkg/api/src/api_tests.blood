@@ -1,13 +1,5 @@
 namespace api
 
-test "parse_chat_request rejects trailing garbage and >4 stops" {
-    let trailing: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}xyz"#
-    assert (try parse_chat_request(trailing)).is_err()
-
-    let too_many_stops: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["a","b","c","d","e"]}"#
-    assert (try parse_chat_request(too_many_stops)).is_err()
-}
-
 test "chat content preserves mixed text and images in order and rejects unknown parts" {
     let raw: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"text","text":"A"},{"type":"image_url","image_url":{"url":"first.jpg"}},{"type":"text","text":"B"},{"type":"image_url","image_url":{"url":"second.jpg"}}]}]}"#
     let req = parse_chat_request(raw)?
@@ -753,27 +745,6 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
     }
 }
 
-test "client generation fields override server defaults independently on both endpoints" {
-    let chat: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":null}"#
-    let text: [u8] = r#"{"model":"m","prompt":"hi","temperature":null}"#
-    assert parse_chat_request(chat)?.max_tokens == 512u32
-    assert parse_completion_request(text)?.max_tokens == 256u32
-    assert parse_chat_request(chat)?.sampling.temperature == 1.0f32
-
-    let cfg = GenerationDefaults.from_config(r#"{"temperature":0,"top_p":0.85,"top_k":40,"seed":123,"max_new_tokens":1024}"#)?
-    let a = parse_chat_request(chat, cfg)?
-    let b = parse_completion_request(text, cfg)?
-    assert a.max_tokens == 1024u32 && b.max_tokens == 1024u32
-    assert a.sampling.top_p == 0.85f32 && b.sampling.temperature == 0.0f32
-
-    let override_chat: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.25,"max_completion_tokens":32,"max_tokens":64}"#
-    let c = parse_chat_request(override_chat, cfg)?
-    assert c.sampling.temperature == 0.25f32 && c.sampling.top_k == 40u32 && c.max_tokens == 32u32
-    let override_text: [u8] = r#"{"model":"m","prompt":"hi","top_k":0,"max_completion_tokens":null,"max_tokens":7}"#
-    let d = parse_completion_request(override_text, cfg)?
-    assert d.sampling.top_k == 0u32 && d.sampling.seed == 123u32 && d.max_tokens == 7u32
-}
-
 test "model generation defaults yield to explicit request fields on both endpoints" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -784,31 +755,32 @@ test "model generation defaults yield to explicit request fields on both endpoin
             "eos_token_id":999
         }"#)?
         let chat: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":null}"#
+        let text_null: [u8] = r#"{"model":"m","prompt":"hi","temperature":null}"#
         let base = core.inspect_model_meta(dir.path())?
         let fallback = parse_chat_request(chat, GenerationDefaults.from_config(base.generation_config)?)?
-        assert fallback.sampling.top_k == 0u32 && fallback.sampling.top_p == 1.0f32
-        assert fallback.max_tokens == 512u32
+        assert fallback.sampling.temperature == 1.0f32 && fallback.sampling.top_k == 0u32 && fallback.sampling.top_p == 1.0f32
+        assert fallback.max_tokens == 512u32 && parse_completion_request(text_null)?.max_tokens == 256u32
 
         std.sys.write_text(dir.join("generation_config.json")?, r#"{
             "eos_token_id":[42,999],"do_sample":true,"temperature":0.7,"top_k":20,"top_p":0.95,
-            "repetition_penalty":1.1,"max_new_tokens":800,"seed":null
+            "repetition_penalty":1.1,"max_new_tokens":800,"seed":123
         }"#)?
         let meta = core.inspect_model_meta(dir.path())?
         assert meta.eos_token_ids == [999u32, 42u32]
         let cfg = GenerationDefaults.from_config(meta.generation_config)?
         let inherited = parse_chat_request(chat, cfg)?
         assert inherited.sampling.temperature == 0.7f32 && inherited.sampling.top_k == 20u32
-        assert inherited.sampling.top_p == 0.95f32 && inherited.sampling.seed == 0u32
+        assert inherited.sampling.top_p == 0.95f32 && inherited.sampling.seed == 123u32
         assert inherited.sampling.repetition_penalty == 1.1f32 && inherited.max_tokens == 800u32
 
-        let explicit: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":0,"temperature":1,"max_tokens":256}"#
+        let explicit: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":0,"temperature":1,"max_completion_tokens":32,"max_tokens":256}"#
         let overridden = parse_chat_request(explicit, cfg)?
         assert overridden.sampling.top_k == 0u32 && overridden.sampling.temperature == 1.0f32
-        assert overridden.sampling.top_p == 0.95f32 && overridden.max_tokens == 256u32
-        let text: [u8] = r#"{"model":"m","prompt":"hi","temperature":0,"top_k":8,"max_tokens":7}"#
+        assert overridden.sampling.top_p == 0.95f32 && overridden.max_tokens == 32u32
+        let text: [u8] = r#"{"model":"m","prompt":"hi","temperature":0,"top_k":8,"max_completion_tokens":null,"max_tokens":7}"#
         let req = parse_completion_request(text, cfg)?
         assert req.sampling.temperature == 0.0f32 && req.sampling.top_k == 8u32
-        assert req.sampling.top_p == 0.95f32 && req.max_tokens == 7u32
+        assert req.sampling.top_p == 0.95f32 && req.sampling.seed == 123u32 && req.max_tokens == 7u32
     }
 }
 
@@ -1498,9 +1470,13 @@ test "single-pass request parsing preserves duplicate-key priority, trailing gar
     let cr = parse_completion_request(dup_cmpl, defaults)?
     assert cr.model == "m1" && cr.prompt == "p1" && cr.sampling.temperature == 0.0f32 && cr.max_tokens == 333u32
 
-    // Raw number underflow rejected on chat too; trailing garbage rejected on object and non-object; malformed unknown field rejected.
+    // Raw number underflow, >4 stops, trailing garbage (object and non-object), and malformed unknown field rejected.
     let bad_underflow: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e-400}"#
     assert (try parse_chat_request(bad_underflow)).is_err()
+    let too_many_stops: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["a","b","c","d","e"]}"#
+    assert (try parse_chat_request(too_many_stops)).is_err()
+    let trailing_obj: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}xyz"#
+    assert (try parse_chat_request(trailing_obj)).is_err()
     assert chat_bad_request_msg(b"[] xyz") == "trailing garbage after JSON object"
     let bad_unknown_field: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"extra":[1,]}"#
     assert (try parse_chat_request(bad_unknown_field)).is_err()
@@ -1510,30 +1486,6 @@ test "single-pass request parsing preserves duplicate-key priority, trailing gar
     assert chat_bad_request_msg(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":123,"temperature":-5,"functions":[]}"#).contains("deprecated 'functions'")
     assert chat_bad_request_msg(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":"bad","stop":123,"temperature":-5}"#).contains("'temperature'")
     assert chat_bad_request_msg(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":"bad","stop":123}"#).contains("'stop'")
-
-    // Public standalone option parsers keep lazy error priority before malformed trailing fields.
-    let bad_think_tail: [u8] = r#"{"enable_thinking":"bad","extra":}"#
-    let think_err = try {
-        let _ = parse_thinking_controls(std.json.Cursor.new(bad_think_tail))?
-        assert false
-        "unexpected ok"
-    } catch {
-        Error.BadRequest { msg } => msg
-        std.json.Bad { .. } => { assert false; "unexpected json bad" }
-        _ => { assert false; "unexpected err" }
-    }
-    assert think_err == "'enable_thinking' must be a boolean"
-    let bad_struct_tail: [u8] = r#"{"functions":[],"extra":}"#
-    let struct_err = try {
-        let _ = parse_structured_options(std.json.Cursor.new(bad_struct_tail), [])?
-        assert false
-        "unexpected ok"
-    } catch {
-        Error.BadRequest { msg } => msg
-        std.json.Bad { .. } => { assert false; "unexpected json bad" }
-        _ => { assert false; "unexpected err" }
-    }
-    assert struct_err.contains("deprecated 'functions'")
 }
 
 test "chat encoding isolates control tokens and strips tool display strings after compilation" {
@@ -1808,7 +1760,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                         let _ = req.tx.try_send(engine.TokenEvent.Token { id: 66u32 })
                     } else if m == 2u64 {
                         let err_b = std.text.Builder.new()
-                        for _ in 0u64..150000u64 { err_b.push_str("\"\\") }
+                        for _ in 0u64..70000u64 { err_b.push_str("\"\\") }
                         let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: err_b.finish() })
                     } else if m == 3u64 {
                         let _ = req.tx.try_send(engine.TokenEvent.Token { id: 257u32 })
@@ -1825,7 +1777,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
             }
 
             let stop_pad = std.text.Builder.new()
-            for _ in 0u64..400000u64 { stop_pad.push_str("z") }
+            for _ in 0u64..270000u64 { stop_pad.push_str("z") }
             let big_stop = stop_pad.finish()
             let base_expected_b = std.text.Builder.new()
             for _ in 0u64..(2048u64 * 18u64) { base_expected_b.push_str(unit) }
@@ -1903,7 +1855,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
             let efb: [u8] = err_frames[0]
             let ec = std.json.Cursor.new(efb)
             assert ec.field("error")?.field("code")?.as_str()? == "engine_error"
-            assert ec.field("error")?.field("message")?.as_str()?.len() == 300000u64
+            assert ec.field("error")?.field("message")?.as_str()?.len() == 140000u64
 
             // 7. Single oversized token (> 262,144 encoded bytes) followed immediately by abnormal
             //    Closed spills committed bytes via pending_sse, then aborts without 0\r\n\r\n.

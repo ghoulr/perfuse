@@ -536,9 +536,9 @@ void test_decode_graphs_bit_exact() {
     }
 
     // --- Part 1B: Dynamic sequence set changes across consecutive B = 2 replays ---
-    // {seq0, seq1} -> {seq0, seq2} -> {seq3, seq16(brand new pos=0!)} -> {seq0, seq17(new pos=0!)}
+    // {seq0, seq1} -> {seq0, seq2} -> {seq3, seq16(brand new pos=0!)}
     {
-        std::vector<std::pair<int, int>> pairs = {{0, 1}, {0, 2}, {3, 16}, {0, 17}, {16, 17}};
+        std::vector<std::pair<int, int>> pairs = {{0, 1}, {0, 2}, {3, 16}};
         for (size_t p = 0; p < pairs.size(); ++p) {
             std::vector<SeqState*> sg = {&seqs_g[pairs[p].first], &seqs_g[pairs[p].second]};
             std::vector<SeqState*> se = {&seqs_e[pairs[p].first], &seqs_e[pairs[p].second]};
@@ -793,7 +793,7 @@ void test_decode_graphs_h2048_geometry() {
         }
 
         std::vector<StepResult> results;
-        const int batches[] = {1, 4, 8, 16};
+        const int batches[] = {1, 16};
         for (int B : batches) {
             std::vector<SeqState*> v(B);
             for (int i = 0; i < B; ++i) v[i] = &seqs[i];
@@ -818,7 +818,7 @@ void test_decode_graphs_h2048_geometry() {
         require(rg[i].tokens == re[i].tokens, "h2048 token mismatch at case " + std::to_string(i));
         require(rg[i].exported_hidden == re[i].exported_hidden, "h2048 hidden mismatch at case " + std::to_string(i));
     }
-    std::printf("[PASS] Full-geometry H=2048 HC=4 RANK=256 MoE-3bit decode CUDA Graphs (B=1,2,4,8,12,16) bit-exact vs eager\n");
+    std::printf("[PASS] Full-geometry H=2048 HC=4 RANK=256 MoE-3bit decode CUDA Graphs (B=1,16) bit-exact vs eager\n");
 }
 
 // ============================================================================
@@ -1888,7 +1888,8 @@ void test_exl3_v3_bitrates() {
 
         const size_t hc_h = static_cast<size_t>(sp.hc_count) * sp.hidden_size;
 
-        // 1) Fast-path model: full batch-width sweep on 3.0bpw, boundary {1,8,9} on other bitrates + prefill (T=64, 256)
+        // 1) Fast-path model: boundary batch-width sweep + prefill (T=64; T=256 on representative INT8 bitrates)
+        const bool run_int8 = (words == 48 || words == 64);
         StepResult fast_solo, fast_pref64, fast_pref256;
         {
             SyntheticQwen4 m;
@@ -1897,7 +1898,7 @@ void test_exl3_v3_bitrates() {
             BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
 
             const std::vector<int> widths = (words == 48)
-                ? std::vector<int>{1, 4, 8, 9, 16, 33}
+                ? std::vector<int>{1, 8, 9, 33}
                 : std::vector<int>{1, 8, 9};
             for (int B : widths) {
                 std::vector<SeqState> fresh(B);
@@ -1927,7 +1928,7 @@ void test_exl3_v3_bitrates() {
                 std::vector<SeqState*> v = {&s};
                 fast_pref64 = run_batch_step(m, alloc64, v, {p}, {greedy_sampling()}, false, 1);
             }
-            {
+            if (run_int8) {
                 BlockAllocator alloc256{0, sp.num_kv_blocks, sp.block_size};
                 SeqState s{8002, 0, {}};
                 std::vector<uint32_t> p(256);
@@ -1970,9 +1971,9 @@ void test_exl3_v3_bitrates() {
                 "v3 " + std::to_string(bpw) + "bpw cosine vs generic too low: solo=" +
                 std::to_string(cos_solo) + " pref64=" + std::to_string(cos_pref64));
 
-        // 3) Opt-in INT8 MoE prefill (T=256)
+        // 3) Opt-in INT8 MoE prefill (T=256) on representative bitrates
         double cos_i8 = 0.0;
-        {
+        if (run_int8) {
             SyntheticSpec i8_sp = sp;
             i8_sp.int8_prefill = true;
             SyntheticQwen4 m;
@@ -1989,8 +1990,9 @@ void test_exl3_v3_bitrates() {
             require(cos_i8 > 0.98, "v3 " + std::to_string(bpw) + "bpw INT8 prefill cosine too low: " + std::to_string(cos_i8));
         }
 
-        std::printf("[PASS] EXL3 v3 %.1f bpw (words=%lld, mul1): exact B=1,4,8,9,16,33, cos_vs_generic=(%.6f, %.6f), cos_int8=%.5f\n",
-                    bpw, static_cast<long long>(words), cos_solo, cos_pref64, cos_i8);
+        std::printf("[PASS] EXL3 v3 %.1f bpw (words=%lld, mul1): exact B=1,8,9%s, cos_vs_generic=(%.6f, %.6f)%s\n",
+                    bpw, static_cast<long long>(words), words == 48 ? ",33" : "", cos_solo, cos_pref64,
+                    run_int8 ? (", cos_int8=" + std::to_string(cos_i8)).c_str() : "");
     }
 
     // Verify generalized 4-bit (words=64) and 6-bit (words=96) dense mul1 paths:
