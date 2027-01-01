@@ -99,7 +99,7 @@ priv layer HttpNotifier(
     }
 }
 
-priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stats: DraftStats) -> http.Response needs { asr.Backend } {
+priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stats: DraftStats, inference: bool) -> http.Response needs { asr.Backend } {
     let llm_ok = h.alive && h.model_healthy
     let overall_ok = llm_ok && (!asr_enabled || asr_ok)
     let w = std.json.Writer.new()
@@ -107,18 +107,18 @@ priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stat
     w.field_str("status", if overall_ok { "ok" } else { "unhealthy" })
     if !overall_ok || asr_enabled {
         w.field_bool("ok", overall_ok)
-        w.field_bool("llm_ok", llm_ok)
+        if inference { w.field_bool("llm_ok", llm_ok) }
     }
     if asr_enabled {
         w.field_bool("asr_ok", asr_ok)
         let file = asr.Backend.model_id()
         let live = asr.Backend.live_model_id()
         if !file.is_empty() {
-            w.field_str("asr_backend", if asr.Backend.cpu(false) { "cpu" } else { "cuda" })
+            w.field_str("asr_backend", asr.Backend.device(false).name())
             w.field_str("asr_model", file)
         }
         if !live.is_empty() {
-            w.field_str("asr_live_backend", if asr.Backend.cpu(true) { "cpu" } else { "cuda" })
+            w.field_str("asr_live_backend", asr.Backend.device(true).name())
             w.field_str("asr_live_model", live)
         }
     }
@@ -1706,21 +1706,17 @@ priv fn llm_pool_run(
     llm_pool_drain(pool, .Close)
 }
 
-/// Composite WorkerLane isolating LLM CPU preprocessing (and deferred non-streaming replies)
-/// from the single-slot ASR WorkerPool so neither blocks the other or the HTTP reactor.
-priv layer PerfuseWorkerLane(
+priv layer GenerationLane(
     llm_pool: LlmWorkerPool,
-    asr_enabled: bool,
     embeddings_enabled: bool,
     max_queue: u64,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    asr_cancel: std.sync.Shared<AsrCancelState>,
     tok: tokenizer.Vocabulary,
-): http.WorkerLane needs { http.WorkerLane, OutputCodec } {
+): http.WorkerLane needs { OutputCodec } {
     fn is_active() -> bool { true }
 
     fn is_closed() -> bool {
-        llm_pool_is_closed(llm_pool) || (asr_enabled && http.WorkerLane.is_closed())
+        llm_pool_is_closed(llm_pool)
     }
 
     fn max_response_bytes() -> u64 {
@@ -1730,27 +1726,11 @@ priv layer PerfuseWorkerLane(
     }
 
     fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
-        if asr_enabled {
-            let asr_wake = wake.share()
-            if !http.WorkerLane.claim_reactor(reactor_id, move asr_wake) {
-                wake.release()
-                return false
-            }
-        }
-        if !llm_pool_claim_reactor(llm_pool, reactor_id, move wake) {
-            if asr_enabled {
-                http.WorkerLane.release_reactor(reactor_id)
-            }
-            return false
-        }
-        true
+        llm_pool_claim_reactor(llm_pool, reactor_id, move wake)
     }
 
     fn release_reactor(reactor_id: u64) {
         llm_pool_drain(llm_pool, .ReleaseReactor(reactor_id))
-        if asr_enabled {
-            http.WorkerLane.release_reactor(reactor_id)
-        }
     }
 
     fn try_submit(
@@ -1758,15 +1738,8 @@ priv layer PerfuseWorkerLane(
         conn: http.ConnId,
         meta: http.RequestMeta,
         move req: http.Request,
-        move body: http.CompletedBody,
+        move _body: http.CompletedBody,
     ) -> Result<(), (http.Overloaded, http.Request)> {
-        if meta.route_id == 8u32 {
-            let res = http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
-            if res.is_ok() {
-                asr_cancel_admit(asr_cancel, meta.request_id)
-            }
-            return res
-        }
         // Reserve a slot under `max_queue` BEFORE worker preprocessing so saturated queues
         // return HTTP 429 without parsing, tokenizing, compiling grammars, or decoding images.
         let admitted = std.sync.Shared.with_mutex(flights, { mut st =>
@@ -1794,11 +1767,7 @@ priv layer PerfuseWorkerLane(
     }
 
     fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
-        let count = 0u64
-        if asr_enabled {
-            count += http.WorkerLane.drain_into(reactor_id, mut out)
-        }
-        count += llm_pool_drain_into(llm_pool, reactor_id, mut out)
+        let count = llm_pool_drain_into(llm_pool, reactor_id, mut out)
         count += poll_deferred_non_stream_flights(flights, tok, mut out)
         if embeddings_enabled {
             std.sync.Shared.with<LlmPoolInner, ()>(llm_pool.inner, { inn => poll_embeddings(flights, inn.work_ch) })
@@ -1807,126 +1776,23 @@ priv layer PerfuseWorkerLane(
     }
 
     fn in_flight() -> u64 {
-        let llm_n = llm_pool_in_flight(llm_pool)
-        if asr_enabled { llm_n + http.WorkerLane.in_flight() } else { llm_n }
+        llm_pool_in_flight(llm_pool)
     }
 }
 
-priv layer OpenAiExchange(
+priv layer Generation(
     llm_pool: LlmWorkerPool,
-    vision_enabled: bool,
-    model_id: str,
-    lora_names: Vec<str>,
-    model_created: u64,
-    asr_enabled: bool,
-    max_seq_len: u32,
     tok: tokenizer.Vocabulary,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    asr_cancel: std.sync.Shared<AsrCancelState>,
-    live: std.sync.Channel<LiveUpgrade>,
-    embedding: Option<EmbeddingRoute>,
-): http.Exchange needs { asr.Backend, OutputCodec } {
-
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let llm_max_body = derive_llm_max_body(max_seq_len, vision_enabled)
-        if embedding is .Some(e) {
-            let limit = derive_llm_max_body(e.max_seq_len, e.image_input.is_some())
-            b.add(http.Method.Post, "/v1/embeddings", EMBED_ROUTE, http.RoutePolicy {
-                body_plan: http.BodyPlan.Worker { max_bytes: .Some(limit) }, max_body: .Some(limit),
-            })?
-            b.add(http.Method.Options, "/v1/embeddings", 12u32)?
-        }
-        if asr_enabled && !asr.Backend.model_id().is_empty() {
-            b.add(
-                http.Method.Post,
-                "/v1/audio/transcriptions",
-                8u32,
-                http.RoutePolicy {
-                    body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(ASR_MAX_UPLOAD_BYTES) },
-                    max_body: Option<u64>.Some(ASR_MAX_UPLOAD_BYTES),
-                },
-            )?
-            b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
-        }
-        if asr_enabled && !asr.Backend.live_model_id().is_empty() {
-            b.add(http.Method.Get, "/v1/realtime", 10u32, http.RoutePolicy { max_body: .Some(0u64) })?
-        }
-        b.add(
-            http.Method.Get,
-            "/health",
-            1u32,
-            http.RoutePolicy { max_body: Option<u64>.Some(CONTROL_ROUTE_MAX_BODY) },
-        )?
-        b.add(
-            http.Method.Get,
-            "/v1/models",
-            2u32,
-            http.RoutePolicy { max_body: Option<u64>.Some(CONTROL_ROUTE_MAX_BODY) },
-        )?
-        b.add(
-            http.Method.Post,
-            "/v1/chat/completions",
-            3u32,
-            http.RoutePolicy {
-                body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(llm_max_body) },
-                max_body: Option<u64>.Some(llm_max_body),
-            },
-        )?
-        b.add(
-            http.Method.Post,
-            "/v1/completions",
-            4u32,
-            http.RoutePolicy {
-                body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(llm_max_body) },
-                max_body: Option<u64>.Some(llm_max_body),
-            },
-        )?
-        b.add(http.Method.Options, "/v1/chat/completions", 5u32)?
-        b.add(http.Method.Options, "/v1/completions", 6u32)?
-        b.add(http.Method.Options, "/v1/models", 7u32)?
-    }
-
-    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
-        assert (try head.headers.set("Access-Control-Allow-Origin", "*")).is_ok()
-        assert (try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")).is_ok()
-        assert (try head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")).is_ok()
-    }
-
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if http.unmatched_response(req) is .Some(res) {
-            return http.Outcome.Reply(move res)
-        }
-        match meta.route_id {
-            1u32 => {
-                let snapshot = std.sync.Shared.with_mutex(stats, { s => s })
-                let h = std.sync.Shared.with_mutex(health, { x =>
-                    EngineHealthState { alive: x.alive, model_healthy: x.model_healthy, reason: x.reason.clone() }
-                })
-                let asr_ok = if asr_enabled { asr.Backend.is_healthy() } else { true }
-                http.Outcome.Reply(health_reply(asr_enabled, h, asr_ok, snapshot))
-            }
-            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id(), lora_names.view_of(), if embedding is .Some(e) { e.model_id.clone() } else { "" })))
-            3u32 | 4u32 => http.Outcome.Reply(error_reply(Error.Internal { msg: "generation worker lane is not active" }))
-            10u32 => live_upgrade(req) ?? http.Outcome.Abort
-            5u32 | 6u32 | 7u32 | 9u32 | 12u32 => http.Outcome.Reply(http.Response.status(204u16))
-            _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
-        }
-    }
-
-    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
-        match live.try_send(LiveUpgrade { conn: move detached, id: meta.request_id, beta: flight.raw() == LIVE_BETA_FLIGHT }) {
-            .Ok(()) => .None
-            .Err(err) => {
-                let upgrade = match move err {
-                    .Full { item } => move item
-                    .Closed { item } => move item
-                }
-                let LiveUpgrade { conn, .. } = move upgrade
-                .Some(move conn)
-            }
-        }
+): Inference needs { OutputCodec } {
+    fn status() -> (EngineHealthState, DraftStats) {
+        let snapshot = std.sync.Shared.with_mutex(stats, { s => s })
+        let h = std.sync.Shared.with_mutex(health, { x =>
+            EngineHealthState { alive: x.alive, model_healthy: x.model_healthy, reason: x.reason.clone() }
+        })
+        (h, snapshot)
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -1949,153 +1815,12 @@ priv layer OpenAiExchange(
         step
     }
 
-    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        if meta.route_id == 8u32 {
-            // Only the uniquely admitted ASR request owns the slot; rejected or earlier completed
-            // connections must never overwrite cancellation for the active ASR job.
-            if !(reason is http.StreamCloseReason.Overflow) {
-                asr_cancel_on_close(asr_cancel, meta.request_id)
-            }
-        } else if meta.route_id == EMBED_ROUTE {
+    fn close(meta: http.RequestMeta) {
+        if meta.route_id == EMBED_ROUTE {
             if take_embedding(flights, meta.request_id) is .Some(f) { detach_embedding(move f).cancel() }
         } else if meta.route_id == 3u32 || meta.route_id == 4u32 {
             remove_flight(flights, meta.request_id)
         }
-    }
-}
-
-priv fn asr_worker_config() -> http.WorkerConfig {
-    http.WorkerConfig {
-        offload: http.OffloadOptions { max_in_flight: 1u64, retry_after_secs: .Some(1u64) },
-        workers: 1u64,
-    }
-}
-
-priv fn close_opt_signal(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
-    if move opt is .Some(sig) {
-        std.sys.Signals.close(move sig) ?? ()
-    }
-}
-
-priv fn run_bound_server(
-    move srv: http.BoundServer,
-    move sig: Option<std.sys.SignalWatcher>,
-) -> Option<str> needs {
-    http.Exchange,
-    http.Ticker,
-    http.SseHub,
-    http.WorkerLane,
-    http.PipeLane,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Signals,
-} {
-    match move sig {
-        .Some(s) => {
-            defer { std.sys.Signals.close(move s) ?? () }
-            try {
-                srv.run_on_signals(s)?
-                Option<str>.None
-            } catch {
-                std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
-                conflict => Option<str>.Some("route conflict: $conflict")
-            }
-        }
-        .None => {
-            try {
-                srv.run()?
-                Option<str>.None
-            } catch {
-                std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
-                conflict => Option<str>.Some("route conflict: $conflict")
-            }
-        }
-    }
-}
-
-priv fn run_llm_reactor(
-    move worker_srv: http.BoundServer,
-    move worker_sig: Option<std.sys.SignalWatcher>,
-    vision_enabled: bool,
-    model_id: str,
-    lora_names: Vec<str>,
-    model_created: u64,
-    asr_enabled: bool,
-    effective_max_seq: u32,
-    max_queue: u64,
-    llm_pool: LlmWorkerPool,
-    preproc_cfg_shared: std.sync.Shared<LlmPreprocConfig>,
-    tok_shared: std.sync.Shared<tokenizer.Vocabulary>,
-    tok_copy: tokenizer.Vocabulary,
-    tx: std.sync.Sink<engine.Command>,
-    stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
-    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
-    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
-    asr_cancel: std.sync.Shared<AsrCancelState>,
-) -> Option<str> needs {
-    http.WorkerLane,
-    http.SseHub,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Signals,
-    std.tasks.Tasks,
-    asr.Backend,
-    Language,
-} {
-    scope {
-        let live = std.sync.Channel.new<LiveUpgrade>(LIVE_MAX_PEERS)
-        defer std.sync.Channel.close_drain(move live, { move item =>
-            let LiveUpgrade { conn, .. } = move item
-            http.DetachedConn.close(move conn)
-        })
-        // A long final pass must not hold up incremental previews for the next item.
-        let finals = std.sync.Channel.new<LiveJob>(LIVE_QUEUE_SIZE)
-        defer std.sync.Channel.close_drain(move finals, { move job => live_drop_job(move job) })
-        let previews = std.sync.Channel.new<LiveJob>(LIVE_MAX_PEERS)
-        defer std.sync.Channel.close_drain(move previews, { move job => live_drop_job(move job) })
-        let live_enabled = asr_enabled && !asr.Backend.live_model_id().is_empty()
-        let t_infer = fork { if live_enabled { live_infer(finals) } }
-        let t_preview = fork { if live_enabled { live_infer(previews) } }
-        let t_live = fork { if live_enabled { live_run(live, finals, previews) } }
-        let t_llm = fork {
-            let lp_run = llm_pool_share(llm_pool)
-            defer llm_pool_release(move lp_run)
-            let ts_run = tok_shared.share()
-            defer std.sync.Shared.release(move ts_run)
-            let cfg_run = preproc_cfg_shared.share()
-            defer std.sync.Shared.release(move cfg_run)
-            let tx_run = tx.share()
-            defer std.sync.Sink.release(move tx_run)
-            let fl_run = flights.share()
-            defer flights_store_drop(move fl_run)
-            let vc_run = vocab_cache.share()
-            defer vocab_cache_drop(move vc_run)
-            llm_pool_run(lp_run, cfg_run, ts_run, tx_run, fl_run, vc_run)
-        }
-        let route = std.sync.Shared.with<LlmPreprocConfig, Option<EmbeddingRoute>>(preproc_cfg_shared, { cfg =>
-            if cfg.embedding is .Some(e) { Option<EmbeddingRoute>.Some(e.route.clone()) } else { Option<EmbeddingRoute>.None }
-        })
-        let run_err = provide {
-            OpenAiExchange(llm_pool, vision_enabled, model_id, lora_names, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live, route),
-            http.Ticker.None,
-            PerfuseWorkerLane(llm_pool, asr_enabled && !asr.Backend.model_id().is_empty(), route.is_some(), max_queue, flights, asr_cancel, tok_copy),
-            http.PipeLane.None,
-        } {
-            run_bound_server(move worker_srv, move worker_sig)
-        }
-        previews.close()
-        finals.close()
-        live.close()
-        std.tasks.Task.join_ok<()>(move t_infer)
-        std.tasks.Task.join_ok<()>(move t_preview)
-        std.tasks.Task.join_ok<()>(move t_live)
-        llm_pool_drain(llm_pool, .Close)
-        std.tasks.Task.join_ok<()>(move t_llm)
-        run_err
     }
 }
 
@@ -2130,7 +1855,7 @@ priv fn run_reactor_with_protocol(
     Language,
 } {
     let tok_copy = std.sync.Shared.with<tokenizer.Vocabulary, tokenizer.Vocabulary>(tok_shared, { t => t.clone() })
-    // `max_queue` gates live in-flight requests in `PerfuseWorkerLane.try_submit`; +8 is internal
+    // `max_queue` gates live in-flight requests in `GenerationLane.try_submit`; +8 is internal
     // offload headroom for recently-disconnected or failed jobs not yet drained from the pool.
     let llm_cap = std.u64.saturating_add(max_queue, 8u64)
     let file_enabled = asr_enabled && !asr.Backend.model_id().is_empty()
@@ -2143,45 +1868,38 @@ priv fn run_reactor_with_protocol(
     })
     defer std.sync.Shared.release(move preproc_cfg_shared)
 
-    let asr_cancel = asr_cancel_new()
-    defer std.sync.Shared.release(move asr_cancel)
-
-    if file_enabled {
-        let asr_pool = match (try http.WorkerPool.new(asr_worker_config())) {
-            .Err(_) => {
-                http.BoundServer.close(move worker_srv)
-                close_opt_signal(move worker_sig)
-                return Option<str>.Some("failed to initialize ASR worker pool")
-            }
-            .Ok(p) => move p
+    scope {
+        let t_llm = fork {
+            let lp_run = llm_pool_share(llm_pool)
+            defer llm_pool_release(move lp_run)
+            let ts_run = tok_shared.share()
+            defer std.sync.Shared.release(move ts_run)
+            let cfg_run = preproc_cfg_shared.share()
+            defer std.sync.Shared.release(move cfg_run)
+            let tx_run = tx.share()
+            defer std.sync.Sink.release(move tx_run)
+            let fl_run = flights.share()
+            defer flights_store_drop(move fl_run)
+            let vc_run = vocab_cache.share()
+            defer vocab_cache_drop(move vc_run)
+            llm_pool_run(lp_run, cfg_run, ts_run, tx_run, fl_run, vc_run)
         }
-        defer asr_pool.release()
-        provide { http.SseHub.None, AsrWorkerHandler(asr_cancel) } {
-            scope {
-                let t_asr = fork { asr_pool.run() }
-                let run_err = provide { http.WorkerLane.FromPool(asr_pool) } {
-                    run_llm_reactor(
-                        move worker_srv, move worker_sig, image_input.is_some(),
-                        model_id, lora_names, model_created, true, effective_max_seq, max_queue,
-                        llm_pool, preproc_cfg_shared, tok_shared, tok_copy,
-                        tx, stats, health, flights, vocab_cache, asr_cancel,
-                    )
-                }
-                asr_pool.close()
-                // A cancelled transcription drains the active CUDA stream before reuse.
-                std.tasks.Task.cancel(move t_asr)
-                run_err
-            }
+        let route = std.sync.Shared.with<LlmPreprocConfig, Option<EmbeddingRoute>>(preproc_cfg_shared, { cfg =>
+            if cfg.embedding is .Some(e) { Option<EmbeddingRoute>.Some(e.route.clone()) } else { Option<EmbeddingRoute>.None }
+        })
+        let reg = Registry {
+            model_id: model_id.clone(), lora_names: lora_names.clone(), model_created, asr_enabled,
+            max_seq_len: effective_max_seq, vision_enabled: image_input.is_some(), embedding: route,
         }
-    } else {
-        provide { http.SseHub.None, http.WorkerLane.None } {
-            run_llm_reactor(
-                move worker_srv, move worker_sig, image_input.is_some(),
-                model_id, lora_names, model_created, asr_enabled, effective_max_seq, max_queue,
-                llm_pool, preproc_cfg_shared, tok_shared, tok_copy,
-                tx, stats, health, flights, vocab_cache, asr_cancel,
-            )
+        let run_err = provide {
+            Generation(llm_pool, tok_copy, stats, health, flights),
+            GenerationLane(llm_pool, reg.embedding.is_some(), max_queue, flights, tok_copy),
+        } {
+            run_host(move worker_srv, move worker_sig, reg)
         }
+        llm_pool_drain(llm_pool, .Close)
+        std.tasks.Task.join_ok<()>(move t_llm)
+        run_err
     }
 }
 
@@ -2291,23 +2009,13 @@ pub fn serve_with_adapters(
     let image_dir = std.sync.Shared.new(options.image_dir.clone())
     defer std.sync.Shared.release(move image_dir)
     let model_created = now_unix_secs()
-    let addr = if options.host_any { http.ANY_ADDR } else { http.LOOPBACK }
-    let (srv, handle) = try {
-        http.BoundServer.bind(http.ServerConfig {
-            addr,
-            port: options.port,
-            // Multipart bodies are buffered before worker admission. Bound the uploading connections too.
-            max_conns: if asr_enabled { std.u64.saturating_add(options.max_queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
-            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
-            drain_ms: options.drain_ms,
-        })?
-    } catch {
-        std.sys.IoError { .. } => {
+    let (srv, handle) = {
+        errdefer {
             engine.PreparedEngine.close(move prepared)
             close_embedding_endpoint(move embedding)
             std.sys.Signals.close(move signals) ?? ()
-            fail core.EngineError.Io { msg: "failed to bind port ${options.port}" }
         }
+        bind_host(options.host_any, options.port, asr_enabled, options.max_queue, options.drain_ms)?
     }
     defer http.ServerHandle.release(move handle)
 

@@ -92,6 +92,7 @@ pub enum MtpMode {
 }
 
 pub fn resolve_draft_model(mtp: Option<MtpMode>, draft: str, kind: core.SpeculativeKind) -> str {
+    if kind is .ExternalMtp(_) && mtp == .Some(.Off) && draft != "ngram" { return "" }
     if !draft.is_empty() { return draft.clone() }
     let default_mode = if kind == .NativeMtp { MtpMode.Auto } else { MtpMode.Off }
     if (mtp ?? default_mode) == .Off { "" } else { "mtp" }

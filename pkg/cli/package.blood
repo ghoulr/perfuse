@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
-    deps: [Dep { name: "core" }, Dep { name: "yaml", source: .Blood, caps: [] }]
+    deps: [Dep { name: "core" }, Dep { name: "asr", caps: [] }, Dep { name: "yaml", source: .Blood, caps: [] }]
 }

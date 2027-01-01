@@ -327,20 +327,20 @@ test "pooling HTTP server serves health, models, and embeddings through core.Loa
             let t_srv = fork {
                 let sref = st.share()
                 defer std.sync.Shared.release_mutex(move sref)
-                provide { PoolingMockRunner(sref) } {
+                provide { PoolingMockRunner(sref), asr.Disabled } {
                     let meta = make_pooling_test_meta(true, 1024u32)
                     let model = core.LoadedModel.from_handle(1u64, move meta, 64u32, core.KV_BLOCK_SIZE)
-                    defer core.LoadedModel.close(move model)
+                    let size = model.meta.config.vocab_size
                     let img_input = Option<ImageInput>.Some(ImageInput {
                         token: TEST_IMG_PAD_ID,
                         limit: core.ImageLimit.model_default(),
                     })
                     if (try srv_ch.recv()) is .Ok(wsrv) {
                         assert run_embeddings_server(
-                            move wsrv, Option<std.sys.SignalWatcher>.None, model, tok,
-                            "qwen3-vl-embedding-2b", 1700000000u64, "", img_input, 1024u32,
+                            move wsrv, Option<std.sys.SignalWatcher>.None, move model, tok,
+                            EmbeddingRoute { model_id: "qwen3-vl-embedding-2b", image_input: img_input, max_seq_len: 1024u32, vocab_size: size }, false,
                         ).is_none()
-                    }
+                    } else { core.LoadedModel.close(move model) }
                 }
             }
             defer std.tasks.Task.join_ok<()>(move t_srv)

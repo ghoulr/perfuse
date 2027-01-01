@@ -291,7 +291,7 @@ priv layer XasrTestTranscriber(files: bool): asr.Backend {
     }
 }
 
-priv fn verify_xasr_routes(port: u16, files: bool) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, http.WsError, std.json.Bad, std.Malformed } {
+priv fn verify_xasr_routes(port: u16, files: bool, generation: bool = true) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, http.WsError, std.json.Bad, std.Malformed } {
     let rh = test_get(port, "/health")?
     assert rh.status == 200u16
     let hc = std.json.Cursor.new(rh.body.view_of())
@@ -307,8 +307,9 @@ priv fn verify_xasr_routes(port: u16, files: bool) needs { std.sys.Net } fails {
     let rm = test_get(port, "/v1/models")?
     assert rm.status == 200u16
     let mc = std.json.Cursor.new(rm.body.view_of())
-    assert mc.field("data")?.index(1u64)?.field("id")?.as_str()? == asr.XASR_MODEL_ID
-    assert (try mc.field("data")?.index(2u64)).is_err()
+    let index = if generation { 1u64 } else { 0u64 }
+    assert mc.field("data")?.index(index)?.field("id")?.as_str()? == asr.XASR_MODEL_ID
+    assert (try mc.field("data")?.index(index + 1u64)).is_err()
 
     if files {
         let wav = pcm_wav(320u32)
@@ -372,6 +373,41 @@ test "X-ASR backend model routing updates health, models, multipart, and realtim
                 loopback_shutdown(fix)
                 std.tasks.Task.join_ok<()>(move srv)
                 assert result.is_some()
+            }
+        }
+    }
+}
+
+@tag("architecture")
+test "speech runs without a tokenizer, model runner, or generation worker lane" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for files in [false, true] {
+            let (srv, handle) = http.BoundServer.bind(default_test_server_config())?
+            let port = srv.port()
+            defer handle.release()
+            let ready = std.sync.Channel.new<http.BoundServer>(1u64)
+            defer std.sync.Channel.close_drain(move ready, { move s => http.BoundServer.close(move s) })
+            match ready.try_send(move srv) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => http.BoundServer.close(move item)
+                .Err(.Closed { item }) => http.BoundServer.close(move item)
+            }
+            scope {
+                let task = fork {
+                    provide { XasrTestTranscriber(files), NoInference, http.WorkerLane.None } {
+                        if (try ready.recv()) is .Ok(bound) {
+                            let reg = Registry { model_created: 1, asr_enabled: true }
+                            assert run_host(move bound, .None, reg).is_none()
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok<()>(move task)
+                defer handle.shutdown()
+                assert test_post(port, "/v1/completions", "application/json", b"{}")?.status == 404
+                assert test_post(port, "/v1/embeddings", "application/json", b"{}")?.status == 404
+                let result = test_get(port, "/health")?
+                assert std.json.Cursor.new(result.body.view_of()).get_field("llm_ok")?.is_none()
+                verify_xasr_routes(port, files, false)?
             }
         }
     }

@@ -63,7 +63,7 @@ build/perfuse serve --model "glm-5.3-flash=$MODEL" --draft "$NEXTN_DIR"
 
 GLM 默认最多 4 路，共享 256K（262,144）token 预算，单路可用全部预算，输入和输出合计计入预算。默认 FP8 MTP 已通过单路 262,030 token 输入的口令检索。MLA 按需分配 FP16 缓存，KDA 按请求保存递归状态，禁用跨请求前缀复用。请求中可用 `chat_template_kwargs.enable_thinking=false` 关闭思考。
 
-Mia 快照不含 MTP。要启用官方 MTP，`$NEXTN_DIR` 只需包含[智谱 BF16 NextN 层](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16/tree/f9fed3bbc82291073373d67452e9f25317ef7577)的 889 个张量，保留第 45 层原名，按不超过 512 MiB 的 safetensors 分片和 `model.safetensors.index.json` 组织。加载时默认将 NextN 专家转为 FP8，无需校准集。单路贪心时自动选择 1–3 个草稿。需要保留 BF16 专家时，在启动命令前加 `PERFUSE_GLM5_MTP_FP8=0`。启动日志中的 `fp8` 指主模型，和草稿专家精度独立。
+Mia 快照不含 MTP。要启用官方 MTP，`$NEXTN_DIR` 只需包含[智谱 BF16 NextN 层](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16/tree/f9fed3bbc82291073373d67452e9f25317ef7577)的 889 个张量，保留第 45 层原名，按不超过 512 MiB 的 safetensors 分片和 `model.safetensors.index.json` 组织。加载时默认将 NextN 专家转为 FP8，无需校准集。单路贪心时自动选择 1–3 个草稿。可在 `--draft "$NEXTN_DIR"` 后追加 `--mtp 1`、`--mtp 2` 或 `--mtp 3` 固定宽度。`--mtp 0` 会关闭 NextN，即使 YAML 已指定草稿目录也不会加载它。需要保留 BF16 专家时，在启动命令前加 `PERFUSE_GLM5_MTP_FP8=0`。启动日志中的 `fp8` 指主模型，和草稿专家精度独立。
 
 省略 `--draft` 可只加载 Mia 主模型。也可用 `--draft ngram` 从已出现的文本中预测后续 token。[性能和上下文测试](benchmarks/README.md#glm-53-flash-在-radeon-8060s-上的表现)中 512K 的口令检索使用 ngram。
 
@@ -82,7 +82,7 @@ build/perfuse serve --port 8000 --model "qwen4-35b-a3b=$MODEL" \
 
 `serve` 和 `check` 共用配置。监听地址、端口、并发和队列放在第一个 `--model` 前。每个 `--model ID=PATH` 开启独立作用域，省略 `ID=` 时使用路径末段。路径指向本地文件或目录，相对路径按进程工作目录解析。模型 ID 保留大小写，允许用 `/` 分段，每段以 ASCII 字母、数字或下划线开头，后续还可使用点和连字符。LoRA 名只允许一段，请求使用 `底座ID:适配器名`。
 
-以下配置可保存为 `perfuse.yaml`。替换本地路径后启动。当前每个任务最多一个模型。向量模型可单独运行，语音任务需与生成模型同驻。
+以下配置可保存为 `perfuse.yaml`。替换本地路径后启动。四种任务均可单独运行或任意组合，每种任务最多一个模型。服务只注册已配置任务的路由，始终提供 `/health` 和 `/v1/models`。只有启用生成时才接受 `--concurrent` 和 `--max-queue`。
 
 ```yaml
 server:
@@ -379,7 +379,13 @@ assert !registry.validate("[1,1.0]")?
 
 ### 语音转写
 
-传入 `--model cohere-transcribe-2.0=/path/to/cohere-transcribe-2-q5_k.gguf --task transcribe` 可在同一进程内同时提供 `/v1/audio/transcriptions` 语音转写服务（原生 CUDA 执行，任一模型加载失败立即退出）：
+只提供文件转写时，直接启动一个 `transcribe` 模型。也可以把同一个模型块添加到其他任务的启动命令中。
+
+```sh
+build/perfuse serve --model "cohere-transcribe-2.0=$ASR_GGUF" --task transcribe
+```
+
+客户端用相同的模型名上传录音。
 
 ```sh
 curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
@@ -393,11 +399,17 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 ### 实时转写（WebSocket）
 
+只运行实时转写时，使用已打包的 160 ms CPU 权重即可。此时服务不会加载生成模型、分词器或 KV 缓存，发行包仍需满足对应平台的动态库要求。
+
+```sh
+build/perfuse serve --model "Live=$XASR_DIR" --task realtime --device cpu
+```
+
 语音模型使用独立的模型块。路径可以是 Cohere GGUF 文件或下文生成的 X-ASR 权重目录。两个块引用同一实际路径时只加载一次。可以在 `/health` 查看公开名称和实际设备。
 
 - `--model File=PATH --task transcribe` 发布文件转写入口。请求的 multipart 字段 `model` 必须精确匹配 `File`。
 - `--model Live=PATH --task realtime` 发布实时入口，默认由 Live 同时承担预览和定稿。添加 `--final File` 后才由 File 定稿。客户端不能覆盖定稿选择。
-- `--device auto` 按权重格式选设备，显式指定 `cpu` 或 `cuda` 时必须匹配打包格式。
+- `--device auto` 按权重格式选设备，显式指定 `cpu`、`cuda` 或 `rocm` 时必须匹配权重和实际后端。
 
 连接 `ws://127.0.0.1:8000/v1/realtime?intent=transcription`，发送音频前先绑定实时模型。模型名区分大小写，不能用文件转写名或未注册的别名替代。后续局部更新可沿用已绑定的名称。旧版 `transcription_session.update` 使用 `session.input_audio_transcription.model`。音频为 **24 kHz 单声道小端 PCM16**，去掉 WAV 头后按块 Base64 编码。服务端重采样到 16 kHz。
 

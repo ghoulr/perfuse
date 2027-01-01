@@ -1,0 +1,99 @@
+namespace core
+
+/// Tensor sink shared by the built-in safetensors adapters.
+pub service WeightLoader {
+    fn init_model(meta: ModelMeta, enable_vision: bool) -> u64 fails { EngineError }
+    fn device_free_vram(_handle: u64) -> Option<u64> fails { EngineError } { .None }
+    fn configure_qwen4_embed_offload(_handle: u64) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "--offload auto requires the CUDA backend" }
+    }
+    fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
+    }
+    fn configure_eagle_rounds(_handle: u64) -> Speculation fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support EAGLE3 rounds" }
+    }
+    fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+    }
+    fn configure_dflash2(_handle: u64, _config: DFlash2Config, _mtp_config: MtpConfig) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
+    }
+    fn load_dflash2_weight(_handle: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
+    }
+    fn fitq_matrix(
+        _handle: u64,
+        _name: [u8],
+        _sign: [u8],
+        _inputs: u32,
+        _outputs: u32,
+        _words: u32,
+        _rot_in: u32,
+        _rot_out: u32,
+        _unit: f32,
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "FITQ models require the CUDA backend" }
+    }
+    fn fitq_table(_handle: u64, _path: [u8]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "FITQ models require the CUDA backend" }
+    }
+    fn load_lora(
+        _handle: u64, _adapter_id: u32, _name: [u8], _data: [u8],
+        _rows: u32, _cols: u32, _dtype: DType, _scale: f32,
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support LoRA" }
+    }
+    fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
+    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
+    fn supports_images(_handle: u64) -> bool { false }
+    fn supports_grouped_prefill(_handle: u64) -> bool { false }
+    fn destroy_model(handle: u64)
+}
+
+pub fn load_safetensors_model(
+    move base_meta: ModelMeta,
+    request: LoadRequest,
+) -> LoadedModel needs { std.sys.Fs, WeightLoader } fails { EngineError } {
+    let meta = move base_meta
+    meta.validate_lora(request)?
+    let caps = meta.resolve_capabilities()?
+    let offload = prepare_options(mut meta, caps, request)?
+    if meta.glm5 { return load_glm5(move meta, request, caps)? }
+    load_qwen_model(move meta, request, caps, offload)?
+}
+
+priv fn finish_model(
+    handle: u64, move meta: ModelMeta, request: LoadRequest, speculation: Speculation,
+    draft_label: str, offload_placement: OffloadPlacement = .None,
+) -> LoadedModel needs { WeightLoader } fails { EngineError } {
+    WeightLoader.finalize_model(handle, request.num_kv_blocks, request.block_size)?
+    LoadedModel {
+        handle, meta, num_kv_blocks: request.num_kv_blocks, block_size: request.block_size,
+        speculation, offload_placement, draft_label: draft_label.clone(),
+        grouped_prefill: WeightLoader.supports_grouped_prefill(handle),
+    }
+}
+
+priv fn prepare_options(
+    mut meta: ModelMeta, caps: ModelCapabilities, request: LoadRequest,
+) -> OffloadPlacement fails { EngineError } {
+    let int8_prefill = request.prefill == .Int8
+    if int8_prefill && !caps.supports_int8_prefill {
+        fail EngineError.InvalidConfig { msg: "--int8-prefill is unsupported by this model" }
+    }
+    let int8_active = int8_prefill && (request.max_batched_tokens == 0u32 || request.max_batched_tokens >= 256u32)
+    meta.config.int8_prefill = if int8_active { 1u8 } else { 0u8 }
+    meta.offload_mib = 0u32
+    meta.max_batched_tokens = request.max_batched_tokens
+    let .Fixed(budget_mib) = request.offload else { return .None }
+    if budget_mib == 0u32 { return .None }
+    if !caps.supports_weight_offload {
+        fail EngineError.InvalidConfig { msg: "--offload is unsupported by this model" }
+    }
+    meta.offload_mib = budget_mib
+    let limit = if request.max_batched_tokens == 0u32 { meta.config.max_seq_len } else { request.max_batched_tokens }
+    let capacity = request.num_kv_blocks.to_u64() * request.block_size.to_u64()
+    meta.max_batched_tokens = std.num.min(limit.to_u64(), capacity).to_u32()
+    .FixedMib { budget_mib }
+}

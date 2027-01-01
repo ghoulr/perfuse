@@ -6231,6 +6231,19 @@ void perfuse_cuda_asr_destroy(uint64_t handle) {
     delete reinterpret_cast<cohere::Engine*>(static_cast<uintptr_t>(handle));
 }
 
+// Compile-time capabilities only. Do not initialize the GPU for metadata queries.
+uint32_t perfuse_cuda_build_features(void) {
+#if defined(__HIP_PLATFORM_AMD__)
+    uint32_t flags = 1; // ROCm
+#else
+    uint32_t flags = 2; // CUDA with online FP8
+#endif
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
+    flags |= 4;
+#endif
+    return flags;
+}
+
 int32_t perfuse_cuda_fp8_prefix_stable(const PerfuseCudaModelConfig* cfg, uint32_t block_size) {
     return cfg && fixed_attention_layout(*cfg, block_size) &&
            ((cfg->hidden_size | cfg->intermediate_size | cfg->vocab_size) & 15) == 0;

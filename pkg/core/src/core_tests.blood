@@ -1,6 +1,6 @@
 namespace core
 
-priv layer FakeRunnerWeights: QwenLoader {
+priv layer FakeRunnerWeights: WeightLoader {
     fn init_model(meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         if meta.config.vocab_size == 0u32 {
             fail EngineError.InvalidConfig { msg: "empty vocab" }
@@ -15,12 +15,12 @@ priv layer FakeRunnerWeights: QwenLoader {
     fn destroy_model(_h: u64) {}
 }
 
-priv layer FakeRunner: ModelRunner needs { QwenLoader, std.sys.Fs } {
+priv layer FakeRunner: ModelRunner needs { WeightLoader, std.sys.Fs } {
     fn inspect_model(dir: str, options: ModelOptions) -> ModelMeta fails { EngineError } {
         inspect_model_meta(dir, options)?
     }
     fn load_model(move meta: ModelMeta, req: LoadRequest) -> LoadedModel fails { EngineError } {
-        load_qwen_model(move meta, req)?
+        load_safetensors_model(move meta, req)?
     }
     fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } {
         fail EngineError.Backend { msg: "unused in FakeRunner" }
@@ -243,7 +243,7 @@ priv struct MtpCoreState {
     events: Vec<str> = []
 }
 
-priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): QwenLoader {
+priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): WeightLoader {
     fn init_model(_meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         77u64
@@ -262,12 +262,12 @@ priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>
     fn destroy_model(_h: u64) {}
 }
 
-priv layer MtpCoreRunner: ModelRunner needs { QwenLoader, std.sys.Fs } {
+priv layer MtpCoreRunner: ModelRunner needs { WeightLoader, std.sys.Fs } {
     fn inspect_model(dir: str, options: ModelOptions) -> ModelMeta fails { EngineError } {
         inspect_model_meta(dir, options)?
     }
     fn load_model(move meta: ModelMeta, req: LoadRequest) -> LoadedModel fails { EngineError } {
-        load_qwen_model(move meta, req)?
+        load_safetensors_model(move meta, req)?
     }
     fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
     fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
@@ -526,7 +526,7 @@ priv fn assert_qwen4_features_rejected(dir: str) needs { ModelRunner } {
         let offload = if prefill == .Native { OffloadPolicy.Fixed(1024u32) } else { OffloadPolicy.Fixed(0u32) }
         match try LoadedModel.from_dir(dir, 64u32, 4u32, 16u32, ModelOptions {}, "", .Fp16, offload, MtpConfig {}, 0u32, prefill) {
             .Ok(m) => { LoadedModel.close(move m); assert false }
-            .Err(EngineError.InvalidConfig { msg }) => assert msg.contains("Qwen4 EXL3")
+            .Err(EngineError.InvalidConfig { msg }) => assert msg.contains(if prefill == .Native { "--offload" } else { "--int8-prefill" })
             .Err(_) => assert false
         }
     }
@@ -1555,7 +1555,7 @@ priv struct DFlash2CoreState {
     configured_wide_suffix: bool = false
 }
 
-priv layer DFlash2CoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState>>): QwenLoader {
+priv layer DFlash2CoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState>>): WeightLoader {
     fn init_model(_meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         88u64
@@ -2003,7 +2003,7 @@ priv struct AutoOffloadState {
     init_offload_mib: u32 = 0u32
 }
 
-priv layer AutoOffloadRunnerWeights(st: std.sync.Shared<std.sync.Mutex<AutoOffloadState>>): QwenLoader {
+priv layer AutoOffloadRunnerWeights(st: std.sync.Shared<std.sync.Mutex<AutoOffloadState>>): WeightLoader {
     fn init_model(meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             s.init_offload_mib = meta.offload_mib
@@ -2246,6 +2246,8 @@ test "GLM-5.3 Flash keeps recurrent pages private and loads only EXL3 text weigh
         let meta = inspect_model_meta(dir.path())?
         assert meta.glm5 && meta.vision.is_none() && meta.config.head_dim == 256
         assert meta.capabilities().chat_protocol == .Some(.Glm5) && meta.arch_spec().max_concurrent == 4
+        assert meta.arch_spec().speculative == .ExternalMtp(3)
+        assert (try meta.resolve_kv_pool_plan(.{ max_seq_len: meta.max_position_embeddings + 1 })).is_err()
         assert meta.capabilities().requires_recurrent_state && !meta.arch_spec().reuse_prefix(true)
         assert meta.eos_token_ids == [154820u32,154827u32,154829u32]
         assert meta.resolve_kv_pool_plan(.{})?.max_seq_len == 262144

@@ -18,40 +18,24 @@ Generation
   --precision bf16|fp8 --offload 0|auto|NMiB|NGiB --int8-prefill
   --gpu-kv-tokens SIZE --active-kv-tokens SIZE --kv-cache-dtype fp16|int4
   --no-prefix-caching --no-vision-caching
-  --mtp [auto|N] | --draft ngram|DIR [--max-draft-tokens N]
+  --mtp [auto|N] --draft ngram|DIR [--max-draft-tokens N]
+  External NextN weights accept --draft DIR with --mtp auto|1|2|3. Use --mtp 0 to disable NextN.
   --lora NAME=DIR                           Repeatable, served as ID:NAME
   Sampling comes from the request, generation_config.json, then engine defaults.
 
-Speech (requires generation)
-  --device auto|cpu|cuda
+Speech
+  --device auto|cpu|cuda|rocm
   --final ID                                Realtime only, references transcribe
 "#
 
-priv struct ServerArgs {
-    plan: cli.Server
-    pooling: bool = false
-    model: cli.Runner
-    generation: cli.Generation = cli.Generation {}
-    embedding: Option<cli.Runner> = .None
-    file: cli.Speech = cli.Speech {}
-    live: cli.Speech = cli.Speech {}
-    file_final: bool = false
-}
-
-priv fn parse_args(args: [str]) -> ServerArgs needs { std.sys.Fs } fails { core.EngineError } {
-    let plan = if !args.is_empty() && args[0] == "--config" {
+priv fn parse_args(args: [str]) -> cli.Deployment needs { std.sys.Fs } fails { core.EngineError } {
+    if !args.is_empty() && args[0] == "--config" {
         if args.len() < 2 || args[1].starts_with("--") { fail core.EngineError.InvalidConfig { msg: "missing --config file" } }
         let raw = try { std.sys.Fs.read_text(args[1])? } catch {
             _ => fail core.EngineError.Io { msg: "cannot read UTF-8 configuration ${args[1]}" }
         }
         cli.deployment(args[2u64..args.len()], .Some(raw))?
     } else { cli.deployment(args)? }
-    let cli.Deployment { server, workload } = move plan
-    match move workload {
-        .Embed(model) => ServerArgs { plan: server, model, pooling: true }
-        .Generate { model, options, embedding, file, live, file_final } =>
-            ServerArgs { plan: server, model, generation: options, embedding, file, live, file_final }
-    }
 }
 
 priv fn inspect(model: cli.Runner, fp8: bool) -> core.ModelMeta needs { core.ModelRunner } fails { core.EngineError } {
@@ -61,9 +45,8 @@ priv fn inspect(model: cli.Runner, fp8: bool) -> core.ModelMeta needs { core.Mod
 }
 
 priv fn load_embedding(
-    cfg: ServerArgs,
-) -> Option<api.EmbeddingEndpoint> needs { std.sys.Fs, core.ModelRunner, std.sys.Stdio } fails { core.EngineError } {
-    let .Some(m) = cfg.embedding else { return .None }
+    m: cli.Runner,
+) -> api.EmbeddingEndpoint needs { std.sys.Fs, core.ModelRunner, std.sys.Stdio } fails { core.EngineError } {
     let meta = inspect(m, false)?
     api.validate_pooling_model(meta)?
     let vision = m.vision ?? meta.vision.is_some()
@@ -74,11 +57,11 @@ priv fn load_embedding(
     let model = core.LoadedModel.from_meta(move meta, m.path, window, plan.active_kv_blocks,
         core.KV_BLOCK_SIZE, "", .Fp16, .Fixed(0), vision, core.MtpConfig {}, budget)?
     std.sys.Stdio.eprintln("perfuse: loaded embedding model '${m.id}' (bf16, max_seq_len=$window, max_batched_tokens=$budget)")
-    .Some(api.EmbeddingEndpoint.new(move model, move tok, m.id, m.image_limit, m.image_dir)?)
+    api.EmbeddingEndpoint.new(move model, move tok, m.id, m.image_limit, m.image_dir)?
 }
 
-priv fn run_server(
-    cfg: ServerArgs,
+priv fn run_inference(
+    cfg: cli.Deployment,
     move signals: std.sys.SignalWatcher,
 ) needs {
     std.sys.Fs,
@@ -92,30 +75,31 @@ priv fn run_server(
     core.ModelRunner,
     asr.Backend,
 } fails { core.EngineError } {
-    let g = cfg.generation
-    let pooling = cfg.pooling
-    let loaded = try {
-        let probe = inspect(cfg.model, g.fp8)?
-        let vision = cfg.model.vision ?? probe.vision.is_some()
-        if (g.mtp ?? .Off) != .Off && !g.draft.is_empty() {
-            if !probe.glm5 { fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft" } }
-            if g.mtp is .Some(.Fixed(n)) && n > 3u32 {
-                fail core.EngineError.InvalidConfig { msg: "GLM-5.3 supports at most 3 MTP drafts" }
-            }
+    let w = cfg.workload
+    let .Some((runner, g)) = w.generate else {
+        let endpoint = {
+            errdefer { std.sys.Signals.close(move signals) ?? () }
+            let .Some(m) = w.embedding else { fail core.EngineError.InvalidConfig { msg: "missing inference model" } }
+            load_embedding(m)?
         }
-        let draft_model = if pooling { "" } else { cli.resolve_draft_model(g.mtp, g.draft, probe.capabilities().speculative) }
+        api.serve_embeddings(move signals, cfg.server.host_any, cfg.server.port, move endpoint)?
+        return
+    }
+    let loaded = try {
+        let probe = inspect(runner, g.fp8)?
+        let vision = runner.vision ?? probe.vision.is_some()
+        let arch = probe.resolve_arch_spec()?
+        let draft_model = g.resolve_draft(arch.speculative)?
         probe.lora_modules = g.adapters.clone()
-        if pooling { api.validate_pooling_model(probe)? }
-        let defaults = if pooling { api.GenerationDefaults.standard() }
-            else { api.GenerationDefaults.from_config(probe.generation_config)? }
+        let defaults = api.GenerationDefaults.from_config(probe.generation_config)?
         probe.kv_cache_dtype = g.dtype
-        let plan = probe.resolve_kv_pool_plan(cfg.model.kv)?
+        let plan = probe.resolve_kv_pool_plan(runner.kv)?
         let engine_cfg = engine.Config {
-            max_concurrent: if pooling { 1u32 } else { cli.resolve_concurrent(cfg.plan.concurrent, engine.DEFAULT_CONCURRENT, probe.arch_spec().max_concurrent)? },
+            max_concurrent: cli.resolve_concurrent(cfg.server.concurrent, engine.DEFAULT_CONCURRENT, arch.max_concurrent)?,
             host_cache_tokens: plan.host_l2_tokens,
-            prefix_caching: cfg.model.kv.prefix_caching,
+            prefix_caching: runner.kv.prefix_caching,
             vision_caching: g.vision_caching,
-            max_num_batched_tokens: cfg.model.batch,
+            max_num_batched_tokens: runner.batch,
             draft_steps: g.width,
             dynamic_draft: !(g.mtp is .Some(.Fixed(_))),
         }
@@ -128,9 +112,11 @@ priv fn run_server(
                 engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS,
         }
         // Keep the GPU runner on its owning thread while the pool parses the tokenizer.
-        let embedding = load_embedding(cfg)?
+        let embedding = if w.embedding is .Some(m) {
+            Option<api.EmbeddingEndpoint>.Some(load_embedding(m)?)
+        } else { Option<api.EmbeddingEndpoint>.None }
         errdefer api.close_embedding_endpoint(move embedding)
-        let tok_dir = cfg.model.path.clone()
+        let tok_dir = runner.path.clone()
         let (model, tok, model_ms, tok_ms) = scope {
             let pending = fork {
                 let start = std.perf.now_ns()
@@ -141,7 +127,7 @@ priv fn run_server(
             let model = {
                 errdefer std.tasks.Task.cancel(move pending)
                 core.LoadedModel.from_meta(
-                    move probe, cfg.model.path, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
+                    move probe, runner.path, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
                     draft_model, g.dtype, g.offload, vision, mtp_config, batch_limit, g.prefill,
                     plan.gpu_kv_blocks_arg,
                 )?
@@ -157,7 +143,7 @@ priv fn run_server(
         }
         engine_cfg.record_draft_stats = model.speculative_rounds()
 
-        let concurrent_label = if cfg.plan.concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
+        let concurrent_label = if cfg.server.concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
         let spec_label = if !model.draft_label.is_empty() && engine_cfg.draft_steps < model.speculation.max_drafts {
             "${model.draft_label}, max_draft_tokens=${engine_cfg.draft_steps}"
         } else if !model.draft_label.is_empty() {
@@ -185,27 +171,15 @@ priv fn run_server(
         }
     }
     let (model, tok, engine_cfg, defaults, embedding) = move loaded
-    let model_id = cfg.model.id.clone()
-    if pooling {
-        api.close_embedding_endpoint(move embedding)
-        api.serve_embeddings_on_signals(move model, tok, move signals, api.EmbeddingServerOptions {
-            host_any: cfg.plan.host_any,
-            image_dir: cfg.model.image_dir.clone(),
-            image_limit: cfg.model.image_limit,
-            port: cfg.plan.port,
-            model_id,
-            drain_ms: 5000u64,
-        })?
-        return
-    }
+    let model_id = runner.id.clone()
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
-        host_any: cfg.plan.host_any,
-        image_dir: cfg.model.image_dir.clone(),
-        image_limit: cfg.model.image_limit,
-        port: cfg.plan.port,
-        asr_enabled: !cfg.file.path.is_empty() || !cfg.live.path.is_empty(),
+        host_any: cfg.server.host_any,
+        image_dir: runner.image_dir.clone(),
+        image_limit: runner.image_limit,
+        port: cfg.server.port,
+        asr_enabled: w.speech(),
         model_id,
-        max_queue: cfg.plan.max_queue,
+        max_queue: cfg.server.max_queue,
         drain_ms: 5000u64,
         engine_cfg,
         defaults,
@@ -237,15 +211,14 @@ pub fn main() -> u8 {
                 std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to open signal watcher" }
             }
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                provide { backend_cuda.Live, backend_cuda.CudaFfi } {
-                    if cfg.file.path.is_empty() && cfg.live.path.is_empty() {
-                        provide { asr.Disabled } { run_server(cfg, move signals)? }
+                provide { backend_cuda.CudaFfi } {
+                    if !cfg.workload.speech() {
+                        provide { asr.Disabled, backend_cuda.Live } { run_inference(cfg, move signals)? }
                     } else {
                         let native = try {
                             backend_cuda.NativeAsr.load(
-                                backend_cuda.SpeechSource { id: cfg.file.id.clone(), path: cfg.file.path.clone() },
-                                backend_cuda.SpeechSource { id: cfg.live.id.clone(), path: cfg.live.path.clone() },
-                                cfg.file_final)?
+                                cfg.workload.file.path, cfg.workload.live.path, cfg.workload.file.device, cfg.workload.live.device,
+                            )?
                         } catch {
                             e => {
                                 std.sys.Signals.close(move signals) ?? ()
@@ -253,15 +226,15 @@ pub fn main() -> u8 {
                             }
                         }
                         defer backend_cuda.NativeAsr.close(move native)
-                        provide { backend_cuda.SpeechBackend(native.state) } {
-                            for live in [false, true] {
-                                let route = if live { cfg.live } else { cfg.file }
-                                if route.device != .Auto && (route.device == .Cpu) != asr.Backend.cpu(live) {
-                                    std.sys.Signals.close(move signals) ?? ()
-                                    fail core.EngineError.InvalidConfig { msg: "device does not match weights for ${route.id}" }
-                                }
+                        let routes = asr.Routes {
+                            file: cfg.workload.file.id.clone(), live: cfg.workload.live.id.clone(), file_final: cfg.workload.file_final,
+                        }
+                        provide { backend_cuda.SpeechBackend(native.state, routes) } {
+                            if cfg.workload.generate.is_none() && cfg.workload.embedding.is_none() {
+                                api.serve_speech(move signals, cfg.server.host_any, cfg.server.port)?
+                            } else {
+                                provide { backend_cuda.Live } { run_inference(cfg, move signals)? }
                             }
-                            run_server(cfg, move signals)?
                         }
                     }
                 }

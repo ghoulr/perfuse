@@ -1,0 +1,318 @@
+namespace api
+
+priv struct Registry {
+    model_id: str = ""
+    lora_names: Vec<str> = []
+    model_created: u64
+    max_seq_len: u32 = 0
+    vision_enabled: bool = false
+    embedding: Option<EmbeddingRoute> = .None
+    asr_enabled: bool = false
+}
+
+priv service Inference {
+    fn status() -> (EngineHealthState, DraftStats) { (EngineHealthState {}, DraftStats {}) }
+    fn embed(body: [u8]) -> http.Response { error_reply(Error.Internal { msg: "embedding worker is unavailable" }) }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { .Abort }
+    fn close(meta: http.RequestMeta) {}
+}
+
+priv layer NoInference: Inference {}
+
+priv service LiveListener {
+    fn upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move detached) }
+}
+
+priv layer NoLive: LiveListener {}
+
+priv layer LiveInbox(live: std.sync.Channel<LiveUpgrade>): LiveListener {
+    fn upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        match live.try_send(LiveUpgrade { conn: move detached, id: meta.request_id, beta: flight.raw() == LIVE_BETA_FLIGHT }) {
+            .Ok(()) => .None
+            .Err(err) => {
+                let upgrade = match move err {
+                    .Full { item } => move item
+                    .Closed { item } => move item
+                }
+                let LiveUpgrade { conn, .. } = move upgrade
+                .Some(move conn)
+            }
+        }
+    }
+}
+
+priv service FileEvents {
+    fn close(id: u64) {}
+}
+
+priv layer NoFile: FileEvents {}
+
+priv layer FileCancellation(state: std.sync.Shared<AsrCancelState>): FileEvents {
+    fn close(id: u64) { asr_cancel_on_close(state, id) }
+}
+
+// Only file transcriptions use this single-slot worker. Delegate other routes to the inner lane.
+priv layer FileLane(pool: http.WorkerPool, state: std.sync.Shared<AsrCancelState>): http.WorkerLane needs { http.WorkerLane, http.SseHub } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        let closed = provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.is_closed() }
+        closed || http.WorkerLane.is_closed()
+    }
+    fn max_response_bytes() -> u64 { http.WorkerLane.max_response_bytes() }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let file_wake = wake.share()
+        let claimed = provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.claim_reactor(id, move file_wake) }
+        if !claimed { wake.release(); return false }
+        if http.WorkerLane.claim_reactor(id, move wake) { return true }
+        provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.release_reactor(id) }
+        false
+    }
+    fn release_reactor(id: u64) {
+        http.WorkerLane.release_reactor(id)
+        provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.release_reactor(id) }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if meta.route_id != 8u32 { return http.WorkerLane.try_submit(id, conn, meta, move req, move body) }
+        let result = provide { http.WorkerLane.FromPool(pool) } {
+            http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+        }
+        if result.is_ok() { asr_cancel_admit(state, meta.request_id) }
+        move result
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let n = provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.drain_into(id, mut out) }
+        n + http.WorkerLane.drain_into(id, mut out)
+    }
+    fn in_flight() -> u64 { pool.in_flight() + http.WorkerLane.in_flight() }
+}
+
+priv layer HostExchange(reg: Registry): http.Exchange needs { asr.Backend, Inference, LiveListener, FileEvents } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32, http.RoutePolicy { max_body: .Some(CONTROL_ROUTE_MAX_BODY) })?
+        b.add(http.Method.Get, "/v1/models", 2u32, http.RoutePolicy { max_body: .Some(CONTROL_ROUTE_MAX_BODY) })?
+        b.add(http.Method.Options, "/v1/models", 7u32)?
+        if !reg.model_id.is_empty() {
+            let limit = derive_llm_max_body(reg.max_seq_len, reg.vision_enabled)
+            for (path, id) in [("/v1/chat/completions", 3u32), ("/v1/completions", 4u32)] {
+                b.add(http.Method.Post, path, id, http.RoutePolicy {
+                    body_plan: http.BodyPlan.Worker { max_bytes: .Some(limit) }, max_body: .Some(limit),
+                })?
+                b.add(http.Method.Options, path, id + 2u32)?
+            }
+        }
+        if reg.embedding is .Some(e) {
+            let limit = derive_llm_max_body(e.max_seq_len, e.image_input.is_some())
+            let plan = if reg.model_id.is_empty() { http.BodyPlan.Buffer { max_bytes: .Some(limit) } }
+                else { http.BodyPlan.Worker { max_bytes: .Some(limit) } }
+            b.add(http.Method.Post, "/v1/embeddings", EMBED_ROUTE, http.RoutePolicy { body_plan: plan, max_body: .Some(limit) })?
+            b.add(http.Method.Options, "/v1/embeddings", 12u32)?
+        }
+        if reg.asr_enabled && !asr.Backend.model_id().is_empty() {
+            b.add(
+                http.Method.Post,
+                "/v1/audio/transcriptions",
+                8u32,
+                http.RoutePolicy {
+                    body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(ASR_MAX_UPLOAD_BYTES) },
+                    max_body: Option<u64>.Some(ASR_MAX_UPLOAD_BYTES),
+                },
+            )?
+            b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
+        }
+        if reg.asr_enabled && !asr.Backend.live_model_id().is_empty() {
+            b.add(http.Method.Get, "/v1/realtime", 10u32, http.RoutePolicy { max_body: .Some(0u64) })?
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        assert (try head.headers.set("Access-Control-Allow-Origin", "*")).is_ok()
+        assert (try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")).is_ok()
+        assert (try head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")).is_ok()
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        match meta.route_id {
+            1u32 => {
+                let (h, stats) = Inference.status()
+                let ok = !reg.asr_enabled || asr.Backend.is_healthy()
+                http.Outcome.Reply(health_reply(reg.asr_enabled, h, ok, stats, !reg.model_id.is_empty() || reg.embedding.is_some()))
+            }
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(
+                reg.model_id, reg.model_created, reg.asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id(),
+                reg.lora_names.view_of(), if reg.embedding is .Some(e) { e.model_id.clone() } else { "" },
+            )))
+            EMBED_ROUTE => http.Outcome.Reply(Inference.embed(req.body_bytes()))
+            3u32 | 4u32 => http.Outcome.Reply(error_reply(Error.Internal { msg: "generation worker lane is not active" }))
+            10u32 => live_upgrade(req) ?? http.Outcome.Abort
+            5u32 | 6u32 | 7u32 | 9u32 | 12u32 => http.Outcome.Reply(http.Response.status(204u16))
+            _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
+        }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        LiveListener.upgrade(meta, flight, move detached)
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        Inference.pull(meta, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id == 8u32 {
+            if !(reason is http.StreamCloseReason.Overflow) { FileEvents.close(meta.request_id) }
+        } else { Inference.close(meta) }
+    }
+}
+
+priv fn asr_worker_config() -> http.WorkerConfig {
+    http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: 1u64, retry_after_secs: .Some(1u64) },
+        workers: 1u64,
+    }
+}
+
+priv fn close_opt_signal(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move opt is .Some(sig) {
+        std.sys.Signals.close(move sig) ?? ()
+    }
+}
+
+priv fn run_bound_server(
+    move srv: http.BoundServer,
+    move sig: Option<std.sys.SignalWatcher>,
+) -> Option<str> needs {
+    http.Exchange,
+    http.Ticker,
+    http.SseHub,
+    http.WorkerLane,
+    http.PipeLane,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} {
+    match move sig {
+        .Some(s) => {
+            defer { std.sys.Signals.close(move s) ?? () }
+            try {
+                srv.run_on_signals(s)?
+                Option<str>.None
+            } catch {
+                std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                conflict => Option<str>.Some("route conflict: $conflict")
+            }
+        }
+        .None => {
+            try {
+                srv.run()?
+                Option<str>.None
+            } catch {
+                std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                conflict => Option<str>.Some("route conflict: $conflict")
+            }
+        }
+    }
+}
+
+priv fn run_live(
+    move srv: http.BoundServer, move sig: Option<std.sys.SignalWatcher>, reg: Registry,
+) -> Option<str> needs {
+    http.WorkerLane, http.SseHub, http.PipeLane, http.Ticker, Inference, FileEvents,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, asr.Backend,
+} {
+    if !reg.asr_enabled || asr.Backend.live_model_id().is_empty() {
+        return provide { NoLive, HostExchange(reg) } { run_bound_server(move srv, move sig) }
+    }
+    scope {
+        let live = std.sync.Channel.new<LiveUpgrade>(LIVE_MAX_PEERS)
+        defer std.sync.Channel.close_drain(move live, { move item =>
+            let LiveUpgrade { conn, .. } = move item
+            http.DetachedConn.close(move conn)
+        })
+        // A long final pass must not hold up incremental previews for the next item.
+        let finals = std.sync.Channel.new<LiveJob>(LIVE_QUEUE_SIZE)
+        defer std.sync.Channel.close_drain(move finals, { move job => live_drop_job(move job) })
+        let previews = std.sync.Channel.new<LiveJob>(LIVE_MAX_PEERS)
+        defer std.sync.Channel.close_drain(move previews, { move job => live_drop_job(move job) })
+        let t_infer = fork { live_infer(finals) }
+        let t_preview = fork { live_infer(previews) }
+        let t_live = fork { live_run(live, finals, previews) }
+        let run_err = provide { LiveInbox(live), HostExchange(reg) } {
+            run_bound_server(move srv, move sig)
+        }
+        previews.close()
+        finals.close()
+        live.close()
+        std.tasks.Task.join_ok<()>(move t_infer)
+        std.tasks.Task.join_ok<()>(move t_preview)
+        std.tasks.Task.join_ok<()>(move t_live)
+        run_err
+    }
+}
+
+priv fn run_host(
+    move srv: http.BoundServer, move sig: Option<std.sys.SignalWatcher>, reg: Registry,
+) -> Option<str> needs {
+    http.WorkerLane, Inference,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, asr.Backend,
+} {
+    provide { http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+        if !reg.asr_enabled || asr.Backend.model_id().is_empty() {
+            return provide { NoFile } { run_live(move srv, move sig, reg) }
+        }
+        let pool = match (try http.WorkerPool.new(asr_worker_config())) {
+            .Err(_) => {
+                http.BoundServer.close(move srv)
+                close_opt_signal(move sig)
+                return .Some("failed to initialize ASR worker pool")
+            }
+            .Ok(p) => move p
+        }
+        defer pool.release()
+        let state = asr_cancel_new()
+        defer std.sync.Shared.release(move state)
+        provide { AsrWorkerHandler(state), FileCancellation(state), FileLane(pool, state) } {
+            scope {
+                let task = fork { pool.run() }
+                let result = run_live(move srv, move sig, reg)
+                pool.close()
+                std.tasks.Task.cancel(move task)
+                result
+            }
+        }
+    }
+}
+
+priv fn bind_host(host_any: bool, port: u16, speech: bool, queue: u64, drain_ms: u64) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net } fails { core.EngineError }
+{
+    try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr: if host_any { http.ANY_ADDR } else { http.LOOPBACK },
+            port, drain_ms,
+            max_conns: if speech { std.u64.saturating_add(queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to bind port $port" }
+    }
+}
+
+pub fn serve_speech(
+    move signals: std.sys.SignalWatcher, host_any: bool, port: u16,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, asr.Backend, std.sys.Stdio } fails { core.EngineError } {
+    let (srv, handle) = {
+        errdefer { std.sys.Signals.close(move signals) ?? () }
+        bind_host(host_any, port, true, 0u64, 5000u64)?
+    }
+    defer handle.release()
+    std.sys.Stdio.eprintln("perfuse: listening on port ${srv.port()} (speech)")
+    let reg = Registry { model_created: now_unix_secs(), asr_enabled: true }
+    let result = provide { NoInference, http.WorkerLane.None } {
+        run_host(move srv, .Some(move signals), reg)
+    }
+    if result is .Some(msg) { fail core.EngineError.Io { msg } }
+}

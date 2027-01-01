@@ -243,6 +243,7 @@ pub enum ChatProtocolKind {
 pub enum SpeculativeKind {
     None
     NativeMtp
+    ExternalMtp(u32)
 }
 
 /// Backend-declared architecture traits used before and after loading.
@@ -250,6 +251,7 @@ pub enum SpeculativeKind {
 pub struct ArchSpec {
     pub default_model_id: str
     pub max_concurrent: u32 = std.u32.MAX
+    pub resident_kv_default: Option<u64> = .None
     pub kv_codec: KvCodecKind = .Fp16
     pub state_mode: PrefixStateMode = .PureKv
     /// Declare whether equal prefixes yield reusable state across batch and chunk boundaries.
@@ -317,6 +319,7 @@ priv fn resolve_codec(dtype: KvCacheDType, move base: ArchSpec) -> ArchSpec {
 
 pub fn ModelMeta.resolve_arch_spec(m: ModelMeta) -> ArchSpec fails { EngineError } {
     if m.architecture is .Some(spec) { return resolve_codec(m.kv_cache_dtype, spec.clone()) }
+    if m.glm5 { return glm5_arch_spec() }
     resolve_codec(m.kv_cache_dtype, resolve_qwen_arch_spec(m)?)
 }
 
@@ -416,12 +419,12 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
     let storage = kv_storage(spec, m.kv_cache_dtype)?
     if req.max_seq_len > 0u32 { let _ = context_blocks(req.max_seq_len)? }
     let budget = req
-    if m.glm5 {
+    if spec.resident_kv_default is .Some(tokens) {
         if req.max_seq_len > m.max_position_embeddings {
-            fail EngineError.InvalidConfig { msg: "--max-seq-len exceeds GLM-5.3 context limit ${m.max_position_embeddings}" }
+            fail EngineError.InvalidConfig { msg: "--context exceeds model limit ${m.max_position_embeddings}" }
         }
-        if req.kv_cache_tokens == 0 && req.max_seq_len == 0 { budget.kv_cache_tokens = 262144 }
-        // Compressed MLA allocates on demand and keeps the whole active pool resident.
+        if req.kv_cache_tokens == 0 && req.max_seq_len == 0 { budget.kv_cache_tokens = tokens }
+        // On-demand storage keeps the whole active pool resident.
         if req.gpu_kv_tokens == 0 {
             budget.gpu_kv_tokens = std.num.min(budget.kv_cache_tokens, MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64())
         }

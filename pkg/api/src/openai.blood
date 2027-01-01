@@ -423,7 +423,7 @@ pub fn encode_models_json(
     w.field_str("object", "list")
     w.key("data")
     w.begin_array()
-    append_model(mut w, model_id, created)
+    if !model_id.is_empty() { append_model(mut w, model_id, created) }
     for name in lora_names {
         append_model(mut w, name, created)
     }

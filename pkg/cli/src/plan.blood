@@ -1,12 +1,9 @@
 namespace cli
 
-@derive(Copy, Eq, Show)
-pub enum Device { Auto, Cpu, Cuda }
-
 pub struct Speech {
     pub id: str = ""
     pub path: str = ""
-    pub device: Device = .Auto
+    pub device: Option<asr.Device> = .None
 }
 
 pub struct Runner {
@@ -31,9 +28,16 @@ pub struct Generation {
     pub adapters: Vec<core.LoraModule> = []
 }
 
-pub enum Workload {
-    Generate { model: Runner, options: Generation, embedding: Option<Runner>, file: Speech, live: Speech, file_final: bool }
-    Embed(Runner)
+pub struct Workload {
+    pub generate: Option<(Runner, Generation)>
+    pub embedding: Option<Runner>
+    pub file: Speech
+    pub live: Speech
+    pub file_final: bool
+}
+
+pub fn Workload.speech(w: Workload) -> bool {
+    !w.file.id.is_empty() || !w.live.id.is_empty()
 }
 
 @derive(Copy)
@@ -182,9 +186,10 @@ priv fn workload(src: Source) -> Workload fails { core.EngineError } {
                     if k == "final" && task == "realtime" { final_id = v.clone(); continue }
                     if k != "device" { fail core.EngineError.InvalidConfig { msg: "invalid $task field '$k'" } }
                     speech.device = match v {
-                        "auto" => .Auto
-                        "cpu" => .Cpu
-                        "cuda" => .Cuda
+                        "auto" => .None
+                        "cpu" => .Some(.Cpu)
+                        "cuda" => .Some(.Cuda)
+                        "rocm" => .Some(.Rocm)
                         _ => fail core.EngineError.InvalidConfig { msg: "invalid device '$v'" }
                     }
                 }
@@ -200,12 +205,11 @@ priv fn workload(src: Source) -> Workload fails { core.EngineError } {
         }
     }
     if !final_id.is_empty() && final_id != file.id { fail core.EngineError.InvalidConfig { msg: "final '$final_id' must reference a transcribe model" } }
-    if generate is .Some((model, options)) {
-        return .Generate { model, options, embedding, file, live, file_final: !final_id.is_empty() }
+    let w = Workload { generate, embedding, file, live, file_final: !final_id.is_empty() }
+    if w.generate.is_none() && w.embedding.is_none() && !w.speech() {
+        fail core.EngineError.InvalidConfig { msg: "missing model" }
     }
-    if !file.id.is_empty() || !live.id.is_empty() { fail core.EngineError.InvalidConfig { msg: "speech currently requires a generate model" } }
-    if embedding is .Some(model) { return .Embed(model) }
-    fail core.EngineError.InvalidConfig { msg: "missing model" }
+    w
 }
 
 pub fn deployment(args: [str], config: Option<str> = .None) -> Deployment fails { core.EngineError }
@@ -226,7 +230,7 @@ pub fn deployment(args: [str], config: Option<str> = .None) -> Deployment fails 
                 plan.server.port = port.to_u16()
             }
             "concurrent" | "max-queue" => {
-                if plan.workload is .Embed(_) { fail core.EngineError.InvalidConfig { msg: "$k requires generation" } }
+                if plan.workload.generate.is_none() { fail core.EngineError.InvalidConfig { msg: "$k requires generation" } }
                 if k == "concurrent" { plan.server.concurrent = parse_concurrent_value(v)? }
                 else {
                     plan.server.max_queue = parse_u64_flag(v, k)?
@@ -237,4 +241,20 @@ pub fn deployment(args: [str], config: Option<str> = .None) -> Deployment fails 
         }
     }
     plan
+}
+
+pub fn Generation.resolve_draft(g: Generation, kind: core.SpeculativeKind) -> str fails { core.EngineError } {
+    if (g.mtp ?? MtpMode.Off) != .Off {
+        match kind {
+            .ExternalMtp(limit) => {
+                if g.draft.is_empty() { fail core.EngineError.InvalidConfig { msg: "this model requires --draft DIR for MTP" } }
+                if g.mtp is .Some(.Fixed(n)) && n > limit {
+                    fail core.EngineError.InvalidConfig { msg: "mtp exceeds model limit $limit" }
+                }
+            }
+            .NativeMtp if g.draft.is_empty() => ()
+            _ => fail core.EngineError.InvalidConfig { msg: "unsupported mtp configuration for this model" }
+        }
+    }
+    resolve_draft_model(g.mtp, g.draft, kind)
 }

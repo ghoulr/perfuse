@@ -237,7 +237,7 @@ pub fn validate_lora_modules(modules: [LoraModule]) fails { EngineError } {
     }
 }
 
-priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str, vision: bool) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
+priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str, vision: bool) needs { WeightLoader, std.sys.Fs } fails { EngineError } {
     let config_path = std.path.join(dir, "adapter_config.json")
     let cfg = parse_adapter_config(read_lora_json(config_path)?, config_path)?
 
@@ -253,14 +253,14 @@ priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str, vision: bool) need
         loaded = true
         let rows = entry.shape[0].to_u32()
         let cols = entry.shape[1].to_u32()
-        QwenLoader.load_lora(handle, adapter_id, name, file.tensor_bytes(entry), rows, cols, entry.dtype, cfg.scale)?
+        WeightLoader.load_lora(handle, adapter_id, name, file.tensor_bytes(entry), rows, cols, entry.dtype, cfg.scale)?
     }
     if !loaded { fail EngineError.InvalidConfig { msg: "vision-only LoRA requires vision: $dir" } }
 }
 
-priv fn load_lora_modules(handle: u64, meta: ModelMeta) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
+priv fn load_lora_modules(handle: u64, meta: ModelMeta) needs { WeightLoader, std.sys.Fs } fails { EngineError } {
     if meta.lora_modules.is_empty() { return }
-    let vision = QwenLoader.supports_images(handle)
+    let vision = WeightLoader.supports_images(handle)
     let index = 0u64
     for module in meta.lora_modules {
         load_lora_dir(handle, (index + 1u64).to_u32(), module.path, vision)?
