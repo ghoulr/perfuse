@@ -4,23 +4,23 @@ test "live config preserves GA settings through partial beta updates" {
     let ga = std.json.Cursor.new(r#"{"type":"session.update","session":{
         "type":"transcription","audio":{"input":{
             "format":{"type":"audio/pcm"},
-            "transcription":{"model":"gpt-live-transcribe","language":"zh"},
+            "transcription":{"model":"cohere-transcribe-2.0","language":"zh"},
             "turn_detection":{"type":"server_vad","threshold":0.75,"silence_duration_ms":800,"prefix_padding_ms":0}
         }}
     }}"#)
     let cfg = live_config_update(LiveConfig {}, ga)?
-    assert cfg.model == "gpt-live-transcribe" && cfg.language == "zh"
+    assert cfg.model == "cohere-transcribe-2.0" && cfg.language == "zh"
     assert cfg.vad && cfg.threshold == 0.75 && cfg.silence_ms == 800u64 && cfg.prefix_ms == 0u64
     let beta = std.json.Cursor.new(r#"{"type":"transcription_session.update","session":{
-        "input_audio_format":"pcm16","input_audio_transcription":{"model":"whisper-1"},"turn_detection":null
+        "input_audio_format":"pcm16","input_audio_transcription":{"model":"cohere-transcribe-2.0"},"turn_detection":null
     }}"#)
     let manual = live_config_update(cfg, beta)?
-    assert !manual.vad && manual.language == "zh" && manual.model == "whisper-1"
+    assert !manual.vad && manual.language == "zh" && manual.model == "cohere-transcribe-2.0"
     let raw = live_session_json(manual, "s\"1", true)
     let session = std.json.Cursor.new(raw)
     assert session.field("id")?.as_str()? == "s\"1"
     assert session.field("input_audio_format")?.as_str()? == "pcm16"
-    assert session.field("input_audio_transcription")?.field("model")?.as_str()? == "whisper-1"
+    assert session.field("input_audio_transcription")?.field("model")?.as_str()? == "cohere-transcribe-2.0"
     assert session.field("turn_detection")?.kind()? is .Null
     let resume = std.json.Cursor.new(r#"{"session":{"turn_detection":{"type":"server_vad"}}}"#)
     let resumed = live_config_update(manual, resume)?
@@ -67,58 +67,23 @@ test "live config rejects incompatible sessions and invalid field types" {
     }
 }
 
-test "live config switches from committed to live transcription with a language hint" {
-    let committed = std.json.Cursor.new(r#"{"session":{"audio":{"input":{
-        "transcription":{"model":"gpt-transcribe"}
-    }}}}"#)
-    let cfg = live_config_update(LiveConfig {}, committed)?
-    assert cfg.vad
-    let defaults = live_session_json(cfg, "s", false)
-    let reset = "{\"session\":$defaults}"
-    assert live_config_update(LiveConfig { language: "zh" }, std.json.Cursor.new(reset))?.language == "auto"
-    let live = std.json.Cursor.new(r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{
-        "transcription":{"model":"gpt-live-transcribe","languages":["zh"]}
-    }}}}"#)
-    let updated = live_config_update(cfg, live)?
-    assert !updated.vad && updated.language == "zh"
-    let raw = live_session_json(updated, "s", false)
-    let input = std.json.Cursor.new(raw).field("audio")?.field("input")?
-    assert input.field("turn_detection")?.kind()? is .Null
-    assert input.field("transcription")?.field("languages")?.index(0u64)?.as_str()? == "zh"
-}
-
-test "live config model validation reflects active backend while keeping legacy and OpenAI aliases" {
-    let xasr_update = std.json.Cursor.new(r#"{"type":"session.update","session":{"audio":{"input":{
-        "transcription":{"model":"x-asr-zh-en"}
-    }}}}"#)
-    // Cohere backend rejects x-asr-zh-en.
-    assert (try live_config_update(LiveConfig {}, xasr_update, asr.DEFAULT_MODEL_ID)).is_err()
-
-    assert live_config_update(LiveConfig {}, xasr_update, asr.DEFAULT_MODEL_ID, asr.XASR_MODEL_ID)?.model == asr.XASR_MODEL_ID
-
-    // X-ASR backend defaults to x-asr-zh-en and accepts x-asr-zh-en, legacy Cohere, and OpenAI aliases.
-    let base = LiveConfig { model: asr.XASR_MODEL_ID }
-    let raw = live_session_json(base, "s", false)
-    assert std.json.Cursor.new(raw).field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
-
-    let same = live_config_update(base, xasr_update, asr.XASR_MODEL_ID)?
-    assert same.model == asr.XASR_MODEL_ID
-    let vinput = std.json.Cursor.new(r#"{"session":{"audio":{"input":{"transcription":{"model":"cohere-transcribe-2.0"}}}}}"#)
-    assert live_config_update(base, vinput, asr.XASR_MODEL_ID)?.model == asr.DEFAULT_MODEL_ID
-    let alias = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"model":"gpt-4o-transcribe"}}}"#)
-    assert live_config_update(base, alias, asr.XASR_MODEL_ID)?.model == "gpt-4o-transcribe"
-    let bad = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"model":"unknown"}}}"#)
-    assert (try live_config_update(base, bad, asr.XASR_MODEL_ID)).is_err()
-    let french = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"language":"fr"}}}"#)
-    assert (try live_config_update(base, french, asr.XASR_MODEL_ID)).is_err()
-    assert live_config_update(LiveConfig {}, french, asr.DEFAULT_MODEL_ID)?.language == "fr"
+@tag("architecture")
+test "public realtime IDs are exact and never select the file engine or its capabilities" {
+    let base = LiveConfig { model: "Org/Live" }
+    let good = std.json.Cursor.new(r#"{"session":{"audio":{"input":{"transcription":{"model":"Org/Live","languages":["zh"]}}}}}"#)
+    assert live_config_update(base, good, base.model, .Xasr, .Xasr)?.language == "zh"
+    for tr in [r#"{"model":"org/live"}"#, r#"{"model":"whisper-1"}"#, r#"{"model":"File"}"#,
+               r#"{"model":"cohere-transcribe-2.0"}"#, r#"{"model":"Org/Live","final":"File"}"#, r#"{"language":"fr"}"#] {
+        let event = "{\"session\":{\"input_audio_transcription\":$tr}}"
+        assert (try live_config_update(base, std.json.Cursor.new(event), base.model, .Xasr, .Xasr)).is_err()
+    }
 }
 
 test "live language constraints follow preview and final routes independently" {
     let french = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"language":"fr"}}}"#)
     let enable = std.json.Cursor.new(r#"{"session":{"live_preview":true,"turn_detection":null}}"#)
-    let cfg = live_config_update(LiveConfig {}, french, asr.XASR_MODEL_ID, asr.DEFAULT_MODEL_ID)?
+    let cfg = live_config_update(LiveConfig {}, french, asr.XASR_MODEL_ID, .Xasr, .Cohere)?
     assert cfg.language == "fr"
-    assert (try live_config_update(cfg, enable, asr.XASR_MODEL_ID, asr.DEFAULT_MODEL_ID)).is_err()
-    assert (try live_config_update(LiveConfig {}, french, asr.DEFAULT_MODEL_ID, asr.XASR_MODEL_ID)).is_err()
+    assert (try live_config_update(cfg, enable, asr.XASR_MODEL_ID, .Xasr, .Cohere)).is_err()
+    assert (try live_config_update(LiveConfig {}, french, asr.DEFAULT_MODEL_ID, .Cohere, .Xasr)).is_err()
 }

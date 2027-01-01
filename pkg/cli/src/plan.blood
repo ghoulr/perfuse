@@ -1,0 +1,260 @@
+namespace cli
+
+pub struct Speech {
+    pub id: str = ""
+    pub path: str = ""
+    pub device: Option<asr.Device> = .None
+}
+
+pub struct Runner {
+    pub id: str
+    pub path: str
+    pub vision: Option<bool> = .None
+    pub image_dir: str = ""
+    pub image_limit: core.ImageLimit = core.ImageLimit.model_default()
+    pub kv: core.KvPoolRequest = core.KvPoolRequest {}
+    pub batch: u32 = 2048
+}
+
+pub struct Generation {
+    pub fp8: bool = false
+    pub draft: str = ""
+    pub mtp: Option<MtpMode> = .None
+    pub width: u32 = core.MAX_SPEC_DRAFTS
+    pub vision_caching: bool = true
+    pub prefill: core.PrefillPrecision = .Native
+    pub dtype: core.KvCacheDType = .Fp16
+    pub offload: core.OffloadPolicy = .Fixed(0)
+    pub adapters: Vec<core.LoraModule> = []
+}
+
+pub struct Workload {
+    pub generate: Option<(Runner, Generation)>
+    pub embedding: Option<Runner>
+    pub file: Speech
+    pub live: Speech
+    pub file_final: bool
+}
+
+pub fn Workload.speech(w: Workload) -> bool {
+    !w.file.id.is_empty() || !w.live.id.is_empty()
+}
+
+@derive(Copy)
+pub struct Server {
+    pub host_any: bool = false
+    pub port: u16 = 8000
+    pub concurrent: Option<u32> = .None
+    pub max_queue: u64 = 64
+}
+
+pub struct Deployment {
+    pub server: Server
+    pub workload: Workload
+}
+
+priv fn offload(value: str) -> core.OffloadPolicy fails { core.EngineError } {
+    if value == "auto" { return .Auto }
+    if value == "0" { return .Fixed(0) }
+    let scale = if value.ends_with("GiB") { 1024u32 }
+        else if value.ends_with("MiB") { 1u32 }
+        else { fail core.EngineError.InvalidConfig { msg: "offload expects 0, auto, MiB or GiB" } }
+    let n = parse_u32_flag(value[0u64..(value.len()-3u64)], "--offload")?
+    if n > std.u32.MAX / scale { fail core.EngineError.InvalidConfig { msg: "offload exceeds u32 MiB" } }
+    .Fixed(n * scale)
+}
+
+priv fn boolean(key: str, v: str) -> bool fails { core.EngineError } {
+    match v {
+        "true" => true
+        "false" => false
+        _ => fail core.EngineError.InvalidConfig { msg: "expected true or false for $key" }
+    }
+}
+
+priv fn tokens(key: str, v: str) -> u32 fails { core.EngineError }
+    ensures { n => n > 0 }
+{
+    let n = parse_optional_token_count(v, key, false)?
+    if n > std.u32.MAX.to_u64() { fail core.EngineError.InvalidConfig { msg: "$key exceeds u32" } }
+    n.to_u32()
+}
+
+priv fn runner(id: str, path: str, fields: Fields, embed: bool) -> (Runner, Generation) fails { core.EngineError } {
+    let m = Runner { id: id.clone(), path: path.clone() }
+    let g = Generation {}
+    let minimum = 65536u64
+    let maximum = 0u64
+    let width_set = false
+    for (k, v) in fields.values {
+        match k {
+            "path" | "task" => ()
+            "vision" => m.vision = if v == "auto" { .None } else { .Some(boolean(k, v)?) }
+            "context" => {
+                m.kv.max_seq_len = tokens(k, v)?
+                let _ = core.context_blocks(m.kv.max_seq_len)?
+            }
+            "max-batched-tokens" => m.batch = tokens(k, v)?
+            "image-dir" => m.image_dir = v.clone()
+            "image-min-pixels" => minimum = parse_u64_flag(v, k)?
+            "image-max-pixels" => maximum = parse_u64_flag(v, k)?
+            "kv-cache-tokens" => m.kv.kv_cache_tokens = parse_optional_token_count(v, k, false)?
+            "precision" => {
+                if v != "bf16" && (embed || v != "fp8") { fail core.EngineError.InvalidConfig { msg: "unsupported precision '$v' for $id" } }
+                g.fp8 = v == "fp8"
+            }
+            _ => {
+                if embed { fail core.EngineError.InvalidConfig { msg: "invalid embed field '$k'" } }
+                match k {
+                    "gpu-kv-tokens" => m.kv.gpu_kv_tokens = parse_optional_token_count(v, k, true)?
+                    "active-kv-tokens" => m.kv.active_kv_tokens = parse_optional_token_count(v, k, true)?
+                    "prefix-caching" => m.kv.prefix_caching = boolean(k, v)?
+                    "vision-caching" => g.vision_caching = boolean(k, v)?
+                    "kv-cache-dtype" => g.dtype = core.KvCacheDType.parse(v)?
+                    "offload" => g.offload = offload(v)?
+                    "int8-prefill" => g.prefill = if boolean(k, v)? { .Int8 } else { .Native }
+                    "draft" => g.draft = v.clone()
+                    "mtp" => g.mtp = .Some(parse_mtp_value(v)?)
+                    "max-draft-tokens" => {
+                        width_set = true
+                        g.width = parse_u32_flag(v, k)?
+                        if g.width == 0 || g.width > core.MAX_SPEC_DRAFTS {
+                            fail core.EngineError.InvalidConfig { msg: "max-draft-tokens must be in 1..${core.MAX_SPEC_DRAFTS}" }
+                        }
+                    }
+                    _ => fail core.EngineError.InvalidConfig { msg: "invalid generate field '$k' for $id" }
+                }
+            }
+        }
+    }
+    m.image_limit = core.ImageLimit.from_pixels(maximum, minimum)?
+    if embed {
+        if !fields.adapters.is_empty() { fail core.EngineError.InvalidConfig { msg: "embed cannot use LoRA" } }
+        m.kv.prefix_caching = false
+        if m.kv.kv_cache_tokens == 0 { m.kv.kv_cache_tokens = std.num.max(4096u64, m.kv.max_seq_len.to_u64()) }
+    }
+    if g.draft == "mtp" || (g.draft == "ngram" && (g.mtp ?? MtpMode.Off) != .Off) {
+        fail core.EngineError.InvalidConfig { msg: "invalid draft or conflicting ngram and mtp" }
+    }
+    if width_set && g.draft.is_empty() { fail core.EngineError.InvalidConfig { msg: "max-draft-tokens requires draft" } }
+    if g.mtp is .Some(.Fixed(n)) {
+        if width_set { fail core.EngineError.InvalidConfig { msg: "max-draft-tokens conflicts with fixed mtp" } }
+        if n >= m.batch { fail core.EngineError.InvalidConfig { msg: "mtp must be smaller than max-batched-tokens" } }
+        g.width = n
+    }
+    if !fields.adapters.is_empty() && (g.offload != .Fixed(0) || g.prefill != .Native ||
+        g.draft == "ngram" || (g.mtp ?? MtpMode.Off) != .Off) {
+        fail core.EngineError.InvalidConfig { msg: "LoRA conflicts with offload, INT8 prefill, ngram or MTP" }
+    }
+    if g.fp8 && (g.prefill != .Native || g.draft == "ngram") {
+        fail core.EngineError.InvalidConfig { msg: "FP8 conflicts with INT8 prefill or ngram" }
+    }
+    for a in fields.adapters { g.adapters.push(core.LoraModule { name: "${id}:${a.name}", path: a.path.clone() }) }
+    core.validate_lora_modules(g.adapters.view_of())?
+    (m, g)
+}
+
+priv fn workload(src: Source) -> Workload fails { core.EngineError } {
+    let generate: Option<(Runner, Generation)> = .None
+    let embedding: Option<Runner> = .None
+    let file = Speech {}
+    let live = Speech {}
+    let final_id = ""
+    for (id, fields) in src.models {
+        let task = "generate"
+        let path = ""
+        for (k, v) in fields.values {
+            if k == "task" { task = v.clone() }
+            if k == "path" { path = v.clone() }
+        }
+        if path.is_empty() { fail core.EngineError.InvalidConfig { msg: "missing path for $id" } }
+        match task {
+            "generate" => {
+                if generate.is_some() { fail core.EngineError.InvalidConfig { msg: "only one generate model is supported" } }
+                generate = .Some(runner(id, path, fields, false)?)
+            }
+            "embed" => {
+                if embedding.is_some() { fail core.EngineError.InvalidConfig { msg: "only one embed model is supported" } }
+                let (model, _) = runner(id, path, fields, true)?
+                embedding = .Some(model)
+            }
+            "transcribe" | "realtime" => {
+                if !fields.adapters.is_empty() { fail core.EngineError.InvalidConfig { msg: "speech cannot use LoRA" } }
+                let speech = Speech { id: id.clone(), path: path.clone() }
+                for (k, v) in fields.values {
+                    if k == "path" || k == "task" { continue }
+                    if k == "final" && task == "realtime" { final_id = v.clone(); continue }
+                    if k != "device" { fail core.EngineError.InvalidConfig { msg: "invalid $task field '$k'" } }
+                    speech.device = match v {
+                        "auto" => .None
+                        "cpu" => .Some(.Cpu)
+                        "cuda" => .Some(.Cuda)
+                        "rocm" => .Some(.Rocm)
+                        _ => fail core.EngineError.InvalidConfig { msg: "invalid device '$v'" }
+                    }
+                }
+                if task == "realtime" {
+                    if !live.id.is_empty() { fail core.EngineError.InvalidConfig { msg: "only one realtime model is supported" } }
+                    live = speech
+                } else {
+                    if !file.id.is_empty() { fail core.EngineError.InvalidConfig { msg: "only one transcribe model is supported" } }
+                    file = speech
+                }
+            }
+            _ => fail core.EngineError.InvalidConfig { msg: "unknown task '$task'" }
+        }
+    }
+    if !final_id.is_empty() && final_id != file.id { fail core.EngineError.InvalidConfig { msg: "final '$final_id' must reference a transcribe model" } }
+    let w = Workload { generate, embedding, file, live, file_final: !final_id.is_empty() }
+    if w.generate.is_none() && w.embedding.is_none() && !w.speech() {
+        fail core.EngineError.InvalidConfig { msg: "missing model" }
+    }
+    w
+}
+
+pub fn deployment(args: [str], config: Option<str> = .None) -> Deployment fails { core.EngineError }
+    ensures { plan => plan.server.max_queue > 0 && plan.server.port > 0 }
+{
+    let flags = read_flags(args, config.is_some())?
+    let src = if config is .Some(raw) { overlay_source(read_yaml(raw)?, flags)? } else { flags }
+    let plan = Deployment { server: Server {}, workload: workload(src)? }
+    for (k, v) in src.server.values {
+        match k {
+            "host" => {
+                if v != "localhost" && v != "127.0.0.1" && v != "0.0.0.0" { fail core.EngineError.InvalidConfig { msg: "unsupported host '$v'" } }
+                plan.server.host_any = v == "0.0.0.0"
+            }
+            "port" => {
+                let port = parse_u64_flag(v, k)?
+                if port == 0 || port > 65535 { fail core.EngineError.InvalidConfig { msg: "port out of range" } }
+                plan.server.port = port.to_u16()
+            }
+            "concurrent" | "max-queue" => {
+                if plan.workload.generate.is_none() { fail core.EngineError.InvalidConfig { msg: "$k requires generation" } }
+                if k == "concurrent" { plan.server.concurrent = parse_concurrent_value(v)? }
+                else {
+                    plan.server.max_queue = parse_u64_flag(v, k)?
+                    if plan.server.max_queue == 0 { fail core.EngineError.InvalidConfig { msg: "max-queue must be positive" } }
+                }
+            }
+            _ => fail core.EngineError.InvalidConfig { msg: "invalid server field '$k' (model fields follow --model)" }
+        }
+    }
+    plan
+}
+
+pub fn Generation.resolve_draft(g: Generation, kind: core.SpeculativeKind) -> str fails { core.EngineError } {
+    if (g.mtp ?? MtpMode.Off) != .Off {
+        match kind {
+            .ExternalMtp(limit) => {
+                if g.draft.is_empty() { fail core.EngineError.InvalidConfig { msg: "this model requires --draft DIR for MTP" } }
+                if g.mtp is .Some(.Fixed(n)) && n > limit {
+                    fail core.EngineError.InvalidConfig { msg: "mtp exceeds model limit $limit" }
+                }
+            }
+            .NativeMtp if g.draft.is_empty() => ()
+            _ => fail core.EngineError.InvalidConfig { msg: "unsupported mtp configuration for this model" }
+        }
+    }
+    resolve_draft_model(g.mtp, g.draft, kind)
+}

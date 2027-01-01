@@ -7,10 +7,8 @@ priv enum SpeechEngine {
 }
 
 pub struct SpeechState {
-    file_id: str
-    live_id: str
-    file_cpu: bool
-    live_cpu: bool
+    file_format: SpeechFormat
+    live_format: SpeechFormat
     preview_mode: asr.PreviewMode
     live: std.sync.Shared<std.sync.Mutex<SpeechEngine>>
     active: std.sync.Shared<std.sync.Atomic<u64>>
@@ -57,9 +55,12 @@ priv fn load_cohere(path: str) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fai
     SpeechEngine.Cohere { handle, model }
 }
 
-priv fn load_engine(path: str) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fails { core.EngineError } {
+@derive(Copy)
+priv enum SpeechFormat { Cohere, Cpu { half: bool }, Gpu { streaming: bool } }
+
+priv fn inspect_speech(path: str) -> SpeechFormat needs { std.sys.Fs } fails { core.EngineError } {
     let info = std.sys.Fs.stat(path) ?? fail core.EngineError.Io { msg: "failed to inspect ASR model $path" }
-    if info.kind == .File { return load_cohere(path)? }
+    if info.kind == .File { return .Cohere }
     let (half, full, cuda, streaming) = try {
         (std.sys.Fs.exists("$path/zipformer-160.fp16")?, std.sys.Fs.exists("$path/zipformer-160.fp32")?,
             std.sys.Fs.exists("$path/zipformer.fp32")?, std.sys.Fs.exists("$path/zipformer-160.fp8")?)
@@ -67,27 +68,44 @@ priv fn load_engine(path: str) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fai
         std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to inspect ASR model $path" }
     }
     if (half && full) || (cuda && streaming) || ((half || full) && (cuda || streaming)) { fail core.EngineError.InvalidConfig { msg: "ambiguous X-ASR model directory: $path" } }
-    if half || full {
-        let model = try {
-            asr.Zipformer.load(path, half)?
-        } catch {
-            e => fail core.EngineError.InvalidConfig { msg: "failed to load X-ASR: $e" }
-        }
-        return SpeechEngine.Cpu { model: std.sync.Shared.new(move model) }
-    }
-    if cuda || streaming {
-        let model = 0u64
-        check_cuda(CudaFfi.xasr_load_cuda(path, mut model))?
-        return SpeechEngine.Xasr { model, streaming }
-    }
+    if half || full { return .Cpu { half } }
+    if cuda || streaming { return .Gpu { streaming } }
     fail core.EngineError.InvalidConfig { msg: "no packed X-ASR weights in $path" }
 }
 
-priv fn speech_id(engine: SpeechEngine) -> str {
-    match engine {
-        .Cohere { .. } => asr.DEFAULT_MODEL_ID
-        .Xasr { .. } | .Cpu { .. } => asr.XASR_MODEL_ID
+priv fn SpeechFormat.device(format: SpeechFormat) -> asr.Device needs { CudaFfi } {
+    if format is .Cpu { .. } { .Cpu } else { build_features().device }
+}
+
+priv fn SpeechFormat.check_device(format: SpeechFormat, requested: Option<asr.Device>, path: str)
+    needs { CudaFfi } fails { core.EngineError }
+{
+    if requested is .Some(d) && d != format.device() {
+        fail core.EngineError.InvalidConfig { msg: "device ${d.name()} does not match ASR weights and backend for $path" }
     }
+}
+
+priv fn load_engine(path: str, format: SpeechFormat) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fails { core.EngineError } {
+    match format {
+        .Cohere => load_cohere(path)?
+        .Cpu { half } => {
+            let model = try {
+                asr.Zipformer.load(path, half)?
+            } catch {
+                e => fail core.EngineError.InvalidConfig { msg: "failed to load X-ASR: $e" }
+            }
+            SpeechEngine.Cpu { model: std.sync.Shared.new(move model) }
+        }
+        .Gpu { streaming } => {
+            let model = 0u64
+            check_cuda(CudaFfi.xasr_load_cuda(path, mut model))?
+            SpeechEngine.Xasr { model, streaming }
+        }
+    }
+}
+
+priv fn SpeechFormat.kind(format: SpeechFormat) -> asr.SpeechKind {
+    if format is .Cohere { .Cohere } else { .Xasr }
 }
 
 priv fn speech_path(path: str) -> str needs { std.sys.Fs } fails { core.EngineError } {
@@ -95,35 +113,31 @@ priv fn speech_path(path: str) -> str needs { std.sys.Fs } fails { core.EngineEr
     std.sys.Fs.resolve(path) ?? fail core.EngineError.Io { msg: "failed to resolve ASR model $path" }
 }
 
-pub fn NativeAsr.load(file: str, live_model: str) -> NativeAsr needs { std.sys.Fs, CudaFfi } fails { core.EngineError } {
+pub fn NativeAsr.load(
+    file: str, realtime: str, file_device: Option<asr.Device>, live_device: Option<asr.Device>,
+) -> NativeAsr needs { std.sys.Fs, CudaFfi } fails { core.EngineError } {
     let path = speech_path(file)?
-    let live_path = speech_path(live_model)?
+    let live_path = speech_path(realtime)?
     if path.is_empty() && live_path.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing ASR model path" }
     }
-    let engine = load_engine(if path.is_empty() { live_path } else { path })?
-    let file_id = if path.is_empty() { "" } else { speech_id(engine) }
-    let file_cpu = engine is .Cpu { .. }
-    let inner = std.sync.Shared.new_mutex(move engine)
+    let primary = if path.is_empty() { live_path } else { path }
+    let file_format = inspect_speech(primary)?
+    let shared = live_path.is_empty() || primary == live_path
+    let live_format = if shared { file_format } else { inspect_speech(live_path)? }
+    file_format.check_device(file_device, path)?
+    live_format.check_device(live_device, live_path)?
+
+    let inner = std.sync.Shared.new_mutex(load_engine(primary, file_format)?)
     errdefer close_engine(move inner)
-    let live = if live_path.is_empty() || path.is_empty() || path == live_path {
-        inner.share()
-    } else {
-        std.sync.Shared.new_mutex(load_engine(live_path)?)
+    let live = if shared { inner.share() } else { std.sync.Shared.new_mutex(load_engine(live_path, live_format)?) }
+    let preview_mode = match live_format {
+        .Cpu { .. } | .Gpu { streaming: true } => asr.zipformer_preview()
+        _ => asr.PreviewMode.Snapshot
     }
-    let live_id = if live_path.is_empty() { "" } else {
-        std.sync.Shared.with_mutex(live, { speech => speech_id(speech) })
-    }
-    let (live_cpu, preview_mode) = std.sync.Shared.with_mutex(live, { speech =>
-        match speech {
-            .Cpu { .. } => (true, asr.zipformer_preview())
-            .Xasr { streaming: true, .. } => (false, asr.zipformer_preview())
-            _ => (false, asr.PreviewMode.Snapshot)
-        }
-    })
     NativeAsr {
         state: SpeechState {
-            file_id, live_id, file_cpu, live_cpu, preview_mode, inner, live,
+            file_format, live_format, preview_mode, inner, live,
             active: std.sync.Shared.new_atomic<u64>(0u64),
             healthy: std.sync.Shared.new_atomic<bool>(true),
         },
@@ -360,17 +374,21 @@ priv fn cpu_transcribe(
     res?
 }
 
-pub layer SpeechBackend(native: SpeechState): asr.Backend needs { CudaFfi, std.sys.Clock, std.tasks.Tasks } {
-    fn model_id() -> str { native.file_id.clone() }
-    fn live_model_id() -> str { native.live_id.clone() }
+pub layer SpeechBackend(native: SpeechState, routes: asr.Routes): asr.Backend needs { CudaFfi, std.sys.Clock, std.tasks.Tasks } {
+    fn model_id() -> str { routes.file.clone() }
+    fn live_model_id() -> str { routes.live.clone() }
+    fn file_final() -> bool { routes.file_final }
+    fn speech_kind(route: asr.Route) -> asr.SpeechKind { if route == .Live { native.live_format.kind() } else { native.file_format.kind() } }
     fn preview_mode() -> asr.PreviewMode { native.preview_mode }
-    fn cpu(live: bool) -> bool { if live { native.live_cpu } else { native.file_cpu } }
+    fn device(live: bool) -> asr.Device {
+        if live { native.live_format.device() } else { native.file_format.device() }
+    }
 
-    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool, preview: bool) -> str fails { asr.Error } {
-        let engine = if preview { native.live.share() } else { native.inner.share() }
+    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool, route: asr.Route) -> str fails { asr.Error } {
+        let engine = if route == .Live { native.live.share() } else { native.inner.share() }
         defer close_engine(move engine)
-        let cpu = if preview { native.live_cpu } else { native.file_cpu }
-        if cpu {
+        let format = if route == .Live { native.live_format } else { native.file_format }
+        if format is .Cpu { .. } {
             if !speech_flag(native.healthy) { fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" } }
             asr.validate_segment_pcm16(pcm)?
             validate_xasr_request(language, mode)?
@@ -385,7 +403,7 @@ pub layer SpeechBackend(native: SpeechState): asr.Backend needs { CudaFfi, std.s
 
     fn preview(mut state: asr.PreviewState, pcm: [u8], cancelled: () -> bool) -> str fails { asr.Error } {
         if !speech_flag(native.healthy) { fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" } }
-        if native.live_cpu { return cpu_transcribe(native.live, mut state, pcm, cancelled, true)? }
+        if native.live_format is .Cpu { .. } { return cpu_transcribe(native.live, mut state, pcm, cancelled, true)? }
         let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native.live, { speech =>
             try preview_speech(speech, native.healthy, native.active, mut state, pcm, cancelled)
         })

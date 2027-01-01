@@ -14,7 +14,6 @@ priv fn batch_job(raw: std.json.Cursor, finish: str) -> Job fails { std.json.Bad
 priv fn batch_file(cfg: Config)
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader, std.Malformed } {
-    if cfg.files.len() != 1 { fail Invalid { reason: "Expected one requests.jsonl file" } }
     if cfg.finish != "stop" && cfg.finish != "either" && cfg.finish != "length" { fail Invalid { reason: "Invalid --expect-finish" } }
     let raw = std.sys.Fs.read(cfg.files[0])?
     let docs = std.json.Cursor.new(raw)

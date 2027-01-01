@@ -25,7 +25,7 @@ priv fn live_send(fd: std.os.Fd, mut ws: http.WsClient, text: str)
 priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fails { std.sys.IoError, http.WsError, std.json.Bad } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
-    let ws = http.WsClient.connect("localhost", "/v1/realtime?model=whisper-1&intent=transcription", [7u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
+    let ws = http.WsClient.connect("localhost", "/v1/realtime?intent=transcription", [7u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
     std.sys.Net.send(fd, ws.tx_view())?
     ws.consume_tx(ws.tx_view().len())
     let messages: Vec<str> = []
@@ -33,6 +33,12 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     assert std.json.Cursor.new(messages[0]).field("type")?.as_str()? == "session.created"
     let input = std.json.Cursor.new(messages[0]).field("session")?.field("audio")?.field("input")?
     assert input.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#)?
+    live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"x-asr-zh-en"}}}}}"#)?
+    let binding: Vec<str> = []
+    live_read(fd, mut ws, mut binding, 2u64)?
+    assert std.json.Cursor.new(binding[0]).field("type")?.as_str()? == "error"
+    assert std.json.Cursor.new(binding[1]).field("type")?.as_str()? == "session.updated"
     let pcm = std.bytes.Bytes.new()
     for _ in 0u64..2400u64 { pcm.push_u16_le(4096u16) }
     for _ in 0u64..12000u64 { pcm.push_u16_le(0u16) }
@@ -55,7 +61,7 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     live_read(fd, mut ws, mut final_ack, 1u64)?
     assert std.json.Cursor.new(final_ack[0]).field("error")?.field("code")?.as_str()? == "input_audio_buffer_commit_empty"
 
-    let update = r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"gpt-live-transcribe","language":"zh"},"turn_detection":null}}}}"#
+    let update = r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"x-asr-zh-en","language":"zh"},"turn_detection":null}}}}"#
     let commit = r#"{"type":"input_audio_buffer.commit"}"#
     live_send(fd, mut ws, update)?
     live_send(fd, mut ws, append)?
@@ -184,14 +190,14 @@ priv fn verify_snapshot_preview_scheduling(port: u16)
 {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
-    let ws = http.WsClient.connect("localhost", "/v1/realtime?model=whisper-1&intent=transcription", [8u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
+    let ws = http.WsClient.connect("localhost", "/v1/realtime?intent=transcription", [8u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
     std.sys.Net.send(fd, ws.tx_view())?
     ws.consume_tx(ws.tx_view().len())
     let messages: Vec<str> = []
     live_read(fd, mut ws, mut messages, 1u64)?
     assert std.json.Cursor.new(messages[0]).field("type")?.as_str()? == "session.created"
 
-    live_send(fd, mut ws, r#"{"type":"transcription_session.update","session":{"live_preview":true,"turn_detection":null}}"#)?
+    live_send(fd, mut ws, r#"{"type":"transcription_session.update","session":{"input_audio_transcription":{"model":"x-asr-zh-en"},"live_preview":true,"turn_detection":null}}"#)?
     live_read(fd, mut ws, mut messages, 2u64)?
     assert std.json.Cursor.new(messages[1]).field("type")?.as_str()? == "transcription_session.updated"
 
@@ -271,7 +277,7 @@ test "realtime snapshot preview catches up after pending and respects live_previ
 }
 
 test "realtime upgrade requires an unambiguous transcription intent" {
-    assert live_transcription_query(b"intent=transcription&model=whisper-1")
+    assert !live_transcription_query(b"intent=transcription&model=whisper-1")
     assert !live_transcription_query(b"model=whisper-1")
     assert !live_transcription_query(b"intent=transcription&intent=conversation")
 }
@@ -280,12 +286,12 @@ priv layer XasrTestTranscriber(files: bool): asr.Backend {
     fn model_id() -> str { if files { asr.XASR_MODEL_ID } else { "" } }
     fn live_model_id() -> str { asr.XASR_MODEL_ID }
 
-    fn transcribe(pcm: [u8], _language: str, _mode: str, _cancelled: () -> bool, _preview: bool) -> str fails { asr.Error } {
-        "xasr:${pcm.len()}"
+    fn transcribe(pcm: [u8], _language: str, _mode: str, _cancelled: () -> bool, route: asr.Route) -> str fails { asr.Error } {
+        if route == .Live { "live" } else { "xasr:${pcm.len()}" }
     }
 }
 
-priv fn verify_xasr_routes(port: u16, files: bool) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, http.WsError, std.json.Bad, std.Malformed } {
+priv fn verify_xasr_routes(port: u16, files: bool, generation: bool = true) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, http.WsError, std.json.Bad, std.Malformed } {
     let rh = test_get(port, "/health")?
     assert rh.status == 200u16
     let hc = std.json.Cursor.new(rh.body.view_of())
@@ -301,16 +307,19 @@ priv fn verify_xasr_routes(port: u16, files: bool) needs { std.sys.Net } fails {
     let rm = test_get(port, "/v1/models")?
     assert rm.status == 200u16
     let mc = std.json.Cursor.new(rm.body.view_of())
-    assert mc.field("data")?.index(1u64)?.field("id")?.as_str()? == asr.XASR_MODEL_ID
-    assert (try mc.field("data")?.index(2u64)).is_err()
+    let index = if generation { 1u64 } else { 0u64 }
+    assert mc.field("data")?.index(index)?.field("id")?.as_str()? == asr.XASR_MODEL_ID
+    assert (try mc.field("data")?.index(index + 1u64)).is_err()
 
     if files {
         let wav = pcm_wav(320u32)
         for model in [asr.XASR_MODEL_ID, asr.DEFAULT_MODEL_ID, "whisper-1", ""] {
             let body = build_multipart_wav("----x1", model, wav.view_of())
             let resp = post_asr_multipart(port, "----x1", body.view_of())?
-            assert resp.status == 200u16
-            assert std.text.from_utf8_slice(resp.body.view_of())? == r#"{"text":"xasr:320"}"#
+            if model == asr.XASR_MODEL_ID {
+                assert resp.status == 200u16
+                assert std.text.from_utf8_slice(resp.body.view_of())? == r#"{"text":"xasr:320"}"#
+            } else { assert resp.status == 404u16 }
         }
         let bad_model = build_multipart_wav("----x2", "unknown-asr", wav.view_of())
         assert post_asr_multipart(port, "----x2", bad_model.view_of())?.status == 404u16
@@ -330,16 +339,23 @@ priv fn verify_xasr_routes(port: u16, files: bool) needs { std.sys.Net } fails {
     assert created.field("type")?.as_str()? == "session.created"
     assert created.field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
 
-    // Preserves x-asr-zh-en when model is omitted, accepts legacy Cohere and OpenAI aliases, rejects unknown.
+    // Preserves x-asr-zh-en when model is omitted, rejects other model IDs.
     live_send(fd, mut ws, r#"{"type":"session.update","session":{"live_preview":true,"turn_detection":null}}"#)?
     live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"cohere-transcribe-2.0","language":"zh"}}}}}"#)?
     live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"x-asr-zh-en","language":"en"}}}}}"#)?
     live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"unknown"}}}}}"#)?
     live_read(fd, mut ws, mut msgs, 5u64)?
     assert std.json.Cursor.new(msgs[1]).field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
-    assert std.json.Cursor.new(msgs[2]).field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.DEFAULT_MODEL_ID
+    assert std.json.Cursor.new(msgs[2]).field("type")?.as_str()? == "error"
     assert std.json.Cursor.new(msgs[3]).field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
     assert std.json.Cursor.new(msgs[4]).field("type")?.as_str()? == "error"
+    let pcm = std.bytes.Bytes.new()
+    for _ in 0u64..2400u64 { pcm.push_u16_le(4096u16) }
+    let audio = std.enc.base64_str(pcm.view_of(), .Standard)
+    live_send(fd, mut ws, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$audio\"}")?
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.commit"}"#)?
+    live_read(fd, mut ws, mut msgs, 7u64)?
+    assert std.json.Cursor.new(msgs[6]).field("transcript")?.as_str()? == "live"
 }
 
 test "X-ASR backend model routing updates health, models, multipart, and realtime defaults" {
@@ -357,6 +373,41 @@ test "X-ASR backend model routing updates health, models, multipart, and realtim
                 loopback_shutdown(fix)
                 std.tasks.Task.join_ok<()>(move srv)
                 assert result.is_some()
+            }
+        }
+    }
+}
+
+@tag("architecture")
+test "speech runs without a tokenizer, model runner, or generation worker lane" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for files in [false, true] {
+            let (srv, handle) = http.BoundServer.bind(default_test_server_config())?
+            let port = srv.port()
+            defer handle.release()
+            let ready = std.sync.Channel.new<http.BoundServer>(1u64)
+            defer std.sync.Channel.close_drain(move ready, { move s => http.BoundServer.close(move s) })
+            match ready.try_send(move srv) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => http.BoundServer.close(move item)
+                .Err(.Closed { item }) => http.BoundServer.close(move item)
+            }
+            scope {
+                let task = fork {
+                    provide { XasrTestTranscriber(files), NoInference, http.WorkerLane.None } {
+                        if (try ready.recv()) is .Ok(bound) {
+                            let reg = Registry { model_created: 1, asr_enabled: true }
+                            assert run_host(move bound, .None, reg).is_none()
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok<()>(move task)
+                defer handle.shutdown()
+                assert test_post(port, "/v1/completions", "application/json", b"{}")?.status == 404
+                assert test_post(port, "/v1/embeddings", "application/json", b"{}")?.status == 404
+                let result = test_get(port, "/health")?
+                assert std.json.Cursor.new(result.body.view_of()).get_field("llm_ok")?.is_none()
+                verify_xasr_routes(port, files, false)?
             }
         }
     }

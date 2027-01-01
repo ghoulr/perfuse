@@ -85,7 +85,7 @@ priv fn Budget.capacity(req: Budget) -> (u64, u32) fails { Invalid } {
     } else { 262144u64 }
     if req.kv_cache_tokens == 0 {
         let limit = if req.max_seq_len == 0 { std.num.min(4096u64, native).to_u32() } else { req.max_seq_len }
-        return (std.num.max(8192u64, align_up_bs(limit.to_u64(), bs, "--max-seq-len")?), limit)
+        return (std.num.max(8192u64, align_up_bs(limit.to_u64(), bs, "--context")?), limit)
     }
     let total = align_up_bs(req.kv_cache_tokens, bs, "--kv-cache-tokens")?
     if total > std.u32.MAX.to_u64() * bs {
@@ -93,7 +93,7 @@ priv fn Budget.capacity(req: Budget) -> (u64, u32) fails { Invalid } {
     }
     if req.max_seq_len == 0 { return (total, std.num.min(total, native).to_u32()) }
     if total < req.max_seq_len.to_u64() {
-        fail Invalid { msg: "--kv-cache-tokens ($total) must be at least --max-seq-len (${req.max_seq_len})" }
+        fail Invalid { msg: "--kv-cache-tokens ($total) must be at least --context (${req.max_seq_len})" }
     }
     (total, req.max_seq_len)
 }
@@ -115,13 +115,13 @@ priv fn Storage.gpu_budget(s: Storage, req: Budget, total: u64, limit: u32) -> (
     } else {
         let hot = TIERED_KV_AUTO_GPU_BLOCKS.to_u64() * bs
         if s == .Resident && req.max_seq_len > 0 {
-            std.num.max(hot, align_up_bs(limit.to_u64(), bs, "--max-seq-len")?)
+            std.num.max(hot, align_up_bs(limit.to_u64(), bs, "--context")?)
         } else { hot }
     }
     if s == .Tiered || limit.to_u64() <= gpu { return (gpu, limit) }
     if req.max_seq_len == 0 { return (gpu, gpu.to_u32()) }
     fail Invalid {
-        msg: "--max-seq-len ($limit) exceeds --gpu-kv-tokens ($gpu); single sequences larger than GPU KV require a tiered-KV-capable model with --kv-cache-dtype int4"
+        msg: "--context ($limit) exceeds --gpu-kv-tokens ($gpu); single sequences larger than GPU KV require a tiered-KV-capable model with --kv-cache-dtype int4"
     }
 }
 
@@ -129,7 +129,7 @@ priv fn Storage.active_budget(s: Storage, req: Budget, total: u64, gpu: u64, lim
     let bs = req.block_size.to_u64()
     let max_tiered = MAX_TIERED_ACTIVE_BLOCKS.to_u64() * bs
     if req.active_kv_tokens == 0 {
-        let required = std.num.max(gpu, align_up_bs(limit.to_u64(), bs, "--max-seq-len")?)
+        let required = std.num.max(gpu, align_up_bs(limit.to_u64(), bs, "--context")?)
         // Without prefix reuse, spare host pages can extend the active pool instead.
         if !req.reuse_prefix && s == .Tiered && total > gpu && gpu >= TIERED_KV_MIN_GPU_BLOCKS.to_u64() * bs {
             return std.num.max(required, std.num.min(total, max_tiered))
@@ -138,7 +138,7 @@ priv fn Storage.active_budget(s: Storage, req: Budget, total: u64, gpu: u64, lim
     }
     let active = align_up_bs(req.active_kv_tokens, bs, "--active-kv-tokens")?
     if active < limit.to_u64() {
-        fail Invalid { msg: "--active-kv-tokens ($active) must be at least --max-seq-len ($limit)" }
+        fail Invalid { msg: "--active-kv-tokens ($active) must be at least --context ($limit)" }
     }
     if active > total {
         fail Invalid { msg: "--active-kv-tokens ($active) exceeds --kv-cache-tokens ($total)" }

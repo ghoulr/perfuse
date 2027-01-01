@@ -64,7 +64,6 @@ priv fn transcribe(cfg: Config, wav: [u8]) -> AudioResult
 priv fn audio(cfg: Config)
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { asr.Error, Invalid, http.ClientError, http.InvalidHeader, std.json.Bad, std.sys.IoError } {
-    if cfg.files.is_empty() { fail Invalid { reason: "Expected a mono PCM16 WAV file at 16 kHz" } }
     let results: Vec<AudioResult> = []
     for path in cfg.files { results.push(transcribe(cfg, std.sys.Fs.read(path)?)?) }
     let json = std.json.encode_pretty(AudioReport { model: cfg.model.clone(), runs: cfg.runs, warmup: cfg.warmup, results })

@@ -388,7 +388,7 @@ void test_checkpoint_cross_stream_zero_and_rollback() {
 }
 
 // ============================================================================
-// Test 4: Astra Regressions — Unaligned block_size=12, CoW copy_blocks,
+// Test 4: Regressions — Unaligned block_size=12, CoW copy_blocks,
 //         Host slot generation guard, and UINT64_MAX strong exception safety
 // ============================================================================
 

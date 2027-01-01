@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-PROMPTS = Path(__file__).with_name("prompts")
+PROMPTS = Path(__file__).resolve().parents[1] / "benchmarks" / "prompts"
 
 
 def long_case(min_tokens):

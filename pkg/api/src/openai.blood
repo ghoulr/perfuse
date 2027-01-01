@@ -61,14 +61,6 @@ pub fn GenerationDefaults.from_config(config: str) -> GenerationDefaults fails {
     defaults
 }
 
-pub fn GenerationDefaults.set_flag(mut defaults: GenerationDefaults, flag: str, value: str) fails { core.EngineError } {
-    if flag == "--max-tokens" {
-        defaults.max_tokens = .Some(cli.parse_u32_flag(value, flag)?)
-    } else {
-        cli.set_sampling_flag(mut defaults.sampling, flag, value)?
-    }
-}
-
 pub enum Error {
     BadRequest { msg: str }
     NotFound { msg: str }
@@ -431,7 +423,7 @@ pub fn encode_models_json(
     w.field_str("object", "list")
     w.key("data")
     w.begin_array()
-    append_model(mut w, model_id, created)
+    if !model_id.is_empty() { append_model(mut w, model_id, created) }
     for name in lora_names {
         append_model(mut w, name, created)
     }

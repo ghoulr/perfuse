@@ -28,6 +28,7 @@ shareable extern service CudaFfi {
     fn asr_cancel(handle: u64) -> i32 = "perfuse_cuda_asr_cancel"
     fn asr_destroy(handle: u64) = "perfuse_cuda_asr_destroy"
     fn create(config: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn build_features() -> u32 = "perfuse_cuda_build_features"
     fn fp8_prefix_stable(config: core.ModelConfig, block_size: u32) -> i32 = "perfuse_cuda_fp8_prefix_stable"
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_eagle_rounds(handle: u64, mut max_sequences: u32) -> i32 = "perfuse_cuda_configure_eagle_rounds"
@@ -249,7 +250,7 @@ priv fn cuda_status(code: i32) -> i32 needs { CudaFfi } fails { core.EngineError
 priv fn check_quantization(raw: str, fp8: u8) -> core.QuantizationKind fails { core.EngineError } {
     if raw.is_empty() { return .None }
     if fp8 != 0u8 {
-        fail core.EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+        fail core.EngineError.InvalidConfig { msg: "--precision fp8 cannot be combined with prequantized weights" }
     }
     let kind = core.parse_quantization_config(raw)?
     match kind {
@@ -278,8 +279,8 @@ priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core
     }
 }
 
-priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
-    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
+priv layer NativeWeights: core.WeightLoader needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
+    fn init_model(meta: core.ModelMeta, enable_vision: bool) -> u64 fails { core.EngineError } {
         let quant = check_quantization(meta.quantization_config, meta.config.use_fp8)?
         if quant is .Fitq(_) && meta.qwen4.is_none() {
             fail core.EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
@@ -306,7 +307,7 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         if !meta.eos_token_ids.is_empty() {
             check_cuda_config(CudaFfi.configure_eos_tokens(handle, meta.eos_token_ids.view_of()))?
         }
-        if meta.vision is .Some(config) {
+        if enable_vision && meta.vision is .Some(config) {
             check_cuda_config(CudaFfi.configure_vision(handle, config))?
         }
         if meta.offload_mib > 0u32 {
@@ -415,6 +416,27 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
 }
 
 /// Use the same kernel capability for pre-load planning and custom page sizes.
+@derive(Copy)
+priv struct BuildFeatures {
+    device: asr.Device
+    online_fp8: bool
+    vision: bool
+}
+
+priv fn build_features() -> BuildFeatures needs { CudaFfi } {
+    let flags = CudaFfi.build_features()
+    BuildFeatures {
+        device: if flags & 1 != 0 { .Rocm } else { .Cuda },
+        online_fp8: flags & 2 != 0,
+        vision: flags & 4 != 0,
+    }
+}
+
+priv fn BuildFeatures.validate(f: BuildFeatures, fp8: bool, vision: bool) fails { core.EngineError } {
+    if fp8 && !f.online_fp8 { fail core.EngineError.InvalidConfig { msg: "online FP8 is unavailable in this backend" } }
+    if vision && !f.vision { fail core.EngineError.InvalidConfig { msg: "this backend was built without image support" } }
+}
+
 priv fn resolve_prefix_stability(mut meta: core.ModelMeta, block_size: u32) needs { CudaFfi } {
     if meta.config.use_fp8 == 0u8 { return }
     let spec = meta.arch_spec()
@@ -425,13 +447,15 @@ priv fn resolve_prefix_stability(mut meta: core.ModelMeta, block_size: u32) need
 pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn inspect_model(dir: str, options: core.ModelOptions) -> core.ModelMeta fails { core.EngineError } {
         let meta = core.inspect_model_meta(dir, options)?
+        build_features().validate(options.use_fp8, options.enable_vision || (options.auto_vision && meta.vision.is_some()))?
         resolve_prefix_stability(mut meta, core.KV_BLOCK_SIZE)
         move meta
     }
 
     fn load_model(move meta: core.ModelMeta, request: core.LoadRequest) -> core.LoadedModel fails { core.EngineError } {
+        build_features().validate(meta.config.use_fp8 != 0, request.enable_vision)?
         resolve_prefix_stability(mut meta, request.block_size)
-        provide { QwenWeights } { core.load_qwen_model(move meta, request)? }
+        provide { NativeWeights } { core.load_safetensors_model(move meta, request)? }
     }
 
     fn supports_images(handle: u64) -> bool { CudaFfi.supports_images(handle) != 0i32 }

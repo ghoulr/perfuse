@@ -132,6 +132,7 @@ typedef struct PerfuseCudaSamplingParams {
 uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap);
 
 // Shape check for online FP8 prefix reuse. Does not initialize CUDA.
+uint32_t perfuse_cuda_build_features(void);
 int32_t perfuse_cuda_fp8_prefix_stable(const PerfuseCudaModelConfig* cfg, uint32_t block_size);
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle);
 

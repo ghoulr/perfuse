@@ -1,0 +1,186 @@
+namespace cli
+
+// Both front ends produce scoped fields. Only the typed plan crosses the package boundary.
+priv struct Fields {
+    values: Vec<(str, str)> = []
+    adapters: Vec<core.LoraModule> = []
+}
+
+priv struct Source {
+    server: Fields = Fields {}
+    models: Vec<(str, Fields)> = []
+}
+
+priv fn valid_name(id: str, nested: bool) -> bool {
+    let start = true
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        if nested && !start && c == '/' { start = true; continue }
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '_' || !start && (c == '.' || c == '-')) { return false }
+        start = false
+    }
+    !start
+}
+
+priv fn Fields.put(mut f: Fields, key: str, value: str) fails { core.EngineError } {
+    if value.trim().is_empty() { fail core.EngineError.InvalidConfig { msg: "empty $key" } }
+    for (k, _) in f.values {
+        if k == key { fail core.EngineError.InvalidConfig { msg: "duplicate field '$key'" } }
+    }
+    f.values.push((key.clone(), value.clone()))
+}
+
+priv fn Fields.adapter(mut f: Fields, name: str, path: str) fails { core.EngineError } {
+    if !valid_name(name, false) || path.trim().is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "invalid LoRA entry '$name'" }
+    }
+    f.adapters.push(core.LoraModule { name: name.clone(), path: path.clone() })
+}
+
+priv fn Source.add(mut src: Source, id: str, fields: Fields) fails { core.EngineError } {
+    if !valid_name(id, true) { fail core.EngineError.InvalidConfig { msg: "invalid model ID '$id'" } }
+    for (name, _) in src.models {
+        if id == name { fail core.EngineError.InvalidConfig { msg: "duplicate model ID '$id'" } }
+    }
+    src.models.push((id.clone(), fields.clone()))
+}
+
+priv fn scalar(doc: yaml.Doc, node: yaml.NodeId) -> str fails { core.EngineError } {
+    if doc.kind(node) != .Scalar || doc.is_null(node) {
+        fail core.EngineError.InvalidConfig { msg: "expected a non-null YAML scalar" }
+    }
+    doc.as_str(node) ?? fail core.EngineError.InvalidConfig { msg: "invalid YAML scalar" }
+}
+
+priv fn pairs(doc: yaml.Doc, node: yaml.NodeId) -> Vec<(str, yaml.NodeId)> fails { core.EngineError } {
+    if doc.kind(node) != .Map { fail core.EngineError.InvalidConfig { msg: "expected a YAML mapping" } }
+    let out: Vec<(str, yaml.NodeId)> = []
+    let cur = doc.first_child(node)
+    while cur is .Some(k) {
+        let v = doc.next_child(node, k) ?? fail core.EngineError.InvalidConfig { msg: "missing YAML value" }
+        out.push((scalar(doc, k)?, v))
+        cur = doc.next_child(node, v)
+    }
+    out
+}
+
+priv fn yaml_fields(doc: yaml.Doc, node: yaml.NodeId, model: bool) -> Fields fails { core.EngineError } {
+    let fields = Fields {}
+    for (k, v) in pairs(doc, node)? {
+        if model && k == "lora" {
+            let entries = pairs(doc, v)?
+            if entries.is_empty() { fail core.EngineError.InvalidConfig { msg: "empty lora map" } }
+            for (id, path) in entries { fields.adapter(id, scalar(doc, path)?)? }
+        } else { fields.put(k, scalar(doc, v)?)? }
+    }
+    fields
+}
+
+priv fn read_yaml(raw: str) -> Source fails { core.EngineError } {
+    let doc = try {
+        yaml.parse_with(raw, yaml.Options { allow_duplicate_keys: false, validate_aliases: true, max_depth: 12 })?
+    } catch {
+        e => fail core.EngineError.InvalidConfig { msg: "YAML ${e.line}:${e.col}: ${e.msg}" }
+    }
+    let root = doc.root_id() ?? fail core.EngineError.InvalidConfig { msg: "empty YAML" }
+    let src = Source {}
+    for (key, node) in pairs(doc, root)? {
+        match key {
+            "server" => src.server = yaml_fields(doc, node, false)?
+            "models" => {
+                for (id, fields) in pairs(doc, node)? { src.add(id, yaml_fields(doc, fields, true)?)? }
+            }
+            _ => fail core.EngineError.InvalidConfig { msg: "unknown YAML section '$key'" }
+        }
+    }
+    src
+}
+
+priv fn split_spec(spec: str) -> (str, str) fails { core.EngineError } {
+    let pos = spec.find("=") ?? fail core.EngineError.InvalidConfig { msg: "expected NAME=PATH: $spec" }
+    (spec[0u64..pos].clone(), spec[(pos+1u64)..spec.len()].clone())
+}
+
+priv fn model_spec(spec: str, overlay: bool, mut fields: Fields) -> str fails { core.EngineError } {
+    if overlay { return spec.clone() }
+    if spec.contains("=") {
+        let (id, path) = split_spec(spec)?
+        fields.put("path", path)?
+        return id
+    }
+    fields.put("path", spec)?
+    let end = spec.len()
+    while end > 0 && spec.byte(end-1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && spec.byte(start-1) != '/' { start -= 1 }
+    spec[start..end].clone()
+}
+
+priv fn read_flags(args: [str], overlay: bool) -> Source fails { core.EngineError } {
+    let src = Source {}
+    let fields = Fields {}
+    let id = ""
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("--") { fail core.EngineError.InvalidConfig { msg: "expected flag, got '$arg'" } }
+        let key = arg[2u64..arg.len()].clone()
+        let negative = key.starts_with("no-")
+        let name = if negative { key[3u64..key.len()].clone() } else { key.clone() }
+        if name == "vision" || name == "vision-caching" || name == "prefix-caching" || name == "int8-prefill" {
+            fields.put(name, if negative { "false" } else { "true" })?
+            continue
+        }
+        if i == args.len() || args[i].starts_with("--") {
+            if key == "mtp" { fields.put(key, "auto")?; continue }
+            fail core.EngineError.InvalidConfig { msg: "missing value for $arg" }
+        }
+        let value = args[i]
+        i += 1
+        if key == "model" {
+            if id.is_empty() { src.server = fields.clone() } else { src.add(id, fields)? }
+            fields = Fields {}
+            id = model_spec(value, overlay, mut fields)?
+            if id.is_empty() { fail core.EngineError.InvalidConfig { msg: "empty model ID" } }
+        } else if key == "lora" && !id.is_empty() {
+            let (adapter, path) = split_spec(value)?
+            fields.adapter(adapter, path)?
+        } else { fields.put(key, value)? }
+    }
+    if id.is_empty() { src.server = fields } else { src.add(id, fields)? }
+    src
+}
+
+priv fn merge(base: Fields, flags: Fields) -> Fields {
+    let out = flags.clone()
+    for (key, value) in base.values {
+        let replaced = false
+        for (k, _) in flags.values { if key == k { replaced = true } }
+        if !replaced { out.values.push((key.clone(), value.clone())) }
+    }
+    for adapter in base.adapters {
+        let replaced = false
+        for a in flags.adapters { if a.name == adapter.name { replaced = true } }
+        if !replaced { out.adapters.push(adapter.clone()) }
+    }
+    out
+}
+
+priv fn overlay_source(base: Source, flags: Source) -> Source fails { core.EngineError } {
+    let out = Source { server: merge(base.server, flags.server) }
+    let matched = 0u64
+    for (id, fields) in base.models {
+        let effective = fields.clone()
+        for (name, overrides) in flags.models {
+            if id == name {
+                effective = merge(fields, overrides)
+                matched += 1
+            }
+        }
+        out.add(id, effective)?
+    }
+    if matched != flags.models.len() { fail core.EngineError.InvalidConfig { msg: "unknown model override" } }
+    out
+}

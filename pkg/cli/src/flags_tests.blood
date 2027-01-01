@@ -10,7 +10,7 @@ test "native MTP defaults respect the model and explicit draft options" {
     assert resolve_draft_model(.Some(.Auto), "", .None) == "mtp"
 }
 
-test "parse_token_count, parse_mtp_value, and take_flag_value" {
+test "parse_token_count and parse_mtp_value" {
     assert parse_token_count("0", "--test")? == 0u64
     assert parse_token_count("4096", "--test")? == 4096u64
     assert parse_token_count("64K", "--test")? == 65536u64
@@ -37,51 +37,6 @@ test "parse_token_count, parse_mtp_value, and take_flag_value" {
     assert (try parse_mtp_value("8")).is_err()
     assert (try parse_mtp_value("-1")).is_err()
     assert (try parse_mtp_value("foo")).is_err()
-
-    // Separated --flag VAL must fail fast when value is missing or followed by another --flag.
-    let i0 = 0u64
-    assert (try take_flag_value(["--model-id"], mut i0, "--model-id")).is_err()
-    let i1 = 0u64
-    assert (try take_flag_value(["--model-id", "--mtp"], mut i1, "--model-id")).is_err()
-    let i2 = 0u64
-    assert (try take_flag_value(["--draft-model", "--mtp"], mut i2, "--draft-model")).is_err()
-    let i2b = 0u64
-    assert (try take_flag_value(["--prompt", "--mtp"], mut i2b, "--prompt")).is_err()
-    // Explicit --flag=VAL still permits arbitrary values, and normal --flag VAL advances by 2.
-    let i3 = 0u64
-    assert take_flag_value(["--model-id=--mtp"], mut i3, "--model-id")? == .Some("--mtp")
-    assert i3 == 1u64
-    let i4 = 0u64
-    assert take_flag_value(["--model-id", "my-model", "--mtp"], mut i4, "--model-id")? == .Some("my-model")
-    assert i4 == 2u64
-    let i5 = 0u64
-    assert take_flag_value(["--max-seq-len="], mut i5, "--max-seq-len")? == .Some("")
-    assert i5 == 1u64
-}
-
-test "sampling penalty flags validate bounds and defaults" {
-    let p = core.SamplingParams.greedy()
-    assert p.presence_penalty == 0.0f32 && p.frequency_penalty == 0.0f32 && p.repetition_penalty == 1.0f32
-    assert is_sampling_flag("--presence-penalty")
-    assert is_sampling_flag("--frequency-penalty")
-    assert is_sampling_flag("--repetition-penalty")
-
-    set_sampling_flag(mut p, "--presence-penalty", "-2.0")?
-    set_sampling_flag(mut p, "--frequency-penalty", "1.25")?
-    set_sampling_flag(mut p, "--repetition-penalty", "1.15")?
-    assert p.presence_penalty == -2.0f32 && p.frequency_penalty == 1.25f32 && p.repetition_penalty == 1.15f32
-    set_sampling_flag(mut p, "--presence-penalty", "2.0")?
-    set_sampling_flag(mut p, "--frequency-penalty", "-2.0")?
-    set_sampling_flag(mut p, "--repetition-penalty", "2.5")?
-    assert p.repetition_penalty == 2.5f32
-
-    for bad in ["-2.001", "2.001", "nan", "inf", "-inf", "abc"] {
-        assert (try set_sampling_flag(mut p, "--presence-penalty", bad)).is_err()
-        assert (try set_sampling_flag(mut p, "--frequency-penalty", bad)).is_err()
-    }
-    for bad in ["0", "-0.1", "1e-50", "1e39", "nan", "inf", "-inf", "abc"] {
-        assert (try set_sampling_flag(mut p, "--repetition-penalty", bad)).is_err()
-    }
 }
 
 test "parse_concurrent_value, parse_optional_token_count" {
@@ -104,37 +59,4 @@ test "parse_concurrent_value, parse_optional_token_count" {
     assert parse_optional_token_count("4M", "--kv-cache-tokens", false)? == 4194304u64
     assert (try parse_optional_token_count("auto", "--kv-cache-tokens", false)).is_err()
     assert (try parse_optional_token_count("0", "--kv-cache-tokens", false)).is_err()
-
-    assert parse_offload_mib_value("auto")? == .Auto
-    assert parse_offload_mib_value("  auto  ")? == .Auto
-    assert parse_offload_mib_value("0")? == .Fixed(0u32)
-    assert parse_offload_mib_value("970")? == .Fixed(970u32)
-    assert parse_offload_mib_value("4096")? == .Fixed(4096u32)
-    assert (try parse_offload_mib_value("")).is_err()
-    assert (try parse_offload_mib_value("-1")).is_err()
-    assert (try parse_offload_mib_value("AUTO")).is_err()
-    assert (try parse_offload_mib_value("embedding")).is_err()
-    assert (try parse_offload_mib_value("4294967296")).is_err()
-}
-
-test "parse_runner_value and validate_pooling_flags enforce Qwen3-VL BF16 pooling constraints" {
-    assert parse_runner_value("generate")? == .Generate
-    assert parse_runner_value("pooling")? == .Pooling
-    assert parse_runner_value("  pooling  ")? == .Pooling
-    assert (try parse_runner_value("")).is_err()
-    assert (try parse_runner_value("embedding")).is_err()
-    assert (try parse_runner_value("POOLING")).is_err()
-
-    validate_pooling_flags(PoolingFlagCheck {})?
-    validate_pooling_flags(PoolingFlagCheck { explicit_concurrent: .Some(1u32) })?
-
-    assert (try validate_pooling_flags(PoolingFlagCheck { use_fp8: true })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { has_asr: true })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { has_draft: true })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { has_generation_flags: true })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { prefill: .Int8 })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { kv_cache_dtype: .Int4 })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { offload: .Auto })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { offload: .Fixed(512u32) })).is_err()
-    assert (try validate_pooling_flags(PoolingFlagCheck { explicit_concurrent: .Some(2u32) })).is_err()
 }

@@ -1,0 +1,50 @@
+namespace core
+
+priv fn glm5_arch_spec() -> ArchSpec {
+    ArchSpec {
+        default_model_id: "glm-5.3-flash",
+        max_concurrent: 4u32,
+        resident_kv_default: .Some(262144u64),
+        chat_protocol: .Some(.Glm5),
+        state_mode: .RecurrentAnchor,
+        prefix_stable: false,
+        has_aux_weights: true,
+        speculative: .ExternalMtp(3u32),
+    }
+}
+
+priv fn validate_glm5(cur: std.json.Cursor, cfg: ModelConfig) fails { std.json.Bad, EngineError } {
+    // The native GLM-5.3 entry point has a fixed layer schedule and dimensions.
+    if cfg.hidden_size != 4096u32 || cfg.num_hidden_layers != 45u32 || cfg.vocab_size != 154880u32 ||
+        cfg.num_attention_heads != 64u32 || cfg.num_key_value_heads != 64u32 || cfg.head_dim != 256u32 ||
+        cfg.intermediate_size != 12288u32 || cur.field("kv_lora_rank")?.as_u64()? != 512u64 ||
+        cur.field("n_routed_experts")?.as_u64()? != 288u64 || cur.field("num_experts_per_tok")?.as_u64()? != 8u64 ||
+        cur.field("moe_intermediate_size")?.as_u64()? != 2048u64 || cur.u64_or("num_nextn_predict_layers", 0)? != 0 {
+        fail EngineError.InvalidConfig { msg: "unsupported GLM-5.3 Flash configuration" }
+    }
+}
+
+priv fn load_glm5(
+    move meta: ModelMeta, request: LoadRequest, caps: ModelCapabilities,
+) -> LoadedModel needs { std.sys.Fs, WeightLoader } fails { EngineError } {
+    let .ExternalMtp(limit) = caps.speculative else {
+        fail EngineError.InvalidConfig { msg: "missing GLM-5.3 NextN capabilities" }
+    }
+    let draft = request.draft_model
+    if draft == "mtp" { fail EngineError.InvalidConfig { msg: "GLM-5.3 requires external NextN weights" } }
+    let nextn = !draft.is_empty() && draft != "ngram"
+    if nextn && !file_exists(std.path.join(draft, "model.safetensors.index.json"))? {
+        fail EngineError.InvalidConfig { msg: "GLM-5.3 requires indexed NextN weights in --draft DIR" }
+    }
+    let handle = WeightLoader.init_model(meta, false)?
+    errdefer WeightLoader.destroy_model(handle)
+    let (speculation, label) = if draft.is_empty() { (Speculation {}, "") } else {
+        WeightLoader.configure_draft(handle, if nextn { meta.config.vocab_size } else { 0u32 })?
+        let spec = Speculation { max_drafts: limit, max_sequences: 1u32, greedy_only: true, adapt_by_rate: nextn }
+        (spec, if nextn { "spec=glm-mtp" } else { "spec=ngram" })
+    }
+    // The full target snapshot includes unused vision tensors. NextN is indexed separately.
+    load_weights(handle, meta.model_dir, true, false, false)?
+    if nextn { load_weights(handle, draft, true, true, false)? }
+    finish_model(handle, move meta, request, speculation, label)?
+}

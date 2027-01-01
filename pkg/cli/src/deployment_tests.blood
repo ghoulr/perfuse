@@ -1,0 +1,183 @@
+namespace cli
+
+priv const EXAMPLE: str = r#"server: {port: 8888, concurrent: 12}
+models:
+  Org/Base:
+    path: /gen
+    context: 8K
+    lora: {Caption: /adapter}
+  Embed: {task: embed, path: /vec, context: 1K}
+  Live: {task: realtime, device: cpu, path: /live, final: File}
+  File: {task: transcribe, path: /file}
+"#
+
+@tag("architecture")
+test "both deployment sources preserve model boundaries and public names" {
+    let flags: Vec<str> = ["--port", "8888", "--concurrent", "12", "--model", "Org/Base=/gen",
+        "--context", "8192", "--lora", "Caption=/adapter",
+        "--model", "Embed=/vec", "--context", "1K", "--task", "embed",
+        "--model", "Live=/live", "--task", "realtime", "--device", "cpu", "--final", "File",
+        "--model", "File=/file", "--task", "transcribe"]
+    for plan in [deployment(flags.view_of())?, deployment([], .Some(EXAMPLE))?] {
+        assert plan.server.port == 8888 && plan.server.concurrent == .Some(12)
+        let Workload { generate, embedding, file, live, file_final } = plan.workload
+        let .Some((model, options)) = generate else { assert false; return }
+        assert model.id == "Org/Base" && model.kv.max_seq_len == 8192
+        assert options.adapters[0].name == "Org/Base:Caption" && options.offload == .Fixed(0)
+        assert embedding is .Some(e) && e.kv.max_seq_len == 1024 && e.path == "/vec"
+        assert file_final && file.id == "File" && live.id == "Live" && live.device == .Some(.Cpu)
+    }
+    let plan = deployment(["--port","8080","--model","Embed","--context","2K"], .Some(EXAMPLE))?
+    assert plan.server.port == 8080
+    assert plan.workload.generate is .Some((model, _)) && plan.workload.embedding is .Some(e) && model.kv.max_seq_len == 8192 && e.kv.max_seq_len == 2048
+}
+
+@tag("architecture")
+test "deployment rejects ambiguous routing and sampling at either scope" {
+    for bad in ["temperature", "top-p", "seed", "max-tokens", "bogus"] {
+        assert (try deployment(["--$bad","0","--model","M"])).is_err()
+        assert (try deployment(["--model","M","--$bad","0"])).is_err()
+        assert (try deployment([], .Some("models: {M: {path: /m, $bad: 0}}"))).is_err()
+    }
+    for raw in ["version: 1\nmodels: {M: {path: /m}}", "models: {M: {path: /m, path: /n}}",
+        "models: {M: {path: /a}, M: {path: /b}}", "models: {M: {path: /a, port: 4000}}",
+        "models: {M: {path: /a}, L: {task: realtime, path: /l, final: M}}",
+        "models: {M: {path: /a}, E: {task: embed, path: /e, draft: /d}}"] {
+        assert (try deployment([], .Some(raw.clone()))).is_err()
+    }
+    assert (try deployment(["--model","Unknown"], .Some(EXAMPLE))).is_err()
+    assert (try deployment(["--model","A:B=/a"])).is_err()
+    assert (try deployment(["--model","M","--lora","a/b=/a"])).is_err()
+    assert (try deployment(["--model","M","--lora","A=/a","--lora","A=/b"])).is_err()
+    assert (try deployment(["--model","M","--vision","--no-vision"])).is_err()
+    assert (try deployment(["--model","M","--offload","4194304GiB"])).is_err()
+    assert (try deployment(["--model","M","--offload","10"])).is_err()
+    assert offload("4GiB")? == .Fixed(4096) && offload("970MiB")? == .Fixed(970)
+    assert offload("auto")? == .Auto
+    assert (try deployment(["--model","M","--offload","1GiB","--lora","A=/a"])).is_err()
+    let plan = deployment(["--model","/models/Case/","--model","Live=/l","--task","realtime","--model","File=/f","--task","transcribe"])?
+    assert plan.workload.generate is .Some((model, options)) && !plan.workload.file_final && model.id == "Case" && options.offload == .Fixed(0)
+}
+
+// Exhaust both syntaxes, declaration orders, and final-route configurations.
+@derive(Copy, Show)
+priv struct BindingCase {
+    yaml_input: bool
+    reversed: bool
+    mask: u32
+    reference: bool
+    typo: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Binding { Initial, Rejected, Accepted(u32, bool) }
+
+@derive(Copy)
+priv struct BindingSpec {}
+
+impl verify.Named<BindingCase> for BindingSpec {
+    fn action_name(_m: Self, a: BindingCase) -> str { "$a" }
+}
+
+impl verify.Model<Binding, BindingCase> for BindingSpec {
+    fn init(_m: Self, mut out: Vec<Binding>) { out.push(.Initial) }
+    fn actions(_m: Self, s: Binding, mut out: Vec<BindingCase>) {
+        if s != .Initial { return }
+        for i in 0u32..256u32 {
+            out.push(BindingCase {
+                yaml_input: i & 1 != 0, reversed: i & 2 != 0, mask: i >> 4,
+                reference: i & 4 != 0, typo: i & 8 != 0,
+            })
+        }
+    }
+    fn step(_m: Self, _s: Binding, a: BindingCase) -> Option<Binding> {
+        let final = a.reference && a.mask & 8 != 0
+        if a.mask == 0 || (final && (a.mask & 4 == 0 || a.typo)) { return .Some(.Rejected) }
+        .Some(.Accepted(a.mask, final))
+    }
+}
+
+priv fn binding_plan(a: BindingCase) -> Deployment fails { core.EngineError } {
+    let id = if a.typo { "file" } else { "File" }
+    let args: Vec<str> = []
+    let raw = "models:\n"
+    let order = if a.reversed { [3u32,2u32,1u32,0u32] } else { [0u32,1u32,2u32,3u32] }
+    for i in order {
+        if a.mask & (1u32 << i) == 0 { continue }
+        let task = ["generate","embed","transcribe","realtime"][i.to_u64()]
+        let name = ["Base","Embed","File","Live"][i.to_u64()]
+        let ref = task == "realtime" && a.reference
+        let target = if ref { ", final: $id" } else { "" }
+        raw.push("  ${name}: {path: /m, task: $task$target}\n")
+        for arg in ["--model", "${name}=/m", "--task", task.clone()] { args.push(arg.clone()) }
+        if ref { args.push("--final"); args.push(id.clone()) }
+    }
+    if a.yaml_input { deployment([], .Some(raw))? } else { deployment(args.view_of())? }
+}
+
+@derive(Copy)
+priv struct BindingProbe {
+    observed: Binding = .Initial
+    implicit_final: bool = false
+}
+
+impl verify.Sut<Binding, BindingCase> for BindingProbe {
+    fn reset(mut p: Self) { p.observed = .Initial }
+    fn apply(mut p: Self, a: BindingCase) fails { verify.Refused } {
+        let .Ok(plan) = try binding_plan(a) else { p.observed = .Rejected; return }
+        let w = plan.workload
+        let mask = 0u32
+        if w.generate.is_some() { mask += 1 }
+        if w.embedding.is_some() { mask += 2 }
+        if !w.file.id.is_empty() { mask += 4 }
+        if !w.live.id.is_empty() { mask += 8 }
+        p.observed = .Accepted(mask, w.file_final || (p.implicit_final && mask & 12 == 12))
+    }
+    fn observe(p: Self) -> Binding { p.observed }
+}
+
+@tag("architecture")
+test "all task subsets preserve explicit finalization in either syntax and order" {
+    let spec = verify.spec<BindingSpec, Binding, BindingCase>(BindingSpec {})
+    let space = spec.explore(.{ name: "realtime binding" })
+    assert space.is_exhausted() && space.generated_edges() == 256
+    let probe = BindingProbe {}
+    spec.conform(space, mut probe, .{})
+    let mutant = BindingProbe { implicit_final: true }
+    let proof = spec.try_conform(space, mut mutant, .{})
+    verify.breaks("implicit file finalization", proof, kind: .Some(.ConformDrift)).assert_caught()
+}
+
+@tag("architecture")
+test "embedding can run alone without inheriting generation options" {
+    let plan = deployment(["--model", "Org/Embed=/models/a=b", "--task", "embed", "--no-vision"])?
+    assert plan.workload.embedding is .Some(m) && m.path == "/models/a=b" && m.vision == .Some(false) && !m.kv.prefix_caching
+    for key in ["draft", "mtp", "offload", "lora", "kv-cache-dtype", "final", "device"] {
+        assert (try deployment(["--model", "E", "--task", "embed", "--$key", "X=/x"])).is_err()
+    }
+    assert (try deployment(["--model", "E", "--task", "embed", "--precision", "fp8"])).is_err()
+    assert (try deployment(["--model", "A", "--model", "B"])).is_err()
+    assert (try deployment(["--model", "A", "--port", "8080"])).is_err()
+    assert (try deployment(["--model", "A", "--context", "--model", "B"])).is_err()
+}
+
+
+@tag("architecture")
+test "external MTP and concurrency use the inspected architecture limits" {
+    let plan = deployment(["--model","Any=/m","--draft","/next","--mtp","3"])?
+    let .Some((_, g)) = plan.workload.generate else { assert false; return }
+    assert g.resolve_draft(.ExternalMtp(3))? == "/next"
+    let yaml = "models: {Any: {path: /m, draft: /next, mtp: 2}}"
+    let disabled = deployment(["--model", "Any", "--mtp", "0"], .Some(yaml))?
+    let .Some((_, off)) = disabled.workload.generate else { assert false; return }
+    assert off.resolve_draft(.ExternalMtp(3))?.is_empty()
+    assert off.resolve_draft(.NativeMtp)? == "/next"
+    assert resolve_draft_model(.Some(.Off), "ngram", .ExternalMtp(3)) == "ngram"
+    assert (try g.resolve_draft(.ExternalMtp(2))).is_err()
+    assert (try g.resolve_draft(.NativeMtp)).is_err()
+    assert (try g.resolve_draft(.None)).is_err()
+    assert (try deployment(["--model","M","--draft","ngram","--mtp","auto"])).is_err()
+    assert (try deployment(["--model","M","--draft","/d","--mtp","1","--max-draft-tokens","2"])).is_err()
+    assert resolve_concurrent(.None, 16, 4)? == 4
+    assert (try resolve_concurrent(.Some(5), 16, 4)).is_err()
+}

@@ -23,7 +23,7 @@ priv struct Config {
     finish: str = "stop"
     seed: u64 = 42
     control: bool = false
-    suite: str = "benchmarks/prompts/solo_35b.json"
+    suite: str = ""
     cases: Vec<str> = []
     prompt_tokens: u64 = 32768
     shared: bool = false
@@ -42,50 +42,79 @@ priv struct Config {
     interval: i64 = 500
 }
 
-priv fn allowed(command: str, flag: str) -> bool {
-    if command == "download" { return flag == "--data-dir" || flag == "--dataset" }
-    if flag == "--record-resources" || flag == "--record-vram" || flag == "--gpu-index" || flag == "--sample-ms" { return true }
-    if flag == "--model" || flag == "--base-url" || flag == "--output" { return true }
+@derive(Copy, Eq, Hash)
+priv enum Work { Download, Run, Mtp, Batch, Prefix, Asr, Solo, Long }
+
+priv enum Plan { Help, Compare(str, str), Measure(Work, Config) }
+
+priv fn plan(args: [str]) -> Plan fails { Invalid, std.Malformed, std.Overflow } {
+    if args.is_empty() || args[args.len()-1] == "--help" || args[args.len()-1] == "-h" { return .Help }
+    if args[0] == "compare" {
+        if args.len() != 3 || args[1].starts_with("-") || args[2].starts_with("-") {
+            fail Invalid { reason: "Expected two public-v1 reports" }
+        }
+        return .Compare(args[1].clone(), args[2].clone())
+    }
+    let work: Work = match args[0] {
+        "download" => .Download
+        "run" => .Run
+        "mtp" => .Mtp
+        "batch" => .Batch
+        "prefix" => .Prefix
+        "asr" => .Asr
+        "solo" => .Solo
+        "long" => .Long
+        _ => fail Invalid { reason: "Unknown benchmark: ${args[0]}" }
+    }
+    .Measure(work, parse(work, args[1u64..args.len()])?)
+}
+
+priv fn allowed(command: Work, flag: str) -> bool {
+    if command != .Download {
+        if flag == "--record-resources" || flag == "--record-vram" || flag == "--gpu-index" || flag == "--sample-ms" { return true }
+        if flag == "--model" { return command != .Batch }
+        if flag == "--base-url" || flag == "--output" { return true }
+    }
     match command {
-        "run" => flag == "--label" || flag == "--dataset" || flag == "--data-dir" || flag == "--concurrency" || flag == "--tokens"
-        "mtp" => flag == "--records" || flag == "--runs" || flag == "--concurrency" || flag == "--tokens"
-        "prefix" => flag == "--seed" || flag == "--control"
-        "asr" => flag == "--runs" || flag == "--warmup"
-        "batch" => flag == "--expect-finish"
-        "solo" | "long" => match flag {
+        .Run => flag == "--label" || flag == "--dataset" || flag == "--data-dir" || flag == "--concurrency" || flag == "--tokens"
+        .Mtp => flag == "--records" || flag == "--runs" || flag == "--concurrency" || flag == "--tokens"
+        .Prefix => flag == "--seed" || flag == "--control"
+        .Asr => flag == "--runs" || flag == "--warmup"
+        .Batch => flag == "--expect-finish"
+        .Solo | .Long => match flag {
             "--runs" | "--warmup" | "--temperature" | "--top-p" | "--seed" | "--tokens" | "--max-tokens" |
             "--endpoint" | "--thinking-mode" | "--cache-prompt" | "--extra-body" => true
-            "--suite" | "--cases" | "--label" => command == "solo"
+            "--suite" | "--cases" | "--label" => command == .Solo
             "--prompt-tokens" | "--concurrency" | "--shared-prefix" | "--calibrate" | "--no-needle" |
-            "--needle-depth" | "--chars-per-token" => command == "long"
+            "--needle-depth" | "--chars-per-token" => command == .Long
             _ => false
         }
-        _ => false
+        .Download => flag == "--data-dir" || flag == "--dataset"
     }
 }
 
-priv fn parse(args: Vec<str>) -> Config fails { Invalid, std.Malformed, std.Overflow } {
+priv fn parse(command: Work, args: [str]) -> Config fails { Invalid, std.Malformed, std.Overflow } {
     let cfg = Config {}
-    if args[0] == "asr" {
+    if command == .Asr {
         cfg.model = "cohere-transcribe-2.0"
         cfg.runs = 10
         cfg.warmup = 2
     }
-    if args[0] == "solo" { cfg.tokens = 0 }
-    if args[0] == "prefix" { cfg.seed = 2026 }
-    if args[0] == "long" {
+    if command == .Solo { cfg.tokens = 0 }
+    if command == .Prefix { cfg.seed = 2026 }
+    if command == .Long {
         cfg.runs = 1
         cfg.warmup = 0
     }
-    let i = 1u64
+    let i = 0u64
     while i < args.len() {
         let flag = args[i].clone()
         i += 1
-        if !flag.starts_with("--") && (args[0] == "asr" || args[0] == "batch") {
+        if !flag.starts_with("--") && (command == .Asr || command == .Batch) {
             cfg.files.push(move flag)
             continue
         }
-        if !allowed(args[0], flag) { fail Invalid { reason: "Unexpected option for ${args[0]}: $flag" } }
+        if !allowed(command, flag) { fail Invalid { reason: "Unexpected benchmark option: $flag" } }
         if flag == "--record-resources" || flag == "--record-vram" {
             cfg.resources = true
             continue
@@ -116,7 +145,7 @@ priv fn parse(args: Vec<str>) -> Config fails { Invalid, std.Malformed, std.Over
                 } else {
                     let n = std.num.parse_u64(args[i])?
                     if n == 0 || n > 64 || cfg.lanes.contains(n) { fail Invalid { reason: "Use distinct concurrency levels from 1 to 64" } }
-                    if args[0] == "run" && (n > 16 || 64 % n != 0) { fail Invalid { reason: "Use concurrency 1, 2, 4, 8 or 16" } }
+                    if command == .Run && (n > 16 || 64 % n != 0) { fail Invalid { reason: "Use concurrency 1, 2, 4, 8 or 16" } }
                     cfg.lanes.push(n)
                 }
                 i += 1
@@ -153,49 +182,50 @@ priv fn parse(args: Vec<str>) -> Config fails { Invalid, std.Malformed, std.Over
         }
         i += 1
     }
+    if cfg.model.is_empty() { fail Invalid { reason: "Expected a nonempty model ID" } }
+    if command == .Batch && cfg.files.len() != 1 { fail Invalid { reason: "Expected one requests.jsonl file" } }
+    if command == .Asr && cfg.files.is_empty() { fail Invalid { reason: "Expected a mono PCM16 WAV file at 16 kHz" } }
     if cfg.endpoint != "chat" && cfg.endpoint != "completions" { fail Invalid { reason: "Invalid endpoint" } }
     if cfg.thinking != "off" && cfg.thinking != "on" && cfg.thinking != "omit" { fail Invalid { reason: "Invalid thinking mode" } }
     if cfg.cache != "true" && cfg.cache != "false" && cfg.cache != "omit" { fail Invalid { reason: "Invalid cache mode" } }
     if !cfg.url.starts_with("http://") { fail Invalid { reason: "Use a trusted HTTP endpoint" } }
     if cfg.datasets.is_empty() { cfg.datasets = ["sharegpt", "wikitext2", "agent"] }
-    if cfg.lanes.is_empty() { cfg.lanes = if args[0] == "mtp" { [1, 4, 8, 16] } else if args[0] == "long" { [1] } else { [4] } }
-    if (cfg.tokens < 2 && (args[0] == "mtp" || args[0] == "run")) || cfg.runs == 0 { fail Invalid { reason: "Need at least two tokens and one run" } }
-    if args[0] == "run" && (cfg.label.is_empty() || cfg.lanes.len() != 1) {
+    if cfg.lanes.is_empty() { cfg.lanes = if command == .Mtp { [1, 4, 8, 16] } else if command == .Long { [1] } else { [4] } }
+    if (cfg.tokens < 2 && (command == .Mtp || command == .Run)) || cfg.runs == 0 { fail Invalid { reason: "Need at least two tokens and one run" } }
+    if command == .Run && (cfg.label.is_empty() || cfg.lanes.len() != 1) {
         fail Invalid { reason: "Provide --label and one concurrency level" }
     }
-    if args[0] != "download" && args[0] != "run" && args[0] != "asr" && cfg.output.is_empty() { fail Invalid { reason: "Provide --output FILE" } }
-    if cfg.output.is_empty() && args[0] == "run" { cfg.output = "${cfg.root}/${cfg.label}.json" }
+    if command != .Download && command != .Run && command != .Asr && cfg.output.is_empty() { fail Invalid { reason: "Provide --output FILE" } }
+    if cfg.output.is_empty() && command == .Run { cfg.output = "${cfg.root}/${cfg.label}.json" }
     if cfg.resources && (cfg.output.is_empty() || cfg.interval <= 0) { fail Invalid { reason: "Resource sampling requires output and a positive interval" } }
     cfg
 }
 
-priv fn execute(args: Vec<str>)
+priv const HELP: str = r#"Usage: perfuse bench COMMAND [options]
+Default server: http://127.0.0.1:8000
+perfuse bench download [--data-dir DIR] [--dataset sharegpt wikitext2 agent]
+perfuse bench run --label NAME [--dataset NAME ...] [--concurrency 1|2|4|8|16] [--tokens 128] [--data-dir DIR]
+perfuse bench compare BASE.json CANDIDATE.json
+perfuse bench mtp --output FILE [--concurrency 1 4 8 16] [--records 0] [--runs 3] [--tokens 128]
+perfuse bench batch REQUESTS.jsonl --output FILE [--expect-finish stop|length|either]
+perfuse bench prefix --output FILE [--control] [--seed 2026]
+perfuse bench solo --output FILE [--label NAME] [--suite PATH] [--cases ID,ID]
+perfuse bench long --output FILE [--concurrency N] [--prompt-tokens N] [--chars-per-token N] [--calibrate] [--shared-prefix] [--needle-depth spread|0.5] [--no-needle]
+perfuse bench asr WAV ... [--warmup 2] [--runs 10]
+HTTP options (batch reads model IDs from JSONL): --base-url URL, --model ID, --output FILE, BENCH_API_KEY (environment)
+Optional Linux GPU sampling: --record-resources --gpu-index 0 --sample-ms 500
+Solo and long: --runs N --warmup N --tokens N --temperature N --top-p N --seed N --endpoint chat|completions --thinking-mode off|on|omit --cache-prompt true|false|omit --extra-body JSON"#
+
+priv fn execute(args: [str])
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process }
     fails { Invalid, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, std.json.Bad, zip.Error, asr.Error, http.ClientError, http.InvalidHeader } {
-    if args.is_empty() || args.contains("--help") {
-        std.sys.Stdio.eprintln(r#"Run from the Perfuse root. Default server: http://127.0.0.1:8000
-bench download [--data-dir DIR] [--dataset sharegpt wikitext2 agent]
-bench run --label NAME [--dataset NAME ...] [--concurrency 1|2|4|8|16] [--tokens 128] [--data-dir DIR]
-bench compare BASE.json CANDIDATE.json
-bench mtp --output FILE [--concurrency 1 4 8 16] [--records 0] [--runs 3] [--tokens 128]
-bench batch REQUESTS.jsonl --output FILE [--expect-finish stop|length|either]
-bench prefix --output FILE [--control] [--seed 2026]
-bench solo --output FILE [--label NAME] [--suite PATH] [--cases ID,ID]
-bench long --output FILE [--concurrency N] [--prompt-tokens N] [--chars-per-token N] [--calibrate] [--shared-prefix] [--needle-depth spread|0.5] [--no-needle]
-bench asr WAV ... [--warmup 2] [--runs 10]
-HTTP options: --base-url URL, --model ID, --output FILE, BENCH_API_KEY (environment)
-Optional Linux GPU sampling: --record-resources --gpu-index 0 --sample-ms 500
-Solo and long: --runs N --warmup N --tokens N --temperature N --top-p N --seed N --endpoint chat|completions --thinking-mode off|on|omit --cache-prompt true|false|omit --extra-body JSON"#)
-        return
+    let (work, cfg) = match plan(args)? {
+        .Help => { std.sys.Stdio.write_out("$HELP\n")?; return }
+        .Compare(base, candidate) => { compare(read_report(base)?, read_report(candidate)?)?; return }
+        .Measure(kind, options) => (kind, options)
     }
-    if args[0] == "compare" {
-        if args.len() != 3 { fail Invalid { reason: "Expected two public-v1 reports" } }
-        compare(read_report(args[1])?, read_report(args[2])?)?
-        return
-    }
-    let cfg = parse(args)?
     if !cfg.resources {
-        dispatch(args[0], cfg)?
+        dispatch(work, cfg)?
         return
     }
     let done = std.sync.Atomic.new(false)
@@ -209,7 +239,7 @@ Solo and long: --runs N --warmup N --tokens N --temperature N --top-p N --seed N
                 _ => fail Invalid { reason: "Invalid resource counters" }
             }
         }
-        dispatch(args[0], cfg) catch {
+        dispatch(work, cfg) catch {
             err => {
                 done.store(true, .Release)
                 std.tasks.Task.cancel(move sampler)
@@ -221,31 +251,40 @@ Solo and long: --runs N --warmup N --tokens N --temperature N --top-p N --seed N
     }
 }
 
-priv fn dispatch(command: str, cfg: Config)
+priv fn dispatch(command: Work, cfg: Config)
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process }
     fails { Invalid, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad, zip.Error, asr.Error, http.ClientError, http.InvalidHeader } {
     match command {
-        "download" => { for name in cfg.datasets { download(cfg.root, name)? } }
-        "run" => run(cfg)?
-        "mtp" => mtp(cfg)?
-        "batch" => batch_file(cfg)?
-        "prefix" => prefix(cfg)?
-        "asr" => audio(cfg)?
-        "solo" => solo(cfg)?
-        "long" => long_context(cfg)?
-        _ => fail Invalid { reason: "Unknown command: $command" }
+        .Download => { for name in cfg.datasets { download(cfg.root, name)? } }
+        .Run => run(cfg)?
+        .Mtp => mtp(cfg)?
+        .Batch => batch_file(cfg)?
+        .Prefix => prefix(cfg)?
+        .Asr => audio(cfg)?
+        .Solo => solo(cfg)?
+        .Long => long_context(cfg)?
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, std.json.Bad, zip.Error, asr.Error, http.ClientError, http.InvalidHeader } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        execute(std.os.args()) catch {
-            Invalid { reason } => {
-                std.sys.Stdio.eprintln(reason)
-                return 1u8
-            }
-            err => fail err
-        }
-        0u8
+pub fn command(args: [str]) -> u8
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let message = try {
+        execute(args)?
+        return 0u8
+    } catch {
+        Invalid { reason } => reason
+        std.sys.IoError { path, kind } => "I/O error: $kind ($path)"
+        std.sys.Nonzero { .. } => "External command failed"
+        std.Malformed { .. } => "Malformed input"
+        std.Overflow { .. } => "Numeric overflow"
+        std.json.Bad { at, expected, .. } => "Expected $expected at byte $at"
+        asr.Error.BadRequest { msg } | asr.Error.NotFound { msg } | asr.Error.Unavailable { msg } => msg
+        http.ClientError.Request { kind, .. } => "HTTP request failed: $kind"
+        http.ClientError.Response { status, kind, .. } => "HTTP $status: $kind"
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken |
+            http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => "Invalid HTTP header"
+        err => "ZIP error: $err"
     }
+    std.sys.Stdio.eprintln("perfuse bench: $message")
+    1u8
 }

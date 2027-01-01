@@ -69,7 +69,7 @@ priv fn long_prompt(cfg: Config, blocks: Vec<str>, size: u64, phase: str, run_id
 priv fn long_context(cfg: Config)
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad, http.InvalidHeader } {
-    let blocks = std.sys.Fs.read_text("benchmarks/prompts/long.txt")?.trim().lines()
+    let blocks = LONG_TEXT.trim().lines()
     let n = cfg.lanes[0]
     let depth = if cfg.depth == "spread" { 0.5 } else { std.num.parse_f64(cfg.depth)? }
     if !(depth >= 0.0 && depth <= 1.0) || cfg.lanes.len() != 1 || cfg.tokens == 0 ||

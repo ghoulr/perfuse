@@ -11,6 +11,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
+class BenchmarkFixtures(unittest.TestCase):
+    def test_standalone_bench_uses_verification_inputs(self):
+        root = Path(__file__).resolve().parents[1]
+        embedded = (root / "pkg/bench/src/prompts.blood").read_text(encoding="utf-8")
+        for name in ("long.txt", "solo_35b.json"):
+            with self.subTest(name=name):
+                fixture = (root / "benchmarks/prompts" / name).read_text(encoding="utf-8")
+                self.assertIn(f'r#"{fixture}"#', embedded)
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass

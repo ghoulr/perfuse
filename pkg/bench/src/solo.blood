@@ -80,7 +80,7 @@ priv fn timed(cfg: Config, jobs: Vec<Job>) -> Batch
 priv fn solo(cfg: Config)
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader } {
-    let raw = std.sys.Fs.read(cfg.suite)?
+    let raw = if cfg.suite.is_empty() { std.bytes.of_str(SOLO_SUITE) } else { std.sys.Fs.read(cfg.suite)? }
     let cases = std.json.Cursor.new(raw).field("cases")?
     let report = Map.new<str, Series>()
     while cases.next_elem()? is .Some(item) {

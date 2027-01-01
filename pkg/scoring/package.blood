@@ -1,0 +1,6 @@
+Package {
+    name: "scoring"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "core", caps: [] }]
+}

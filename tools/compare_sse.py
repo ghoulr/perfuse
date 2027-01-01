@@ -31,7 +31,7 @@ def compare(paths):
         if not label:
             raise ValueError(f"Missing --label in {path}")
         if not isinstance(report.get("cases"), dict):
-            raise ValueError(f"Expected perfuse-bench solo report in {path}")
+            raise ValueError(f"Expected perfuse bench solo report in {path}")
         group = groups.setdefault(label, {})
         for key, case in report["cases"].items():
             if key in group:
@@ -43,7 +43,7 @@ def compare(paths):
                 raise ValueError(f"Expected repeated solo requests for {key}")
             digest = digests.pop()
             if not digest:
-                raise ValueError(f"Missing request digest in {path}. Rerun perfuse-bench solo")
+                raise ValueError(f"Missing request digest in {path}. Rerun perfuse bench solo")
             rows = [batch["rows"][0] for batch in runs]
             signature = (report["endpoint"], digest, report["warmup"], len(rows))
             group[key] = signature, measure(key, rows)

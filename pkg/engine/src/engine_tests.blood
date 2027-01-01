@@ -2596,10 +2596,6 @@ test "multimodal prefix skip preserves MRoPE delta and reuses shared image featu
     assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() && s.gpu_ckpts.is_empty() })
 }
 
-// ============================================================================
-// Astra Review Regression Tests (Fixes #1-#9)
-// ============================================================================
-
 test "regression #1: multimodal request preempted after prefix skip cold-readmits without integer_overflow" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
     defer std.sync.Shared.release_mutex(move st)
@@ -4327,10 +4323,6 @@ test "multi-chunk prefill grid, periodic decode anchor, and expanded Host L2 che
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
-
-// ============================================================================
-// Astra Review v1 Regression Tests (Fixes #1-#9)
-// ============================================================================
 
 test "Critical #1 regression: collect_step failure drops staged publish and never pollutes RadixStateCache" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
