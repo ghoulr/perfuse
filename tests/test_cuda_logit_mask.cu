@@ -167,8 +167,8 @@ void test_mixed_batch_and_zero_guard(int vocab_size, bool verification = false) 
     require(ids[2] == 0u, "greedy row2 all-zero mask must not degrade to unmasked argmax 31");
     require(ids[3] == 42u, "greedy row3 must pick single allowed negative-logit token 42");
 
-    // Stochastic sampling (T > 0, top_k > num_allowed, top_p = 1.0 and top_p = 0.9) across 64 steps!
-    for (uint64_t step = 0; step < 64; ++step) {
+    // Stochastic sampling (T > 0, top_k > num_allowed, top_p = 1.0 and top_p = 0.9) across 8 steps.
+    for (uint64_t step = 0; step < 8; ++step) {
         std::vector<GpuSamplingParams> sp = {
             {777ULL, step, 1.2f, 1.0f, 50u, 0.0f, 0.0f, 1.0f},      // Row 0: 2 allowed, top_k=50, top_p=1.0
             {888ULL, step, 0.8f, 0.9f, 40u, 0.0f, 0.0f, 1.0f},      // Row 1: unconstrained

@@ -63,8 +63,10 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
 
     let update = r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"x-asr-zh-en","language":"zh"},"turn_detection":null}}}}"#
     let commit = r#"{"type":"input_audio_buffer.commit"}"#
+    let short_audio = std.enc.base64_str(pcm.view_range(0, 4800), .Standard)
+    let short_append = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$short_audio\"}"
     live_send(fd, mut ws, update)?
-    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, short_append)?
     live_send(fd, mut ws, r#"{"type":"input_audio_buffer.clear"}"#)?
     live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","event_id":"bad","audio":"!"}"#)?
     live_send(fd, mut ws, commit)?
@@ -75,14 +77,14 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     assert std.json.Cursor.new(messages[9]).field("type")?.as_str()? == "error"
 
     ApiMockAsrCtrl.set_mode(5u64)
-    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, short_append)?
     live_send(fd, mut ws, commit)?
     live_read(fd, mut ws, mut messages, 13u64)?
     assert std.json.Cursor.new(messages[10]).field("previous_item_id")?.as_str()? == id
-    assert std.json.Cursor.new(messages[12]).field("transcript")?.as_str()? == "zh/clean:19200"
+    assert std.json.Cursor.new(messages[12]).field("transcript")?.as_str()? == "zh/clean:3200"
 
     ApiMockAsrCtrl.set_mode(1u64)
-    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, short_append)?
     live_send(fd, mut ws, commit)?
     live_read(fd, mut ws, mut messages, 15u64)?
     let failed = std.json.Cursor.new(messages[14])
@@ -143,8 +145,7 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
 
     // A blocked final pass must still allow previews for the next item.
     ApiMockAsrCtrl.set_mode(2u64)
-    let short = std.enc.base64_str(pcm.view_range(0, 4800), .Standard)
-    live_send(fd, mut ws, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$short\"}")?
+    live_send(fd, mut ws, short_append)?
     live_send(fd, mut ws, commit)?
     assert ApiMockAsrCtrl.wait_slow_entered()
     live_send(fd, mut ws, append)?
@@ -158,7 +159,7 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
 
     // A slow inference must not prevent acknowledgement or cancellation on disconnect.
     ApiMockAsrCtrl.set_mode(3u64)
-    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, short_append)?
     live_send(fd, mut ws, commit)?
     live_read(fd, mut ws, mut messages, 16u64)?
     assert ApiMockAsrCtrl.wait_slow_entered()
@@ -244,7 +245,7 @@ priv fn verify_snapshot_preview_scheduling(port: u16)
     assert std.json.Cursor.new(messages[9]).field("error")?.field("event_id")?.as_str()? == "sync-off"
     assert ApiMockAsrCtrl.calls() == 1u64
     ApiMockAsrCtrl.release_slow()
-    std.sys.Clock.sleep(std.time.millis(50i64))
+    std.sys.Clock.sleep(std.time.millis(10i64))
     live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","event_id":"sync-after","audio":"!"}"#)?
     live_read(fd, mut ws, mut messages, 11u64)?
     assert std.json.Cursor.new(messages[10]).field("error")?.field("event_id")?.as_str()? == "sync-after"

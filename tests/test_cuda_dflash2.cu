@@ -578,7 +578,7 @@ void test_topk_candidates(cudaStream_t stream) {
         }
     };
 
-    run_case(7, 248320, false, 0.85f, 30.0f, false); // Full Qwen4 vocab, FP16, ties, NaNs, mult+softcap
+    run_case(3, 248320, false, 0.85f, 30.0f, false); // Full Qwen4 vocab, FP16, ties, NaNs, mult+softcap
     run_case(4, 4100, true, 1.0f, 0.0f, false);      // Tail chunk with only 4 cols < K=16, BF16
     run_case(2, 64, false, 1.0f, 0.0f, true);        // All -inf -> must return distinct 0..15
     std::printf("[PASS] Test 1A.3 extract_topk_candidates (V=248320 FP16+softcap, V=4100 tail BF16, all-ninf ties)\n");

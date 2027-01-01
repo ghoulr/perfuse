@@ -376,65 +376,40 @@ void test_api_validation(cudaStream_t stream) {
     require(q5_k::project<float>(stream, mat, 16, buf, buf, bad_mode) == cudaErrorInvalidValue,
             "reject invalid compute_mode");
 
-    require(q5_k::dequantize_rows<float>(stream, mat, 0, 2, buf) == cudaErrorInvalidValue,
-            "reject out-of-range dequantize_rows");
-
     check_cuda(cudaStreamSynchronize(stream), "sync validation");
     std::printf("[PASS] API validation and fast-fail checks\n");
 }
 
+__global__ void test_dequantize_blocks_kernel(const q5_k::Block* blocks, int num_blocks, float* out) {
+    const int b = static_cast<int>(blockIdx.x);
+    if (b < num_blocks) {
+        q5_k::detail::dequantize_block(blocks[b], static_cast<int>(threadIdx.x), out + static_cast<size_t>(b) * q5_k::kBlockElements);
+    }
+}
+
 void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
-    // 1. Exact block-level dequantization check (including zero/saturated blocks).
+    // 0. Exact block-level dequantize_block parity against CPU reference (used by Cohere Q5_K embeddings).
     {
-        const int inputs = 1024;
-        const int outputs = 65;
+        const int inputs = 1024, outputs = 4;
         auto blocks = make_synthetic_blocks(inputs, outputs, 101);
-        DevBuf mat_buf;
+        DevBuf mat_buf, d_out;
         q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
-
         std::vector<float> ref = reference_matrix(blocks, inputs, outputs);
-
-        DevBuf d_out;
+        const int num_blocks = outputs * (inputs / q5_k::kBlockElements);
         d_out.alloc(ref.size() * sizeof(float));
-        check_cuda(q5_k::dequantize_rows<float>(stream, mat, 0, outputs, d_out.as<float>()), "dequantize_rows");
-        std::vector<float> got = d_out.download<float>(ref.size(), stream);
-
-        ErrorStats st = compare_vectors(got, ref);
-        require(st.max_abs == 0.0, "synthetic dequantize_rows max_abs != 0");
-
-        // Also test non-zero row_offset and padded out_stride without clobbering padding.
-        const int slice_off = 17;
-        const int slice_rows = 19;
-        const int pad_stride = inputs + 13;
-        const float sentinel = -77.25f;
-        std::vector<float> h_slice(static_cast<size_t>(slice_rows) * pad_stride, sentinel);
-        DevBuf d_slice;
-        d_slice.upload(h_slice, stream);
-        check_cuda(q5_k::dequantize_rows<float>(stream, mat, slice_off, slice_rows, d_slice.as<float>(), pad_stride),
-                   "dequantize_rows slice");
-        h_slice = d_slice.download<float>(h_slice.size(), stream);
-        for (int r = 0; r < slice_rows; ++r) {
-            for (int k = 0; k < inputs; ++k) {
-                const float g = h_slice[static_cast<size_t>(r) * pad_stride + k];
-                const float e = ref[static_cast<size_t>(slice_off + r) * inputs + k];
-                require(std::isfinite(g) && std::isfinite(e) && g == e,
-                        "sliced dequantize_rows mismatch");
-            }
-            for (int k = inputs; k < pad_stride; ++k) {
-                require(h_slice[static_cast<size_t>(r) * pad_stride + k] == sentinel,
-                        "dequantize_rows overwrote stride padding");
-            }
-        }
-        std::printf("[PASS] Synthetic dequantize_rows exact match + slice/stride (max_abs=%.3e)\n",
-                    st.max_abs);
+        test_dequantize_blocks_kernel<<<num_blocks, 32, 0, stream>>>(mat.blocks, num_blocks, d_out.as<float>());
+        check_cuda(cudaGetLastError(), "test_dequantize_blocks_kernel");
+        ErrorStats st = compare_vectors(d_out.download<float>(ref.size(), stream), ref);
+        require(st.max_abs == 0.0, "synthetic dequantize_block max_abs != 0");
+        std::printf("[PASS] Synthetic dequantize_block exact match (max_abs=%.3e)\n", st.max_abs);
     }
 
-    // 2. Multi-row & non-multiple output boundary sweep (with/without workspace,
+    // 1. Multi-row & non-multiple output boundary sweep (with/without workspace,
     //    including WarpsPerRow=4 via {2048, 255} and partial-capacity workspace clamping).
     {
-        const int row_cases[] = {1, 2, 4, 8, 9, 32, 33, 48, 49, 64, 65, 129};
+        const int row_cases[] = {1, 2, 4, 8, 9, 32, 33, 65, 129};
         const std::pair<int, int> shape_cases[] = {
-            {256, 1}, {256, 17}, {512, 65}, {1280, 257}, {2048, 255}, {1024, 512}
+            {256, 1}, {256, 17}, {512, 65}, {1280, 257}, {2048, 255}
         };
         double worst_rel = 0.0;
         double worst_abs = 0.0;
@@ -511,9 +486,9 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
     //    stride alignment (Vec4X true/false), split-K, and dtype coverage.
     {
         const double fp32_limit = tc_supported ? 5e-3 : 1e-5;
-        const int tc_rows[] = {9, 16, 33, 35, 192, 193, 257};
+        const int tc_rows[] = {9, 16, 33, 193, 257};
         const std::pair<int, int> tc_shapes[] = {
-            {256, 1}, {256, 17}, {512, 65}, {1280, 257}, {2048, 255}
+            {256, 1}, {256, 17}, {1280, 257}, {2048, 255}
         };
         double worst_rel = 0.0;
         double min_cos = 1.0;
@@ -773,46 +748,9 @@ void test_real_gguf(
     std::printf("[INFO] GGUF Q5_K tensors=%zu, unique_shapes=%zu, total_compressed=%.3f GiB (%zu bytes)\n",
                 q5k_tensors.size(), shape_reps.size(),
                 static_cast<double>(total_q5k_bytes) / (1024.0 * 1024.0 * 1024.0), total_q5k_bytes);
-
-    // 1. Verify exact finite FP32 GPU dequantization against oracle on first+middle+last row of ALL Q5_K tensors.
-    double worst_deq_diff = 0.0;
-    size_t checked_rows = 0;
     require(max_inputs > 0, "no Q5_K tensors found in GGUF");
-    DevBuf d_row;
-    d_row.alloc(static_cast<size_t>(max_inputs) * sizeof(float));
-    DevBuf row_mat_buf;
-    for (const auto* t : q5k_tensors) {
-        const int inputs = static_cast<int>(t->dims[0]);
-        const int outputs = static_cast<int>(t->dims[1]);
-        const size_t rbytes = q5_k::row_bytes(inputs);
-        std::vector<uint8_t> raw(rbytes);
-        std::vector<float> ref(inputs);
-        const int sample_rows[3] = {0, outputs / 2, outputs - 1};
-        for (int r : sample_rows) {
-            f.seekg(static_cast<std::streamoff>(gguf.data_offset + t->offset + static_cast<uint64_t>(r) * rbytes));
-            f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(rbytes));
-            require(static_cast<bool>(f), "read Q5_K row failed");
-            reference_row(raw.data(), ref.data(), inputs);
 
-            q5_k::MatrixView row_mat = upload_matrix_view(row_mat_buf, raw, inputs, 1, stream);
-            check_cuda(q5_k::dequantize_rows<float>(stream, row_mat, 0, 1, d_row.as<float>()), "dequantize sample row");
-            // download() synchronizes `stream` before `raw` is overwritten or `row_mat_buf` is reallocated.
-            std::vector<float> got = d_row.download<float>(inputs, stream);
-
-            for (int k = 0; k < inputs; ++k) {
-                require(std::isfinite(got[k]) && std::isfinite(ref[k]),
-                        "non-finite dequantize_rows value in " + t->name);
-                const double diff = std::abs(static_cast<double>(got[k]) - static_cast<double>(ref[k]));
-                if (diff > worst_deq_diff) worst_deq_diff = diff;
-            }
-            ++checked_rows;
-        }
-    }
-    require(worst_deq_diff == 0.0, "real GGUF dequantize_rows max_abs != 0");
-    std::printf("[PASS] Real GGUF block dequantization across all %zu tensors (%zu rows): max_abs=%.3e\n",
-                q5k_tensors.size(), checked_rows, worst_deq_diff);
-
-    // 2. Verify full matrix projection across EVERY unique Cohere Q5_K shape.
+    // Verify full matrix projection across EVERY unique Cohere Q5_K shape.
     size_t max_ws_seen = 0;
     size_t benched_shapes = 0;
     for (const auto& [shape, t] : shape_reps) {

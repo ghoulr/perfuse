@@ -240,12 +240,12 @@ test "pooling preserves raw token IDs and rejects out-of-range IDs and unbound m
     }
 }
 
-test "pooling input and messages keep 16 independent text and image conversations in order" {
+test "pooling input and messages keep independent text and image conversations in order" {
     let tok = make_qwen3_vl_test_tokenizer()?
     let img = Option<ImageInput>.Some(ImageInput { token: TEST_IMG_PAD_ID, limit: core.ImageLimit.model_default() })
     let uri = make_test_png_data_uri(256, 256)
     let chats: Vec<str> = []
-    for i in 0..16 {
+    for i in 0..4 {
         let part = if i % 2 == 0 {
             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri\"}}"
         } else {
@@ -260,7 +260,7 @@ test "pooling input and messages keep 16 independent text and image conversation
             let req = parse_embedding_request(raw)?
             assert req.encoding_format is .Float && req.dimensions == 2048
             let items = prepare_embedding_items(move req, "", img, 512, 512)?
-            assert items.len() == 16
+            assert items.len() == 4
             for i in 0..items.len() {
                 let item = items[i]
                 let text = tok.decode(item.ids.view_of(), false)

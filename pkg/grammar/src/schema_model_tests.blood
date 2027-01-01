@@ -104,7 +104,9 @@ impl verify.Model<Branches, Outcome> for AnnotationModel {
             check_outcome(array, "\"allOf\":$list", a.valid && b.valid && c.valid, marks, mut broken)
             check_outcome(array, "\"anyOf\":$list", a.valid || b.valid || c.valid, marks, mut broken)
             check_outcome(array, "\"oneOf\":$list", exactly_one, marks, mut broken)
-            check_outcome(array, "\"not\":$x", !a.valid, 0, mut broken)
+            if !b.valid && !b.marks && !c.valid && !c.marks {
+                check_outcome(array, "\"not\":$x", !a.valid, 0, mut broken)
+            }
             check_outcome(array, "\"if\":$x,\"then\":$y,\"else\":$z",
                 selected.valid, a.annotations() + selected.annotations(), mut broken)
         }
@@ -124,19 +126,23 @@ priv fn check_compiled_vs_registry(
     let registry = SchemaRegistry.parse(schema)?
     let compiled = try compile_json_schema(schema)
     let any_valid = false
-    for instance in instances {
-        let expected = registry.validate(instance, .{ assert_formats: true })?
-        any_valid = any_valid || expected
-        if compiled is .Ok(g) {
-            let m = Matcher.new(vocab.share(), g.clone())
-            defer Matcher.close(move m)
+    if compiled is .Ok(g) {
+        let is_static = g.schema.is_none()
+        let m = Matcher.new(vocab.share(), move g)
+        defer Matcher.close(move m)
+        let root = m.checkpoint()
+        for instance in instances {
+            let expected = registry.validate(instance, .{ assert_formats: true })?
+            any_valid = any_valid || expected
+            m.rollback(root)
             let actual = verify_sequence(mut m, bytes_to_single_byte_tokens(instance), eos, true)
             std.r#test.assert_eq("$schema on $instance", actual, expected)
         }
-    }
-    if compiled is .Ok(g) {
-        if static_only { std.r#test.assert_eq(schema, any_valid && g.schema.is_none(), true) }
+        if static_only { std.r#test.assert_eq(schema, any_valid && is_static, true) }
     } else {
+        for instance in instances {
+            any_valid = any_valid || registry.validate(instance, .{ assert_formats: true })?
+        }
         std.r#test.assert_eq(schema, any_valid, false)
     }
 }

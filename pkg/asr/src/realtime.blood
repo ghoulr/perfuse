@@ -74,18 +74,22 @@ priv fn LiveAudio.resample(mut a: LiveAudio, bytes: u64) {
     a.input.consume(off)
 }
 
-/// Retain the whole utterance for commit, optionally returning just the new frames.
-pub fn LiveAudio.preview(mut a: LiveAudio, mode: PreviewMode = .Snapshot) -> Option<std.bytes.Bytes> {
-    // Schedule from the last snapshot, independent of network and inference timing.
-    let previous_ms = a.pcm.len() / 32
-    // Align subsequent wakes to the encoder, even for e.g. 100 ms network packets.
-    let interval_ms = if mode is .Incremental { first_ms, step_ms } {
+priv fn preview_interval_ms(previous_ms: u64, mode: PreviewMode) -> u64 {
+    if mode is .Incremental { first_ms, step_ms } {
         if previous_ms < first_ms { first_ms - previous_ms } else { step_ms - (previous_ms - first_ms) % step_ms }
     } else if previous_ms == 0 { 3000u64 }
         else if previous_ms < 15000 { 500u64 }
         else if previous_ms < 30000 { 1000u64 }
         else if previous_ms < 60000 { 2000u64 }
         else { 3000u64 }
+}
+
+/// Retain the whole utterance for commit, optionally returning just the new frames.
+pub fn LiveAudio.preview(mut a: LiveAudio, mode: PreviewMode = .Snapshot) -> Option<std.bytes.Bytes> {
+    // Schedule from the last snapshot, independent of network and inference timing.
+    let previous_ms = a.pcm.len() / 32
+    // Align subsequent wakes to the encoder, even for e.g. 100 ms network packets.
+    let interval_ms = preview_interval_ms(previous_ms, mode)
     if a.input.len() < interval_ms * 48 { return .None }
     a.resample(a.input.len() / 480 * 480)
     let start = if mode is .Incremental { .. } { previous_ms * 32 } else { 0u64 }

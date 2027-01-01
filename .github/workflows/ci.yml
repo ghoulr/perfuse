@@ -67,16 +67,14 @@ jobs:
       - name: Check workspace
         run: |
           blood pkg fetch
-          blood check
-          blood lint
+          blood --frozen check
+          blood --frozen lint
           git diff --exit-code -- package.lock
 
       - name: Run tests
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
-        run: |
-          blood --frozen test --tag architecture
-          blood --self-profile --frozen test --skip-tag architecture --slowest 5
+        run: blood --self-profile --frozen test --slowest 5
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
@@ -100,5 +98,5 @@ jobs:
 
       - name: Check Draft 2020-12
         run: |
-          blood build schema_suite.main -o "$RUNNER_TEMP/schema-suite"
+          blood --frozen build schema_suite.main -o "$RUNNER_TEMP/schema-suite"
           "$RUNNER_TEMP/schema-suite" schema-suite/validation/tests/*.json schema-suite/validation/tests/optional/*.json schema-suite/annotations/tests/*.json

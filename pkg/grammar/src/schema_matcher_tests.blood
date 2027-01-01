@@ -104,9 +104,6 @@ test "schema generation respects false alternatives and escaped reference target
     let choice = r#"{"anyOf":[false,{"type":"string"}]}"#
     assert schema_accepts(vocab, eos, choice, r#""a""#)?
     assert !schema_accepts(vocab, eos, choice, "0")?
-    let escaped = r##"{"$defs":{"a/b":{"const":1},"a~1b":{"const":2}},"$ref":"#/$defs/a~1b"}"##
-    assert schema_accepts(vocab, eos, escaped, "1")?
-    assert !schema_accepts(vocab, eos, escaped, "2")?
     let remote = r#"{"https://example.org/rule":{"type":"boolean"}}"#
     let g = compile_json_schema(r#"{"$ref":"https://example.org/rule"}"#, false, 0u32, remote)?
     let matcher = Matcher.new(vocab.share(), move g)

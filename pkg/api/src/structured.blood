@@ -78,17 +78,6 @@ priv fn parse_structured_options_fields(
     build_parsed_structured_options(move tool_choice, move response_format)
 }
 
-priv fn parse_structured_options_raw(
-    cur: std.json.Cursor,
-) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
-    check_deprecated_field(cur.get_field("functions")?, "deprecated 'functions' is not supported; use 'tools'")?
-    check_deprecated_field(cur.get_field("function_call")?, "deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'")?
-    check_parallel_tool_calls(cur.get_field("parallel_tool_calls")?)?
-    let response_format = parse_response_format_value(cur.get_field("response_format")?)?
-    let tool_choice = parse_tool_choice_cursor(cur.get_field("tool_choice")?)?
-    build_parsed_structured_options(move tool_choice, move response_format)
-}
-
 priv fn validate_structured_options_for_tools(
     parsed: ParsedStructuredOptions,
     tools: [ToolSchema],
@@ -120,16 +109,6 @@ priv fn validate_structured_options_for_tools(
             msg: "cannot combine forced 'tool_choice' with structured 'response_format'",
         }
     }
-}
-
-/// Parses OpenAI/vLLM `response_format` and `tool_choice` fields and validates their combination.
-pub fn parse_structured_options(
-    cur: std.json.Cursor,
-    tools: [ToolSchema],
-) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
-    let parsed = parse_structured_options_raw(cur)?
-    validate_structured_options_for_tools(parsed, tools)?
-    parsed
 }
 
 priv fn parse_response_format_value(rf_opt: Option<std.json.Cursor>) -> ResponseFormat fails { std.json.Bad, Error } {

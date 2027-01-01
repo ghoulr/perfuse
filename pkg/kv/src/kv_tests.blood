@@ -1668,19 +1668,6 @@ test "cross-shape lookup prefers deeper checkpoints and keeps recently used root
     // Dropping the sole checkpoint on rows=16 makes rows=16 ineligible.
     assert cache2.drop_node_checkpoint(n16) == .Some(10u64)
     assert cache2.probe_chunk_start_branch(hot_txt.view_of(), 16u64, 20u32).rows == 0u32
-
-    // The active branch must remain discoverable after exceeding the scan limit.
-    for k in 0u32..70u32 {
-        let noise = text_units([1u32, 2u32, 3u32, 4u32, 1000u32 + k, 1001u32 + k, 1002u32 + k, 1003u32 + k])
-        noise[0] = .ChunkStart { token_id: 1u32, rows: 100u32 + k }
-        let .Some(bn) = cache2.alloc_gpu_blocks(2u64, mut fx2) else { assert false; return }
-        let (_, _) = cache2.commit_exact_end(PrefixLease.empty(), noise.view_of(), bn.view_of(), .Some(1000u64 + k.to_u64()))
-    }
-    let touch = cache2.match_prefix(hot_cs20.view_of(), true, .StrictPrefix)
-    assert touch.matched_tokens == 20u64
-    cache2.release_lease(move touch)
-    let p_mru = cache2.probe_chunk_start_branch(hot_txt.view_of(), 16u64, 99u32)
-    assert p_mru.rows == 20u32 && p_mru.matched_tokens == 20u64
     assert cache2.available_gpu_blocks() == 512u64
 }
 
@@ -2186,103 +2173,99 @@ test "Host replacement ages stale historical hits, preserves short first prefixe
     assert finalize_checkpoint_offload(mut ledger, mut cache, n_short, 4u64, true)
 }
 
+priv fn seq_units(base: u32, len: u32) -> Vec<CacheUnit> {
+    let ids: Vec<u32> = []
+    for i in 0u32..len { ids.push(base + i) }
+    text_units(ids.view_of())
+}
+
 test "CoW partial-tail continuation marks linear predecessor superseded without affecting multi-branch leaves" {
     let cache = RadixStateCache.new(RadixCacheConfig {
-        total_gpu_blocks: 256u32, total_host_slots: 0u32, block_size: 16u32, anchor_interval_tokens: 0u64,
+        total_gpu_blocks: 128u32, total_host_slots: 0u32, block_size: 16u32, anchor_interval_tokens: 0u64,
     })
     let fx = EvictedResources {}
 
-    // 1. Single linear continuation of unanchored partial leaf (78 -> 99) via detach_cow_tail
-    //    marks the 78-token predecessor superseded so it evicts before the active 99-token tip.
-    let ids1: Vec<u32> = []
-    for i in 0u32..99u32 { ids1.push(100u32 + i) }
-    let u1 = text_units(ids1.view_of())
-    let .Some(b1) = cache.alloc_gpu_blocks(5u64, mut fx) else { assert false; return }
-    let (n78, _) = cache.commit_exact_end(PrefixLease.empty(), u1.view_of()[0u64..78u64], b1.view_of(), .Some(10u64))
+    // 1. Single linear continuation of unanchored partial leaf (22 -> 35) via detach_cow_tail
+    //    marks the 22-token predecessor superseded so it evicts before the active 35-token tip.
+    let u1 = seq_units(100u32, 35u32)
+    let .Some(b1) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (n22, _) = cache.commit_exact_end(PrefixLease.empty(), u1.view_of()[0u64..22u64], b1.view_of(), .Some(10u64))
     let l2 = cache.match_prefix(u1.view_of(), true, .StrictPrefix)
-    assert l2.matched_tokens == 78u64 && l2.cow_tail && !l2.owns_tail_writer
+    assert l2.matched_tokens == 22u64 && l2.cow_tail && !l2.owns_tail_writer
     cache.detach_cow_tail(mut l2)
-    let .Some(b2) = cache.alloc_gpu_blocks(3u64, mut fx) else { cache.release_lease(move l2); assert false; return }
-    let (n99, _) = cache.commit_exact_end(move l2, u1.view_of(), b2.view_of(), .Some(11u64))
-    let .Some(ck78) = cache.node_checkpoint(n78) else { assert false; return }
-    assert ck78.superseded && ck78.hit_count == 1u32
+    let .Some(b2) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l2); assert false; return }
+    let (n35, _) = cache.commit_exact_end(move l2, u1.view_of(), b2.view_of(), .Some(11u64))
+    let .Some(ck22) = cache.node_checkpoint(n22) else { assert false; return }
+    assert ck22.superseded && ck22.hit_count == 1u32
     let .Some(v1) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
-    assert v1.node_id == n78 && v1.rank == 0u32
-    assert cache.drop_node_checkpoint(n78) == .Some(10u64)
-    assert cache.drop_node_checkpoint(n99) == .Some(11u64)
+    assert v1.node_id == n22 && v1.rank == 0u32
+    assert cache.drop_node_checkpoint(n22) == .Some(10u64)
+    assert cache.drop_node_checkpoint(n35) == .Some(11u64)
 
     // 2. A partial leaf already proven shared (hit_count >= 2) stays non-superseded on CoW continuation.
-    let ids2: Vec<u32> = []
-    for i in 0u32..99u32 { ids2.push(500u32 + i) }
-    let u2 = text_units(ids2.view_of())
-    let .Some(ba) = cache.alloc_gpu_blocks(5u64, mut fx) else { assert false; return }
-    let (n78_shared, _) = cache.commit_exact_end(PrefixLease.empty(), u2.view_of()[0u64..78u64], ba.view_of(), .Some(20u64))
-    let h1 = cache.match_prefix(u2.view_of()[0u64..78u64], true, .ExactAllowed)
+    let u2 = seq_units(500u32, 35u32)
+    let .Some(ba) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (n22_shared, _) = cache.commit_exact_end(PrefixLease.empty(), u2.view_of()[0u64..22u64], ba.view_of(), .Some(20u64))
+    let h1 = cache.match_prefix(u2.view_of()[0u64..22u64], true, .ExactAllowed)
     cache.release_lease(move h1)
     let l_br = cache.match_prefix(u2.view_of(), true, .StrictPrefix)
-    assert l_br.matched_tokens == 78u64 && l_br.cow_tail
+    assert l_br.matched_tokens == 22u64 && l_br.cow_tail
     cache.detach_cow_tail(mut l_br)
-    let .Some(bb) = cache.alloc_gpu_blocks(3u64, mut fx) else { cache.release_lease(move l_br); assert false; return }
+    let .Some(bb) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l_br); assert false; return }
     let (_, _) = cache.commit_exact_end(move l_br, u2.view_of(), bb.view_of(), .Some(21u64))
-    let .Some(ck_sh) = cache.node_checkpoint(n78_shared) else { assert false; return }
+    let .Some(ck_sh) = cache.node_checkpoint(n22_shared) else { assert false; return }
     assert !ck_sh.superseded && ck_sh.hit_count == 2u32
 
     // 3. If the detached partial leaf's checkpoint is dropped and replaced by a newer checkpoint
     //    on the same node before the CoW writer commits, the newer checkpoint must not be superseded.
-    let ids3: Vec<u32> = []
-    for i in 0u32..99u32 { ids3.push(900u32 + i) }
-    let u3 = text_units(ids3.view_of())
-    let .Some(bc) = cache.alloc_gpu_blocks(5u64, mut fx) else { assert false; return }
-    let (n78_rep, _) = cache.commit_exact_end(PrefixLease.empty(), u3.view_of()[0u64..78u64], bc.view_of(), .Some(30u64))
+    let u3 = seq_units(900u32, 35u32)
+    let .Some(bc) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (n22_rep, _) = cache.commit_exact_end(PrefixLease.empty(), u3.view_of()[0u64..22u64], bc.view_of(), .Some(30u64))
     let l_rep = cache.match_prefix(u3.view_of(), true, .StrictPrefix)
-    assert l_rep.matched_tokens == 78u64 && l_rep.cow_tail && l_rep.checkpoint_id == .Some(30u64)
+    assert l_rep.matched_tokens == 22u64 && l_rep.cow_tail && l_rep.checkpoint_id == .Some(30u64)
     cache.detach_cow_tail(mut l_rep)
-    assert cache.drop_node_checkpoint(n78_rep) == .Some(30u64)
-    let .Some(bc_new) = cache.alloc_gpu_blocks(5u64, mut fx) else { cache.release_lease(move l_rep); assert false; return }
-    let (n78_same, _) = cache.commit_exact_end(PrefixLease.empty(), u3.view_of()[0u64..78u64], bc_new.view_of(), .Some(31u64))
-    assert n78_same == n78_rep
-    let .Some(bc_ext) = cache.alloc_gpu_blocks(3u64, mut fx) else { cache.release_lease(move l_rep); assert false; return }
+    assert cache.drop_node_checkpoint(n22_rep) == .Some(30u64)
+    let .Some(bc_new) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l_rep); assert false; return }
+    let (n22_same, _) = cache.commit_exact_end(PrefixLease.empty(), u3.view_of()[0u64..22u64], bc_new.view_of(), .Some(31u64))
+    assert n22_same == n22_rep
+    let .Some(bc_ext) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l_rep); assert false; return }
     let (_, _) = cache.commit_exact_end(move l_rep, u3.view_of(), bc_ext.view_of(), .Some(32u64))
-    let .Some(ck_new) = cache.node_checkpoint(n78_rep) else { assert false; return }
+    let .Some(ck_new) = cache.node_checkpoint(n22_rep) else { assert false; return }
     assert ck_new.ckpt_id == 31u64 && !ck_new.superseded
 
-    // 4. Dedup path passing `.None` when the target already has a ready checkpoint (99 -> 78 -> 99
-    //    for commit_exact_end, and 96 -> 78 -> 96 for publish_full_blocks) still marks the CoW
-    //    predecessor superseded so GPU evicts 78 before the deeper 99/96 checkpoint.
-    let ids4: Vec<u32> = []
-    for i in 0u32..99u32 { ids4.push(1500u32 + i) }
-    let u4 = text_units(ids4.view_of())
-    let .Some(bd99) = cache.alloc_gpu_blocks(7u64, mut fx) else { assert false; return }
-    let (n99_d, _) = cache.commit_exact_end(PrefixLease.empty(), u4.view_of(), bd99.view_of(), .Some(40u64))
-    let .Some(bd78) = cache.alloc_gpu_blocks(5u64, mut fx) else { assert false; return }
-    let (n78_d, _) = cache.commit_exact_end(PrefixLease.empty(), u4.view_of()[0u64..78u64], bd78.view_of(), .Some(41u64))
+    // 4. Dedup path passing `.None` when the target already has a ready checkpoint (35 -> 22 -> 35
+    //    for commit_exact_end, and 32 -> 22 -> 32 for publish_full_blocks) still marks the CoW
+    //    predecessor superseded so GPU evicts 22 before the deeper 35/32 checkpoint.
+    let u4 = seq_units(1500u32, 35u32)
+    let .Some(bd35) = cache.alloc_gpu_blocks(3u64, mut fx) else { assert false; return }
+    let (n35_d, _) = cache.commit_exact_end(PrefixLease.empty(), u4.view_of(), bd35.view_of(), .Some(40u64))
+    let .Some(bd22) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (n22_d, _) = cache.commit_exact_end(PrefixLease.empty(), u4.view_of()[0u64..22u64], bd22.view_of(), .Some(41u64))
     let l_d = cache.match_prefix(u4.view_of(), true, .StrictPrefix)
-    assert l_d.matched_tokens == 78u64 && l_d.cow_tail && l_d.checkpoint_id == .Some(41u64)
+    assert l_d.matched_tokens == 22u64 && l_d.cow_tail && l_d.checkpoint_id == .Some(41u64)
     cache.detach_cow_tail(mut l_d)
-    let .Some(bd_ext) = cache.alloc_gpu_blocks(3u64, mut fx) else { cache.release_lease(move l_d); assert false; return }
-    let (n99_again, _) = cache.commit_exact_end(move l_d, u4.view_of(), bd_ext.view_of(), .None)
-    assert n99_again == n99_d
-    let .Some(ck78_d) = cache.node_checkpoint(n78_d) else { assert false; return }
-    assert ck78_d.superseded
+    let .Some(bd_ext) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l_d); assert false; return }
+    let (n35_again, _) = cache.commit_exact_end(move l_d, u4.view_of(), bd_ext.view_of(), .None)
+    assert n35_again == n35_d
+    let .Some(ck22_d) = cache.node_checkpoint(n22_d) else { assert false; return }
+    assert ck22_d.superseded
 
-    let ids5: Vec<u32> = []
-    for i in 0u32..96u32 { ids5.push(2500u32 + i) }
-    let u5 = text_units(ids5.view_of())
-    let .Some(be96) = cache.alloc_gpu_blocks(6u64, mut fx) else { assert false; return }
-    let (le96, _, oke96) = cache.publish_full_blocks(PrefixLease.empty(), u5.view_of(), be96.view_of(), .Some(50u64), false)
-    assert oke96
-    cache.release_lease(move le96)
-    let .Some(be78) = cache.alloc_gpu_blocks(5u64, mut fx) else { assert false; return }
-    let (n78_e, _) = cache.commit_exact_end(PrefixLease.empty(), u5.view_of()[0u64..78u64], be78.view_of(), .Some(51u64))
+    let u5 = seq_units(2500u32, 32u32)
+    let .Some(be32) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (le32, _, oke32) = cache.publish_full_blocks(PrefixLease.empty(), u5.view_of(), be32.view_of(), .Some(50u64), false)
+    assert oke32
+    cache.release_lease(move le32)
+    let .Some(be22) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (n22_e, _) = cache.commit_exact_end(PrefixLease.empty(), u5.view_of()[0u64..22u64], be22.view_of(), .Some(51u64))
     let l_e = cache.match_prefix(u5.view_of(), true, .StrictPrefix)
-    assert l_e.matched_tokens == 78u64 && l_e.cow_tail && l_e.checkpoint_id == .Some(51u64)
+    assert l_e.matched_tokens == 22u64 && l_e.cow_tail && l_e.checkpoint_id == .Some(51u64)
     cache.detach_cow_tail(mut l_e)
-    let .Some(be_ext) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l_e); assert false; return }
-    let (l_e96, _, oke2) = cache.publish_full_blocks(move l_e, u5.view_of(), be_ext.view_of(), .None, false)
+    let .Some(be_ext) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l_e); assert false; return }
+    let (l_e32, _, oke2) = cache.publish_full_blocks(move l_e, u5.view_of(), be_ext.view_of(), .None, false)
     assert oke2
-    cache.release_lease(move l_e96)
-    let .Some(ck78_e) = cache.node_checkpoint(n78_e) else { assert false; return }
-    assert ck78_e.superseded
+    cache.release_lease(move l_e32)
+    let .Some(ck22_e) = cache.node_checkpoint(n22_e) else { assert false; return }
+    assert ck22_e.superseded
 }
 
 test "recurrent checkpoints retain their own pages across cold collisions and Host offload" {

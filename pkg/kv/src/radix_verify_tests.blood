@@ -187,13 +187,14 @@ test "deep chain reclamation via invalidate, deferred offload completion, and le
     assert c1.node_count() == 0u64 && c1.drain_deferred_evictions().freed_gpu_blocks.is_empty() && check_idle_invariants(c1).is_none()
 
     for ok in [true, false] {
-        let (c2, _, r2, leaf2) = build_deep_chain(depth, 0u32, 4u32)
+        let d2 = if ok { depth } else { 256u64 }
+        let (c2, _, r2, leaf2) = build_deep_chain(d2, 0u32, 4u32)
         let fx2 = EvictedResources {}
         assert c2.plan_gpu_offloads(1u64, mut fx2).len() == 1u64
         c2.invalidate_host_subtree(r2, mut fx2)
-        assert c2.node_count() == depth && c2.complete_kv_offload(leaf2, ok, 99u64).is_some()
+        assert c2.node_count() == d2 && c2.complete_kv_offload(leaf2, ok, 99u64).is_some()
         let def2 = c2.drain_deferred_evictions()
-        assert def2.freed_gpu_blocks.len() == depth && def2.dropped_checkpoints == [1u64] && c2.node_count() == 0u64
+        assert def2.freed_gpu_blocks.len() == d2 && def2.dropped_checkpoints == [1u64] && c2.node_count() == 0u64
         assert check_idle_invariants(c2).is_none()
     }
 
