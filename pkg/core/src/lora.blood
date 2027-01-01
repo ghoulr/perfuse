@@ -1,0 +1,277 @@
+namespace core
+
+priv const LORA_PREFIX: str = "base_model.model."
+priv const LORA_A_SUFFIX: str = ".lora_A.weight"
+priv const LORA_B_SUFFIX: str = ".lora_B.weight"
+
+@derive(Copy)
+priv struct LoraAdapterConfig {
+    rank: u32
+    scale: f32
+}
+
+priv fn read_lora_json(path: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read $path" }
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid UTF-8 in $path" }
+    }
+}
+
+priv fn parse_lora_rank(cur: std.json.Cursor, path: str) -> u32 fails { std.json.Bad, EngineError } {
+    let raw = cur.raw()?
+    if raw.is_empty() {
+        fail EngineError.InvalidConfig { msg: "invalid LoRA rank r in $path" }
+    }
+    for i in 0u64..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            fail EngineError.InvalidConfig { msg: "LoRA rank r must be a positive integer in $path" }
+        }
+    }
+    let r = cur.as_u64()?
+    if r == 0u64 || r > 2147483647u64 {
+        fail EngineError.InvalidConfig { msg: "invalid LoRA rank r ($r) in $path" }
+    }
+    r.to_u32()
+}
+
+priv fn require_false_or_null(cur: std.json.Cursor, key: str, path: str) fails { std.json.Bad, EngineError } {
+    if cur.kind()? is .Null { return }
+    if cur.as_bool()? {
+        fail EngineError.InvalidConfig { msg: "unsupported LoRA option $key=true in $path" }
+    }
+}
+
+priv fn require_empty_or_null(cur: std.json.Cursor, key: str, path: str) fails { std.json.Bad, EngineError } {
+    match cur.kind()? {
+        .Null => ()
+        .Object => {
+            let obj = cur
+            if obj.next_field()?.is_some() {
+                fail EngineError.InvalidConfig { msg: "unsupported non-empty LoRA option $key in $path" }
+            }
+        }
+        .Array => {
+            let arr = cur
+            if arr.next_elem()?.is_some() {
+                fail EngineError.InvalidConfig { msg: "unsupported non-empty LoRA option $key in $path" }
+            }
+        }
+        _ => fail EngineError.InvalidConfig { msg: "unsupported LoRA option $key in $path" }
+    }
+}
+
+priv fn check_init_lora_weights(cur: std.json.Cursor, path: str) fails { std.json.Bad, EngineError } {
+    match cur.kind()? {
+        .Null | .Bool => ()
+        .Str => {
+            let v = cur.as_str()?
+            let lower = std.text.ascii_lower_str(v)
+            if lower == "pissa" || lower.starts_with("pissa_") ||
+                lower == "olora" || lower == "corda" || lower == "loftq" {
+                fail EngineError.InvalidConfig {
+                    msg: "unsupported init_lora_weights '$v' in $path (modifies base weights)"
+                }
+            }
+        }
+        _ => fail EngineError.InvalidConfig { msg: "invalid init_lora_weights in $path" }
+    }
+}
+
+priv fn parse_adapter_config(text: str, path: str) -> LoraAdapterConfig fails { EngineError } {
+    let root = std.json.Cursor.new(text)
+    try {
+        if !(root.kind()? is .Object) {
+            fail EngineError.InvalidConfig { msg: "adapter_config.json must be a JSON object: $path" }
+        }
+        let end = root
+        end.skip_value()?
+        if !end.at_end() {
+            fail EngineError.InvalidConfig { msg: "trailing content in adapter_config.json: $path" }
+        }
+
+        let seen: Set<str> = Set.new()
+        let has_peft_type = false
+        let rank: Option<u32> = .None
+        let alpha: Option<f64> = .None
+        let obj = root
+        while obj.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !seen.insert(key.clone()) {
+                fail EngineError.InvalidConfig { msg: "duplicate key '$key' in $path" }
+            }
+            match key {
+                "peft_type" => {
+                    let pt = field.value.as_str()?
+                    if pt != "LORA" {
+                        fail EngineError.InvalidConfig {
+                            msg: "unsupported peft_type '$pt' in $path (expected LORA)"
+                        }
+                    }
+                    has_peft_type = true
+                }
+                "r" => rank = .Some(parse_lora_rank(field.value, path)?)
+                "lora_alpha" => {
+                    let a = field.value.as_f64()?
+                    if !std.f64.is_finite(a) || a <= 0.0 {
+                        fail EngineError.InvalidConfig { msg: "invalid lora_alpha in $path" }
+                    }
+                    alpha = .Some(a)
+                }
+                "bias" => {
+                    if !(field.value.kind()? is .Null) {
+                        let b = field.value.as_str()?
+                        if b != "none" {
+                            fail EngineError.InvalidConfig {
+                                msg: "unsupported LoRA bias '$b' in $path (expected none)"
+                            }
+                        }
+                    }
+                }
+                "init_lora_weights" => check_init_lora_weights(field.value, path)?
+                "use_dora" | "use_rslora" | "use_qalora" | "use_bdlora" |
+                "fan_in_fan_out" | "lora_bias" | "ensure_weight_tying" => {
+                    require_false_or_null(field.value, key, path)?
+                }
+                "rank_pattern" | "alpha_pattern" | "modules_to_save" | "target_parameters" |
+                "trainable_token_indices" | "layer_replication" | "alora_invocation_tokens" |
+                "megatron_config" | "loftq_config" | "arrow_config" | "astra_config" |
+                "corda_config" | "kasa_config" | "lora_ga_config" | "monteclora_config" |
+                "velora_config" => {
+                    require_empty_or_null(field.value, key, path)?
+                }
+                _ => ()
+            }
+        }
+        if !has_peft_type {
+            fail EngineError.InvalidConfig { msg: "missing peft_type in $path" }
+        }
+        let .Some(r) = rank else {
+            fail EngineError.InvalidConfig { msg: "missing LoRA rank r in $path" }
+        }
+        let .Some(a) = alpha else {
+            fail EngineError.InvalidConfig { msg: "missing lora_alpha in $path" }
+        }
+        let scale = (a / r.to_f64()).to_f32()
+        if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+            fail EngineError.InvalidConfig { msg: "invalid LoRA scale (lora_alpha / r) in $path" }
+        }
+        LoraAdapterConfig { rank: r, scale }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed adapter_config.json: $path" }
+        _ => ?
+    }
+}
+
+priv fn strip_lora_prefix(raw: str) -> str {
+    if raw.starts_with(LORA_PREFIX) {
+        raw[LORA_PREFIX.len()..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn parse_lora_dim(dim: i64, name: str) -> u32 fails { EngineError } {
+    if dim <= 0i64 || dim > 2147483647i64 {
+        fail EngineError.InvalidWeights { msg: "invalid LoRA tensor dimension ($dim) for $name" }
+    }
+    dim.to_u32()
+}
+
+priv fn validate_lora_tensors(tensors: [TensorEntry], rank: u32, path: str) fails { EngineError } {
+    if tensors.is_empty() {
+        fail EngineError.InvalidWeights { msg: "empty LoRA weights file: $path" }
+    }
+    let seen_names: Set<str> = Set.new()
+    for entry in tensors {
+        let name = strip_lora_prefix(entry.name)
+        let is_a = name.ends_with(LORA_A_SUFFIX) && name.len() > LORA_A_SUFFIX.len()
+        let is_b = name.ends_with(LORA_B_SUFFIX) && name.len() > LORA_B_SUFFIX.len()
+        if !is_a && !is_b {
+            fail EngineError.InvalidWeights {
+                msg: "unsupported LoRA tensor (expected .lora_A.weight or .lora_B.weight): ${entry.name}"
+            }
+        }
+        if !seen_names.insert(name.clone()) {
+            fail EngineError.InvalidWeights { msg: "duplicate LoRA tensor name: $name" }
+        }
+        if entry.shape.len() != 2u64 {
+            fail EngineError.InvalidWeights { msg: "LoRA tensor must be 2D: ${entry.name}" }
+        }
+        let rows = parse_lora_dim(entry.shape[0], entry.name)?
+        let cols = parse_lora_dim(entry.shape[1], entry.name)?
+        if is_a && rows != rank {
+            fail EngineError.InvalidWeights {
+                msg: "LoRA A rank mismatch for $name: expected $rank, got $rows"
+            }
+        }
+        if is_b && cols != rank {
+            fail EngineError.InvalidWeights {
+                msg: "LoRA B rank mismatch for $name: expected $rank, got $cols"
+            }
+        }
+        if entry.dtype != .F32 && entry.dtype != .Bf16 && entry.dtype != .F16 {
+            fail EngineError.InvalidWeights { msg: "unsupported LoRA dtype ${entry.dtype} for ${entry.name}" }
+        }
+    }
+}
+
+pub fn validate_lora_modules(modules: [LoraModule]) fails { EngineError } {
+    if modules.len() >= std.u32.MAX.to_u64() {
+        fail EngineError.InvalidConfig { msg: "too many LoRA modules" }
+    }
+    let seen_adapters: Set<str> = Set.new()
+    let index = 0u64
+    for module in modules {
+        if module.name.trim().is_empty() {
+            fail EngineError.InvalidConfig { msg: "empty LoRA module name at index $index" }
+        }
+        if !seen_adapters.insert(module.name.clone()) {
+            fail EngineError.InvalidConfig { msg: "duplicate LoRA module name: ${module.name}" }
+        }
+        if module.path.trim().is_empty() {
+            fail EngineError.InvalidConfig { msg: "empty path for LoRA module '${module.name}'" }
+        }
+        index += 1u64
+    }
+}
+
+priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
+    let config_path = std.path.join(dir, "adapter_config.json")
+    let cfg = parse_adapter_config(read_lora_json(config_path)?, config_path)?
+
+    let weights_path = std.path.join(dir, "adapter_model.safetensors")
+    let file = SafetensorsFile.open(weights_path)?
+    defer SafetensorsFile.close(move file)
+    validate_lora_tensors(file.tensors.view_of(), cfg.rank, weights_path)?
+
+    for entry in file.tensors {
+        let name = strip_lora_prefix(entry.name)
+        let rows = entry.shape[0].to_u32()
+        let cols = entry.shape[1].to_u32()
+        QwenLoader.load_lora(handle, adapter_id, name, file.tensor_bytes(entry), rows, cols, entry.dtype, cfg.scale)?
+    }
+}
+
+priv fn load_lora_modules(handle: u64, meta: ModelMeta) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
+    if meta.lora_modules.is_empty() { return }
+    let index = 0u64
+    for module in meta.lora_modules {
+        load_lora_dir(handle, (index + 1u64).to_u32(), module.path)?
+        index += 1u64
+    }
+}
+
+pub fn ModelMeta.validate_lora(meta: ModelMeta, request: LoadRequest) fails { EngineError } {
+    if meta.lora_modules.is_empty() { return }
+    validate_lora_modules(meta.lora_modules.view_of())?
+    if meta.vision.is_none() || meta.qwen4.is_some() ||
+        !(parse_quantization_config(meta.quantization_config)? is .None) ||
+        request.prefill != .Native || request.offload != .Fixed(0u32) {
+        fail EngineError.InvalidConfig { msg: "--lora-modules requires unquantized Qwen3-VL (BF16 or --fp8) with no offload" }
+    }
+    if request.draft_model == "mtp" || request.draft_model == "ngram" {
+        fail EngineError.InvalidConfig { msg: "--lora-modules conflicts with --mtp and --draft-model ngram" }
+    }
+}

@@ -16,6 +16,7 @@ constexpr int partials_per_head = nodes*16;
 struct Tree {
     // Pending verified outputs may span several trees.
     int pending, slots[chain];
+    int last_slot, drafted;
     int period; // Zero unless the previous proposal was a copy.
     uint32_t tokens[chain];
     int parent[nodes];
@@ -41,7 +42,10 @@ __global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadat
                       uint32_t* short_copy, uint32_t* long_copy, const uint32_t* relay,
                       uint32_t* history, int batch, bool learned) {
     int lane = threadIdx.x;
-    if (lane < batch) history[real.slots[lane]] = relay[lane];
+    if (lane < batch) {
+        history[real.slots[lane]] = relay[lane];
+        tree[lane].drafted = 0;
+    }
     if (batch > 1) {
         int verify = __syncthreads_or(lane < batch && !tree[lane].pending);
         if (!lane) cudaGraphSetConditional(handle, verify);
@@ -92,7 +96,7 @@ __global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadat
 // A long continuation has no branches. Reuse ordinary causal prefill
 // over a private page table, copying just the unfinished prefix page.
 __global__ void prepare_chain(StepMetadata real, StepMetadata check, int scratch, int max_pos,
-                              uint4* const* caches, int heads) {
+                              const dense_kv::Plane* caches, int heads) {
     int lane = threadIdx.x;
     int past = int(real.contexts[0])-1, pages = past/16, tail = past%16;
     if (!blockIdx.x) {
@@ -110,13 +114,7 @@ __global__ void prepare_chain(StepMetadata real, StepMetadata check, int scratch
         for (int i = lane; i < pages; i += blockDim.x) check.tables[i] = real.tables[i];
         if (lane < chain_pages) check.tables[pages+lane] = scratch/16+lane;
     }
-    if (!tail) return;
-    auto* cache = caches[blockIdx.x];
-    size_t src = size_t(real.tables[pages])*heads*256, dst = size_t(scratch/16)*heads*256;
-    for (int i = lane; i < heads*tail*16; i += blockDim.x) {
-        int idx = i/(tail*16)*256 + i%(tail*16);
-        cache[dst+idx] = cache[src+idx];
-    }
+    if (tail) caches[blockIdx.x].copy(real.tables[pages] * 16, scratch, heads, tail);
 }
 
 __global__ void accept_chain(Tree* tree, StepMetadata check, const uint32_t* verified,
@@ -127,7 +125,10 @@ __global__ void accept_chain(Tree* tree, StepMetadata check, const uint32_t* ver
     __syncthreads();
     if (i+1 < chain && check.tokens[i+1] != verified[i]) atomicMin(&stop, i+1);
     __syncthreads();
-    if (!i) tree->count = tree->pending = stop;
+    if (!i) {
+        tree->count = tree->pending = stop;
+        tree->drafted = chain - 1;
+    }
     if (i < stop) {
         tree->slots[i] = check.slots[i];
         tree->tokens[i] = tree->result[i] = verified[i];
@@ -199,25 +200,26 @@ __global__ void accept(Tree* trees, StepMetadata check, const uint32_t* verified
         i = child;
     }
     tree->count = count;
+    tree->drafted = count ? width - 1 : 0;
 }
 
-__global__ void commit(const Tree* trees, uint4* const* caches, const int32_t* slots, int heads) {
+__global__ void commit(const Tree* trees, const dense_kv::Plane* caches, const int32_t* slots, int heads) {
     const auto* tree = trees+blockIdx.y;
     if (!tree->pending) return;
     int front = gridDim.y == 1 ? tree->count-tree->pending : 0;
-    int dst = slots[blockIdx.y], source = tree->slots[front];
-    auto* cache = caches[blockIdx.x];
-    for (int i = threadIdx.x; i < heads*16; i += blockDim.x) {
-        size_t src = (size_t(source/16)*heads + i/16)*16 + source%16;
-        size_t pos = (size_t(dst/16)*heads + i/16)*16 + dst%16;
-        cache[pos*16+i%16] = cache[src*16+i%16];
-    }
+    caches[blockIdx.x].copy(tree->slots[front], slots[blockIdx.y], heads, 1);
 }
 
 __global__ void advance(Tree* trees, uint32_t* relay) {
     auto* tree = trees+blockIdx.x;
+    // Report each verification once, even when its outputs span multiple steps.
+    // Use the unused verification rows in the existing sample transfer.
+    static_assert(sample_rows >= 3 * max_batch);
+    relay[gridDim.x + blockIdx.x] = tree->drafted;
+    relay[2 * gridDim.x + blockIdx.x] = tree->drafted ? tree->count - 1 : 0;
     if (!tree->pending) return;
     int front = gridDim.x == 1 ? tree->count-tree->pending : 0;
+    tree->last_slot = tree->slots[front];
     relay[blockIdx.x] = tree->tokens[front];
     --tree->pending;
     if (gridDim.x == 1) return;
@@ -232,17 +234,14 @@ struct Decoder {
     int active = 0;
     struct Owner {
         uint64_t id;
-        uint32_t context, position;
+        uint32_t context, position, adapter;
     } owners[max_batch];
 
-    void init(int pages, const std::vector<DeviceBuf>& k, const std::vector<DeviceBuf>& v) {
+    void init(int pages, const std::vector<dense_kv::Plane>& buffers) {
         tree.ensure(max_batch*sizeof(Tree));
         paths.ensure(max_rows*sizeof(attention::TreePath));
         metadata.ensure(StepMetadata::bytes(sample_rows, sample_rows, max_batch, pages+chain_pages));
-        std::vector<void*> buffers;
-        for (const auto& buf : k) buffers.push_back(buf.ptr);
-        for (const auto& buf : v) buffers.push_back(buf.ptr);
-        caches.ensure(buffers.size()*sizeof(void*));
+        caches.ensure(buffers.size()*sizeof(dense_kv::Plane));
         check_cuda(cudaMemcpy(caches.ptr, buffers.data(), caches.bytes, cudaMemcpyHostToDevice), "cache pointers");
     }
 };

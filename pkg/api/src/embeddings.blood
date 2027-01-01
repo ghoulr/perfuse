@@ -1,0 +1,502 @@
+namespace api
+
+pub const DEFAULT_EMBEDDING_DIMENSIONS: u32 = 2048u32
+pub const ALT_EMBEDDING_DIMENSIONS: u32 = 512u32
+pub const MAX_EMBEDDING_BATCH_SIZE: u64 = 2048u64
+pub const DEFAULT_EMBEDDING_SYSTEM: str = "Represent the user's input."
+
+/// Validates that `meta` is an unquantized Qwen3-VL BF16 model supported by `--runner pooling`.
+pub fn validate_pooling_model(meta: core.ModelMeta) fails { core.EngineError } {
+    if meta.vision.is_none() || meta.qwen4.is_some() || meta.config.use_fp8 != 0u8
+        || meta.config.hidden_size != DEFAULT_EMBEDDING_DIMENSIONS
+        || !(core.parse_quantization_config(meta.quantization_config)? is .None) {
+        fail core.EngineError.InvalidConfig { msg: "--runner pooling requires a BF16 Qwen3-VL embedding model with hidden size 2048" }
+    }
+}
+
+pub struct EmbeddingServerOptions {
+    pub image_dir: str = ""
+    pub image_limit: core.ImageLimit = core.ImageLimit.model_default()
+    pub host_any: bool = false
+    pub port: u16 = 8000u16
+    pub model_id: str
+    pub drain_ms: u64 = 5000u64
+}
+
+pub enum EmbeddingInput {
+    Texts { items: Vec<str> }
+    Messages { messages: Vec<tokenizer.PartMessage>, image_urls: Vec<str> }
+}
+
+pub struct EmbeddingRequest {
+    pub model: str
+    pub input: EmbeddingInput
+    pub dimensions: u32
+}
+
+priv struct EmbeddingRequestFields {
+    model: Option<JsonSpan> = .None
+    input: Option<JsonSpan> = .None
+    messages: Option<JsonSpan> = .None
+    dimensions: Option<JsonSpan> = .None
+    encoding_format: Option<JsonSpan> = .None
+}
+
+priv fn scan_embedding_fields(body: [u8]) -> EmbeddingRequestFields fails { std.json.Bad, Error } {
+    let cur = std.json.Cursor.new(body)
+    if !(cur.kind()? is .Object) {
+        cur.skip_value()?
+        if !cur.at_end() {
+            fail Error.BadRequest { msg: "trailing garbage after JSON object" }
+        }
+        fail Error.BadRequest { msg: "invalid JSON in embedding request" }
+    }
+    let fields = EmbeddingRequestFields {}
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let vlen = f.value.raw()?.len()
+        let end = cur.offset()
+        let span = JsonSpan { start: end - vlen, end }
+        match key {
+            "model" => keep_first_span(mut fields.model, span)
+            "input" => keep_first_span(mut fields.input, span)
+            "messages" => keep_first_span(mut fields.messages, span)
+            "dimensions" => keep_first_span(mut fields.dimensions, span)
+            "encoding_format" => keep_first_span(mut fields.encoding_format, span)
+            _ => ()
+        }
+    }
+    if !cur.at_end() {
+        fail Error.BadRequest { msg: "trailing garbage after JSON object" }
+    }
+    fields
+}
+
+priv fn parse_embedding_dimensions(body: [u8], span: Option<JsonSpan>) -> u32 fails { std.json.Bad, Error } {
+    let .Some(c) = opt_non_null_span(body, span)? else {
+        return DEFAULT_EMBEDDING_DIMENSIONS
+    }
+    let d = try {
+        c.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail Error.BadRequest { msg: "'dimensions' must be 512 or 2048" }
+    }
+    if d == ALT_EMBEDDING_DIMENSIONS.to_u64() || d == DEFAULT_EMBEDDING_DIMENSIONS.to_u64() {
+        return d.to_u32()
+    }
+    fail Error.BadRequest { msg: "'dimensions' must be 512 or 2048" }
+}
+
+priv fn parse_embedding_encoding_format(body: [u8], span: Option<JsonSpan>) fails { std.json.Bad, Error } {
+    let .Some(c) = opt_non_null_span(body, span)? else { return }
+    if !(c.kind()? is .Str) || c.as_str()? != "float" {
+        fail Error.BadRequest { msg: "'encoding_format' must be 'float'" }
+    }
+}
+
+priv fn parse_embedding_text_input(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad, Error } {
+    let kind = cur.kind()?
+    if kind is .Str {
+        let s = cur.as_str()?
+        if s.is_empty() {
+            fail Error.BadRequest { msg: "'input' must not be empty" }
+        }
+        return [s]
+    }
+    if kind is .Array {
+        let items: Vec<str> = []
+        let arr = cur
+        while arr.next_elem()? is .Some(elem) {
+            if items.len() == MAX_EMBEDDING_BATCH_SIZE {
+                fail Error.BadRequest { msg: "'input' accepts at most $MAX_EMBEDDING_BATCH_SIZE items" }
+            }
+            if !(elem.kind()? is .Str) {
+                fail Error.BadRequest { msg: "'input' array elements must be non-empty strings" }
+            }
+            let s = elem.as_str()?
+            if s.is_empty() {
+                fail Error.BadRequest { msg: "'input' must not contain empty strings" }
+            }
+            items.push(s)
+        }
+        if items.is_empty() {
+            fail Error.BadRequest { msg: "'input' must be a non-empty string or non-empty array of strings" }
+        }
+        return items
+    }
+    fail Error.BadRequest { msg: "'input' must be a non-empty string or non-empty array of strings" }
+}
+
+priv fn parse_embedding_messages(cur: std.json.Cursor) -> (Vec<tokenizer.PartMessage>, Vec<str>) fails { std.json.Bad, Error } {
+    let parsed = parse_chat_messages(cur)?
+    if parsed.has_tool_history {
+        fail Error.BadRequest { msg: "embeddings do not support tool messages or tool_calls" }
+    }
+    let has_non_system_content = false
+    for msg in mut parsed.part_messages {
+        if msg.role == "developer" {
+            msg.role = "system"
+        }
+        if msg.role != "system" && !msg.parts.is_empty() {
+            has_non_system_content = true
+        }
+    }
+    if !has_non_system_content {
+        fail Error.BadRequest { msg: "'messages' must contain non-empty text or image content" }
+    }
+    (move parsed.part_messages, move parsed.image_urls)
+}
+
+pub fn parse_embedding_request(body: [u8]) -> EmbeddingRequest fails { Error } {
+    try {
+        let fields = scan_embedding_fields(body)?
+        let model = parse_model_field(body, fields.model)?
+        let dimensions = parse_embedding_dimensions(body, fields.dimensions)?
+        parse_embedding_encoding_format(body, fields.encoding_format)?
+
+        let input_cur = opt_non_null_span(body, fields.input)?
+        let msgs_cur = opt_non_null_span(body, fields.messages)?
+        if input_cur.is_some() && msgs_cur.is_some() {
+            fail Error.BadRequest { msg: "cannot specify both 'input' and 'messages'" }
+        }
+        let input = if input_cur is .Some(ic) {
+            EmbeddingInput.Texts { items: parse_embedding_text_input(ic)? }
+        } else if msgs_cur is .Some(mc) {
+            let (messages, image_urls) = parse_embedding_messages(mc)?
+            EmbeddingInput.Messages { messages, image_urls }
+        } else {
+            fail Error.BadRequest { msg: "missing required 'input' or 'messages'" }
+        }
+        EmbeddingRequest { model, input, dimensions }
+    } catch {
+        std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in embedding request" }
+        _ => ?
+    }
+}
+
+priv struct PreparedEmbeddingItem {
+    ids: Vec<u32>
+    images: Vec<core.Image>
+}
+
+priv fn default_system_message() -> tokenizer.PartMessage {
+    tokenizer.PartMessage {
+        role: "system",
+        parts: [tokenizer.ContentPart.Text { text: DEFAULT_EMBEDDING_SYSTEM }],
+    }
+}
+
+priv fn with_default_embedding_system(move messages: Vec<tokenizer.PartMessage>) -> Vec<tokenizer.PartMessage> {
+    if !messages.is_empty() && messages[0].role == "system" {
+        return move messages
+    }
+    let out: Vec<tokenizer.PartMessage> = Vec.with_capacity(messages.len() + 1u64)
+    out.push(default_system_message())
+    for m in move messages {
+        out.push(move m)
+    }
+    out
+}
+
+priv fn encode_embedding_messages(
+    messages: [tokenizer.PartMessage],
+    image_urls: [str],
+    image_dir: str,
+    image_input: Option<ImageInput>,
+    max_seq_len: u32,
+) -> PreparedEmbeddingItem needs { std.sys.Fs, tokenizer.Encoding } fails { Error } {
+    let encoded = tokenizer.format_qwen3(messages, .{ enable_thinking: false, vl: true })
+    let ids = move encoded.token_ids
+    // The embedding tokenizer appends this pooling token after the chat template.
+    tokenizer.Encoding.append("<|endoftext|>", true, mut ids)
+    let hints = move encoded.prefix_hints
+    let breakpoints = move encoded.breakpoints
+    let images: Vec<core.Image> = if image_urls.is_empty() { [] } else {
+        try {
+            prepare_images(image_urls, image_dir, image_input, mut ids, mut hints, mut breakpoints, max_seq_len)?
+        } catch {
+            e => fail Error.BadRequest { msg: "$e" }
+        }
+    }
+    validate_prompt_ids(ids.view_of(), max_seq_len)?
+    PreparedEmbeddingItem { ids, images }
+}
+
+priv fn prepare_embedding_items(
+    move req: EmbeddingRequest,
+    image_dir: str,
+    image_input: Option<ImageInput>,
+    max_seq_len: u32,
+) -> Vec<PreparedEmbeddingItem> needs { std.sys.Fs, tokenizer.Encoding } fails { Error } {
+    match move req.input {
+        .Texts { items } => {
+            let out: Vec<PreparedEmbeddingItem> = Vec.with_capacity(items.len())
+            for text in move items {
+                let msgs: Vec<tokenizer.PartMessage> = [
+                    default_system_message(),
+                    tokenizer.PartMessage {
+                        role: "user",
+                        parts: [tokenizer.ContentPart.Text { text: move text }],
+                    },
+                ]
+                out.push(encode_embedding_messages(msgs.view_of(), [], image_dir, image_input, max_seq_len)?)
+            }
+            out
+        }
+        .Messages { messages, image_urls } => {
+            let full = with_default_embedding_system(move messages)
+            let item = encode_embedding_messages(full.view_of(), image_urls.view_of(), image_dir, image_input, max_seq_len)?
+            [item]
+        }
+    }
+}
+
+pub fn encode_embeddings_response_json(
+    model_id: str,
+    embeddings: [Vec<f32>],
+    prompt_tokens: u64,
+) -> str fails { Error } {
+    let total_floats = 0u64
+    for vec in embeddings {
+        total_floats += vec.len()
+        for v in vec {
+            if !std.f32.is_finite(v) {
+                fail Error.Internal { msg: "backend returned non-finite embedding value" }
+            }
+        }
+    }
+    let w = std.json.Writer.with_capacity(256u64 + total_floats * 12u64)
+    w.begin_object()
+    w.field_str("object", "list")
+    w.key("data")
+    w.begin_array()
+    for i in 0u64..embeddings.len() {
+        w.begin_object()
+        w.field_str("object", "embedding")
+        w.field_u64("index", i)
+        w.key("embedding")
+        w.begin_array()
+        for v in embeddings[i] {
+            w.f32(v)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("model", model_id)
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("total_tokens", prompt_tokens)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn embedding_health_reply(healthy: bool) -> http.Response {
+    if healthy {
+        return json_reply(200u16, r#"{"status":"ok"}"#)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "unhealthy")
+    w.field_bool("ok", false)
+    w.field_bool("llm_ok", false)
+    w.field_str("reason", "model backend is unhealthy")
+    w.end_object()
+    json_reply(503u16, w.finish())
+}
+
+priv fn execute_embeddings(
+    body: [u8],
+    model: core.LoadedModel,
+    model_id: str,
+    image_dir: str,
+    image_input: Option<ImageInput>,
+    max_seq_len: u32,
+) -> http.Response needs { std.sys.Fs, core.ModelRunner, tokenizer.Encoding } fails { Error } {
+    let req = parse_embedding_request(body)?
+    if req.model != model_id {
+        fail Error.NotFound {
+            msg: "model '${req.model}' not found; loaded model is '$model_id'",
+        }
+    }
+    let dims = req.dimensions
+    let prepared = prepare_embedding_items(move req, image_dir, image_input, max_seq_len)?
+    let vectors: Vec<Vec<f32>> = Vec.with_capacity(prepared.len())
+    let prompt_tokens = 0u64
+    for item in prepared {
+        let vec = try {
+            core.LoadedModel.embed(model, item.ids.view_of(), item.images.view_of(), dims)?
+        } catch {
+            core.EngineError.InvalidConfig { msg } => fail Error.BadRequest { msg }
+            e => fail Error.Internal { msg: "$e" }
+        }
+        if vec.len() != dims.to_u64() {
+            fail Error.Internal { msg: "backend returned ${vec.len()} embedding values, expected $dims" }
+        }
+        prompt_tokens += item.ids.len()
+        vectors.push(move vec)
+    }
+    let out = encode_embeddings_response_json(model_id, vectors.view_of(), prompt_tokens)?
+    json_reply(200u16, move out)
+}
+
+priv layer PoolingExchange(
+    model: core.LoadedModel,
+    model_id: str,
+    model_created: u64,
+    image_dir: str,
+    image_input: Option<ImageInput>,
+    max_seq_len: u32,
+): http.Exchange needs { std.sys.Fs, core.ModelRunner, tokenizer.Encoding } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let embed_max_body = derive_llm_max_body(max_seq_len, image_input.is_some())
+        b.add(
+            http.Method.Get,
+            "/health",
+            1u32,
+            http.RoutePolicy { max_body: Option<u64>.Some(CONTROL_ROUTE_MAX_BODY) },
+        )?
+        b.add(
+            http.Method.Get,
+            "/v1/models",
+            2u32,
+            http.RoutePolicy { max_body: Option<u64>.Some(CONTROL_ROUTE_MAX_BODY) },
+        )?
+        b.add(
+            http.Method.Post,
+            "/v1/embeddings",
+            3u32,
+            http.RoutePolicy {
+                body_plan: http.BodyPlan.Buffer { max_bytes: Option<u64>.Some(embed_max_body) },
+                max_body: Option<u64>.Some(embed_max_body),
+            },
+        )?
+        b.add(http.Method.Options, "/v1/embeddings", 4u32)?
+        b.add(http.Method.Options, "/v1/models", 5u32)?
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        assert (try head.headers.set("Access-Control-Allow-Origin", "*")).is_ok()
+        assert (try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")).is_ok()
+        assert (try head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")).is_ok()
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        match meta.route_id {
+            1u32 => http.Outcome.Reply(embedding_health_reply(model.is_healthy()))
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created)))
+            3u32 => {
+                let res = match (try execute_embeddings(
+                    req.body_bytes(),
+                    model,
+                    model_id,
+                    image_dir,
+                    image_input,
+                    max_seq_len,
+                )) {
+                    .Ok(reply) => move reply
+                    .Err(err) => error_reply(err)
+                }
+                http.Outcome.Reply(move res)
+            }
+            4u32 | 5u32 => http.Outcome.Reply(http.Response.status(204u16))
+            _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
+        }
+    }
+}
+
+priv fn run_embeddings_server(
+    move srv: http.BoundServer,
+    move signals: Option<std.sys.SignalWatcher>,
+    model: core.LoadedModel,
+    tok: tokenizer.Tokenizer,
+    model_id: str,
+    model_created: u64,
+    image_dir: str,
+    image_input: Option<ImageInput>,
+    effective_max_seq: u32,
+) -> Option<str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    core.ModelRunner,
+} {
+    let cache = tokenizer.TokenCache.new()
+    defer cache.release()
+    provide {
+        tokenizer.Encoding.CachedBpe(tok, cache),
+        PoolingExchange(model, model_id, model_created, image_dir, image_input, effective_max_seq),
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        run_bound_server(move srv, move signals)
+    }
+}
+
+/// Starts the single-threaded pooling HTTP server (/health, /v1/models, POST /v1/embeddings)
+/// directly on the calling thread so only one request ever touches `model` at a time.
+pub fn serve_embeddings_on_signals(
+    move model: core.LoadedModel,
+    tok: tokenizer.Tokenizer,
+    move signals: std.sys.SignalWatcher,
+    options: EmbeddingServerOptions,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    core.ModelRunner,
+} fails { core.EngineError } {
+    defer core.LoadedModel.close(move model)
+    let image_input = if model.supports_images() && model.meta.vision is .Some(v) {
+        Option<ImageInput>.Some(ImageInput { token: v.image_token_id, limit: options.image_limit })
+    } else { Option<ImageInput>.None }
+    let kv_cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
+    let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
+    let model_created = now_unix_secs()
+    let addr = if options.host_any { http.ANY_ADDR } else { http.LOOPBACK }
+    let (srv, handle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr,
+            port: options.port,
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: options.drain_ms,
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Signals.close(move signals) ?? ()
+            fail core.EngineError.Io { msg: "failed to bind port ${options.port}" }
+        }
+    }
+    defer http.ServerHandle.release(move handle)
+
+    let bound_port = srv.port()
+    let host_str = if options.host_any { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("perfuse: listening on http://${host_str}:${bound_port} (runner=pooling, model=${options.model_id}, max_seq_len=${effective_max_seq}, vision=${image_input.is_some()})")
+
+    let run_err = run_embeddings_server(
+        move srv,
+        Option<std.sys.SignalWatcher>.Some(move signals),
+        model,
+        tok,
+        options.model_id,
+        model_created,
+        options.image_dir,
+        image_input,
+        effective_max_seq,
+    )
+    if run_err is .Some(msg) {
+        fail core.EngineError.Io { msg }
+    }
+}

@@ -90,6 +90,23 @@ python3 benchmarks/verify.py --baseline reference.json --output candidate.json
 python3 -I benchmarks/test_verify.py
 ```
 
+### 4B 与 35B 的 HTTP 功能验收
+
+[parity.py](parity.py) 复用上面的客户端和题目，只用 Python 3.10+ 标准库。先启动启用视觉、缓存为空的服务，验收时不要有其他请求。每次运行显式指定预期的前缀复用和投机解码状态，分别可选 `on` 或 `off`。每条示例对应一次独立启动。
+
+```sh
+python3 benchmarks/parity.py --base-url http://127.0.0.1:8000 --model base \
+  --lora detect ocr marks --cache on --speculation on --output build/parity-4b.json
+python3 benchmarks/parity.py --model qwen4-35b-a3b \
+  --cache on --speculation on --output build/parity-35b.json
+```
+
+- 底座与各个可选别名依次使用相同的文本和内联 PNG 提示。两题都要求 JSON Schema，图文题额外启用三种惩罚。首次请求必须零命中，包含切换适配器后的首次请求。开启缓存时，紧接着重放必须至少命中一半输入。关闭缓存时，所有请求都必须零命中。
+- 同时覆盖原始续写、底座带采样的 `json_object` 识色、`tool_choice: required` 及携原始调用 ID 的结果回传，检查模型列表、别名回显、用量、400 和 404 错误。固定 `seed=42`，先串行两遍，再通过屏障同时放行两批请求，每题各跑一次流式和非流式。非流式逐 token 对照首次结果，流式拼接正文和工具参数，核对输出、结束原因、用量及 `[DONE]`。
+- 通过 `/health` 的 `mtp_stats` 增量检查实际投机活动。开启时每次串行请求和每个并发批次都必须有新验证轮和草稿 token。关闭时要求无增量，允许服务省略计数器。并发时计数器只能证明整批存在投机活动。
+
+失败返回非零退出码。`results` 按模型、题目和阶段记录各轮用量、命中数及非流式 token ID，便于定位首个差异。投机检查失败会在对应的 `turns` 条目或并发批次下记录 `error`，仍会继续检查缓存、工具回传和输出一致性。省略 `--output` 时写入标准输出。用 `python3 -m unittest discover -s benchmarks` 在回环模拟服务上执行故障注入测试。
+
 ## 同时提交一批任务
 
 使用 [batch](../app/bench/src/batch.blood) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求调用项目的 Draft 2020-12 校验器并启用 `format` 断言，与服务端约束解码口径一致。每条请求需指定输出上限，单批最多 64 路，批次摘要覆盖原始 JSONL 文件。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。

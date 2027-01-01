@@ -1,0 +1,55 @@
+namespace core
+
+/// One pooling request owns the model's scratch KV pages until collection.
+/// Only the final prefill chunk returns a vector. No token is sampled.
+pub fn LoadedModel.embed(
+    m: LoadedModel, ids: [u32], images: [Image], dimensions: u32,
+) -> Vec<f32> needs { ModelRunner } fails { EngineError } {
+    if ids.is_empty() || ids.len() > m.meta.config.max_seq_len.to_u64() ||
+        ids.len() > m.num_kv_blocks.to_u64() * m.block_size.to_u64() ||
+        dimensions == 0 || dimensions > m.meta.config.hidden_size {
+        fail EngineError.InvalidConfig { msg: "invalid embedding input size or dimensions" }
+    }
+    let leases: Vec<VisionLease> = []
+    defer m.release_images(move leases)
+    let refs: Vec<VisionRef> = []
+    let batch = StepBatch.new()
+    let chunk = if m.meta.max_batched_tokens > 0u32 { m.meta.max_batched_tokens } else { 1024u32 }
+    let start = 0u32
+    let total = ids.len().to_u32()
+    loop {
+        batch.clear()
+        let end = start + std.num.min(total - start, chunk)
+        // Only one encoding can be outstanding. Submit a slice of the first
+        // image before starting another one, including for adjacent images.
+        if refs.len() < images.len() && images[refs.len()].start < end {
+            let lease = m.encode_image(images[refs.len()])?
+            refs.push(lease.to_ref())
+            leases.push(move lease)
+            if refs.len() < images.len() { end = std.num.min(end, images[refs.len()].start) }
+        }
+        batch.work.add(false, start.to_u64(), (end - start).to_u64())
+        batch.query_starts.push(0u32)
+        batch.query_starts.push(end - start)
+        batch.context_lens.push(end)
+        for i in start..end {
+            batch.token_ids.push(ids[i.to_u64()])
+            batch.positions.push(i)
+            batch.slot_mapping.push(i.to_i32())
+        }
+        batch.max_blocks_per_seq = (end - 1u32) / m.block_size + 1u32
+        for i in 0u32..batch.max_blocks_per_seq { batch.block_tables.push(i.to_i32()) }
+        batch.attach_vision_refs(refs.view_of(), 0u32, start, end)
+        if end == total {
+            batch.embedding_dim = dimensions
+            let vec = Vec.filled(dimensions.to_u64(), 0.0f32)
+            let StepTicket { slot, .. } = m.submit_step(batch)?
+            ModelRunner.collect_embedding(m.handle, slot, mut vec.items.slice_mut(0, vec.len()))?
+            return vec
+        }
+        let ticket = m.submit_step(batch)?
+        let empty: Vec<u32> = []
+        let _ = m.collect_step(move ticket, mut empty.items.slice_mut(0, 0))?
+        start = end
+    }
+}

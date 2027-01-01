@@ -9,8 +9,9 @@ pub shareable service PromptFormatter {
 }
 
 pub layer PromptFormatter.Qwen3(vl: bool): PromptFormatter needs { tokenizer.Encoding } {
+    fn supports_tools() -> bool { vl }
     fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat {
-        tokenizer.format_qwen3(request.part_messages.view_of(), .{ enable_thinking: request.enable_thinking, vl })
+        tokenizer.format_qwen3(request.part_messages.view_of(), .{ enable_thinking: request.enable_thinking, vl }, tools_json)
     }
 }
 
@@ -66,6 +67,7 @@ pub struct OutputState {
     pub buffer: str = ""
     pub phase: u32 = 0u32
     priv xml: Option<Qwen4ToolStreamParser> = .None
+    priv json_tools: Option<JsonToolStream> = .None
 }
 
 pub fn OutputState.new() -> OutputState { OutputState {} }

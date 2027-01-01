@@ -28,7 +28,9 @@ shareable extern service CudaFfi {
     fn asr_cancel(handle: u64) -> i32 = "perfuse_cuda_asr_cancel"
     fn asr_destroy(handle: u64) = "perfuse_cuda_asr_destroy"
     fn create(config: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn fp8_prefix_stable(config: core.ModelConfig, block_size: u32) -> i32 = "perfuse_cuda_fp8_prefix_stable"
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
+    fn configure_eagle_rounds(handle: u64, mut max_sequences: u32) -> i32 = "perfuse_cuda_configure_eagle_rounds"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_fitq(handle: u64) -> i32 = "perfuse_cuda_configure_fitq"
@@ -69,7 +71,7 @@ shareable extern service CudaFfi {
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn vision_workspace_growth(handle: u64, tokens: u32) -> u64 = "perfuse_cuda_vision_workspace_growth"
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
-    fn encode_image(handle: u64, data: [u8], rows: u32, cols: u32, mut out_id: u64) -> i32 = "perfuse_cuda_encode_image"
+    fn encode_image(handle: u64, data: [u8], rows: u32, cols: u32, adapter_id: u32, mut out_id: u64) -> i32 = "perfuse_cuda_encode_image"
     fn image_ready(handle: u64, id: u64) -> i32 = "perfuse_cuda_image_ready"
     fn release_image(handle: u64, id: u64) = "perfuse_cuda_release_image"
     fn load_weight(
@@ -79,6 +81,16 @@ shareable extern service CudaFfi {
         shape: [i64],
         data: [u8],
     ) -> i32 = "perfuse_cuda_load_weight"
+    fn load_lora(
+        handle: u64,
+        adapter_id: u32,
+        name: [u8],
+        data: [u8],
+        rows: u32,
+        cols: u32,
+        dtype: u32,
+        scale: f32,
+    ) -> i32 = "perfuse_cuda_load_lora"
     fn finalize(handle: u64, num_kv_blocks: u32, block_size: u32) -> i32 = "perfuse_cuda_finalize"
     fn is_healthy(handle: u64) -> i32 = "perfuse_cuda_is_healthy"
     fn memory_info(handle: u64, mut info: MemoryInfo) -> i32 = "perfuse_cuda_memory_info"
@@ -103,14 +115,18 @@ shareable extern service CudaFfi {
         vocab_mask_words: u32,
         mask_seq_offsets: [i32],
         has_prefill: u32,
+        adapter_ids: [u32],
+        embedding_dim: u32,
         mut out_slot: u32,
     ) -> i32 = "perfuse_cuda_submit_batch"
+    fn collect_embedding(handle: u64, slot: u32, mut out: [f32]) -> i32 = "perfuse_cuda_collect_embedding"
     fn collect_step(
         handle: u64,
         slot: u32,
         mut out_tokens: [u32],
     ) -> i32 = "perfuse_cuda_collect_step"
     fn last_step_gpu_us(handle: u64) -> u64 = "perfuse_cuda_last_step_gpu_us"
+    fn last_step_drafts(handle: u64, mut stats: core.DraftReport) = "perfuse_cuda_last_step_drafts"
     fn try_grouped_prefill(
         handle: u64,
         seq_id: u64,
@@ -327,6 +343,15 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         check_cuda_config(CudaFfi.configure_draft(handle, vocab_size))?
     }
 
+    fn configure_eagle_rounds(handle: u64) -> core.Speculation fails { core.EngineError } {
+        let max_sequences = 0u32
+        check_cuda_config(CudaFfi.configure_eagle_rounds(handle, mut max_sequences))?
+        core.Speculation {
+            max_drafts: 2u32, max_sequences, ragged_verify_budget: 32u32, supports_adapters: true,
+            inline_greedy: true, external_proposals: true,
+        }
+    }
+
     fn configure_qwen4_mtp_rounds(handle: u64, config: core.MtpConfig) fails { core.EngineError } {
         let size = config.ngram_size ?? 0xFFFFFFFFu32
         let blocks = config.vocab_blocks ?? 0xFFFFFFFFu32
@@ -362,6 +387,13 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         check_cuda_config(CudaFfi.fitq_table(handle, path))?
     }
 
+    fn load_lora(
+        handle: u64, adapter_id: u32, name: [u8], data: [u8],
+        rows: u32, cols: u32, dtype: core.DType, scale: f32,
+    ) fails { core.EngineError } {
+        check_cuda_config(CudaFfi.load_lora(handle, adapter_id, name, data, rows, cols, dtype.code(), scale))?
+    }
+
     fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
         check_cuda(CudaFfi.load_weight(handle, name, dtype.code(), shape, data))?
     }
@@ -379,12 +411,23 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
     fn destroy_model(handle: u64) { CudaFfi.destroy(handle) }
 }
 
+/// Use the same kernel capability for pre-load planning and custom page sizes.
+priv fn resolve_prefix_stability(mut meta: core.ModelMeta, block_size: u32) needs { CudaFfi } {
+    if meta.config.use_fp8 == 0u8 { return }
+    let spec = meta.arch_spec()
+    spec.prefix_stable = meta.qwen4.is_none() && CudaFfi.fp8_prefix_stable(meta.config, block_size) != 0i32
+    meta.architecture = .Some(move spec)
+}
+
 pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn inspect_model(dir: str, options: core.ModelOptions) -> core.ModelMeta fails { core.EngineError } {
-        core.inspect_model_meta(dir, options)?
+        let meta = core.inspect_model_meta(dir, options)?
+        resolve_prefix_stability(mut meta, core.KV_BLOCK_SIZE)
+        move meta
     }
 
     fn load_model(move meta: core.ModelMeta, request: core.LoadRequest) -> core.LoadedModel fails { core.EngineError } {
+        resolve_prefix_stability(mut meta, request.block_size)
         provide { QwenWeights } { core.load_qwen_model(move meta, request)? }
     }
 
@@ -398,7 +441,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn encode_image(handle: u64, image: core.Image) -> u64 fails { core.EngineError } {
         let id = 0u64
-        check_cuda(CudaFfi.encode_image(handle, image.bytes.view_of(), image.rows, image.cols, mut id))?
+        check_cuda(CudaFfi.encode_image(handle, image.bytes.view_of(), image.rows, image.cols, image.adapter_id, mut id))?
         id
     }
 
@@ -435,14 +478,26 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             batch.vocab_mask_words,
             batch.mask_seq_offsets.view_of(),
             if batch.work.prefill > 0 { 1u32 } else { 0u32 },
+            batch.adapter_ids.view_of(),
+            batch.embedding_dim,
             mut slot,
         )
         check_cuda(rc)?
         slot
     }
 
+    fn collect_embedding(handle: u64, slot: u32, mut out: [f32]) fails { core.EngineError } {
+        check_cuda(CudaFfi.collect_embedding(handle, slot, mut out))?
+    }
+
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
         check_cuda(CudaFfi.collect_step(handle, slot, mut out_tokens))?
+    }
+
+    fn last_step_drafts(handle: u64) -> core.DraftReport {
+        let stats = core.DraftReport {}
+        CudaFfi.last_step_drafts(handle, mut stats)
+        stats
     }
 
     fn last_step_gpu_us(handle: u64) -> u64 {

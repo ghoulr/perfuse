@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
@@ -62,17 +62,21 @@ class Model(BaseHTTPRequestHandler):
         if fault == "truncated":
             choice["finish_reason"] = "length"
         cached = prompt - 16 if n > 1 or fault == "warm" else 0
-        usage = {"prompt_tokens": prompt, "completion_tokens": 3,
+        usage = {"prompt_tokens": prompt, "completion_tokens": 3, "total_tokens": prompt + 3,
                  "prompt_tokens_details": {"cached_tokens": 0 if fault == "miss" else cached}}
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps({"choices": [choice], "usage": usage}).encode())
+        self.wfile.write(json.dumps({"model": body["model"], "choices": [choice], "usage": usage}).encode())
 
 
-class Verification(unittest.TestCase):
+class Server(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
+class Loopback(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = HTTPServer(("127.0.0.1", 0), Model)
+        cls.server = Server(("127.0.0.1", 0), cls.handler)
         thread = threading.Thread(target=cls.server.serve_forever, args=(0.02,))
         thread.start()
         cls.addClassCleanup(cls.server.server_close)
@@ -82,13 +86,18 @@ class Verification(unittest.TestCase):
     def invoke(self, *args, fault=None, code=0):
         self.server.requests = []
         self.server.fault = fault
-        cmd = [sys.executable, "-E", "-s", "-S", str(Path(__file__).with_name("verify.py")),
+        cmd = [sys.executable, "-E", "-s", "-S", str(Path(__file__).with_name(self.script)),
                "--base-url", f"http://127.0.0.1:{self.server.server_port}", *args]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, code, proc.stderr + proc.stdout)
         report = json.loads(proc.stdout)
         self.assertEqual(report["status"], "failed" if code else "passed")
         return report
+
+
+class Verification(Loopback):
+    script = "verify.py"
+    handler = Model
 
     def test_builtin_and_optional_checks(self):
         results = self.invoke()["results"]

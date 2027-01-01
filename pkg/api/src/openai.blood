@@ -415,6 +415,7 @@ pub fn encode_models_json(
     asr_enabled: bool = false,
     asr_model_id: str = asr.DEFAULT_MODEL_ID,
     live_model_id: str = "",
+    lora_names: [str] = [],
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64)
     w.begin_object()
@@ -422,6 +423,9 @@ pub fn encode_models_json(
     w.key("data")
     w.begin_array()
     append_model(mut w, model_id, created)
+    for name in lora_names {
+        append_model(mut w, name, created)
+    }
     if asr_enabled && !asr_model_id.is_empty() {
         append_model(mut w, asr_model_id, created)
     }

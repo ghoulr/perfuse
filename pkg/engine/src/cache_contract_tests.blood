@@ -1,0 +1,86 @@
+namespace engine
+
+// Vary the backend guarantees independently from precision, architecture and user choices.
+// Exercise the actual startup planner and the prepared scheduler, not a second policy model.
+@derive(Copy, Eq, Hash)
+priv struct CacheCase {
+    stable: bool = false
+    fp8: bool = false
+    recurrent: bool = false
+    prefix: bool = false
+    images: bool = false
+    features: bool = false
+    pool: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CacheChange { Stability, Precision, State, Prefix, Images, Features, Pool }
+
+@derive(Copy)
+priv struct CacheContract {}
+
+priv fn check_cache_case(s: CacheCase, mut broken: Vec<verify.FailureId>) fails { core.EngineError } {
+    let meta = dense_meta(128u32, s.images)
+    meta.config.use_fp8 = if s.fp8 { 1u8 } else { 0u8 }
+    meta.architecture = .Some(core.ArchSpec {
+        default_model_id: "independent", has_vision: s.images, prefix_stable: s.stable,
+        state_mode: if s.recurrent { .RecurrentAnchor } else { .PureKv },
+    })
+    let plan = meta.resolve_kv_pool_plan(.{
+        kv_cache_tokens: 512u64, gpu_kv_tokens: 256u64, max_seq_len: 128u32, prefix_caching: s.prefix,
+    })?
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: core.KV_BLOCK_SIZE, state_pool: s.pool })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim } {
+        let runner = core.LoadedModel.from_handle(1u64, move meta, plan.active_kv_blocks, core.KV_BLOCK_SIZE)
+        let prepared = PreparedEngine.prepare(move runner, Config {
+            prefix_caching: s.prefix, vision_caching: s.features, host_cache_tokens: plan.host_l2_tokens,
+        })?
+        defer PreparedEngine.close(move prepared)
+        let (prefix, features, host) = prepared.cache_settings()
+        if features != (s.images && s.features) {
+            broken.push(verify.FailureId.invariant("vision", .Custom("feature reuse changed with KV policy")))
+        }
+        let requested = s.prefix && s.stable
+        if plan.host_l2_tokens != (if requested { 256u64 } else { 0u64 }) ||
+            plan.host_l2_tokens + 256u64 != plan.total_kv_tokens {
+            broken.push(verify.FailureId.invariant("plan", .Custom("incorrect prefix capacity")))
+        }
+        // A runner without a state pool can still reuse pure GPU KV, never host pages or recurrent state.
+        if prefix != (requested && (!s.recurrent || s.pool)) || host != (if s.pool { plan.host_l2_tokens } else { 0u64 }) {
+            broken.push(verify.FailureId.invariant("prefix", .Custom("unsafe runtime prefix fallback")))
+        }
+    }
+}
+
+impl verify.Model<CacheCase, CacheChange> for CacheContract {
+    fn init(_m: Self, mut out: Vec<CacheCase>) { out.push(CacheCase {}) }
+    fn actions(_m: Self, _s: CacheCase, mut out: Vec<CacheChange>) {
+        for change in [CacheChange.Stability, CacheChange.Precision, CacheChange.State,
+            CacheChange.Prefix, CacheChange.Images, CacheChange.Features, CacheChange.Pool] { out.push(change) }
+    }
+    fn step(_m: Self, s: CacheCase, change: CacheChange) -> Option<CacheCase> {
+        let next = s
+        match change {
+            .Stability => next.stable = !s.stable
+            .Precision => next.fp8 = !s.fp8
+            .State => next.recurrent = !s.recurrent
+            .Prefix => next.prefix = !s.prefix
+            .Images => next.images = !s.images
+            .Pool => next.pool = !s.pool
+            .Features => next.features = !s.features
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: CacheCase, mut broken: Vec<verify.FailureId>) {
+        if (try check_cache_case(s, mut broken)) is .Err(e) {
+            broken.push(verify.FailureId.invariant("startup", .Custom("$e")))
+        }
+    }
+}
+
+test "cache planning and activation agree across all independent capability combinations" {
+    let model = verify.spec<CacheContract, CacheCase, CacheChange>(CacheContract {})
+    let space = model.explore(.{ name: "cache planning and activation" })
+    assert space.is_exhausted() && space.states_len() == 128 && space.generated_edges() == 896
+}

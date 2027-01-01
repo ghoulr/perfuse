@@ -190,6 +190,7 @@ inline hipError_t cudaStreamWaitEvent(
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphLaunch hipGraphLaunch
+#define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphGetRootNodes hipGraphGetRootNodes
 #define cudaGraphAddNode hipGraphAddNode
 #define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags

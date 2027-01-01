@@ -4,8 +4,8 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 
 ## 核心特性
 
-- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
-- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），RTX 5070 Ti 上验证了 **Qwen4-35B-A3B** 的 [FITQ 2.0](#qwen4-fitq-20) 1.75 和 2.75 bpw 快照。支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
+- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
+- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / 在线 FP8 / EXL3），RTX 5070 Ti 上验证了 **Qwen4-35B-A3B** 的 [FITQ 2.0](#qwen4-fitq-20) 1.75 和 2.75 bpw 快照。支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
 - **无损投机解码**：Qwen4 默认使用内置 **MTP**（`--mtp auto`），可选 **DFlash2** 块扩散草稿模型（`--draft-model`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
 - **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
 - **自动弹性并发**：默认 `--concurrent auto`，根据可用显存与 KV 池容量动态接纳并发请求，空闲或执行视觉编码前自动回收工作池显存。
@@ -61,6 +61,46 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 ## 核心功能与配置
 
+### Qwen3-VL 的 LoRA 与向量服务
+
+每个进程只加载 `--model` 指定的底座。下面是两种可独立启动的 BF16 配置。生成模式默认仅提供底座，按需添加一个或多个静态 PEFT 目录。每个目录需包含 `adapter_config.json` 和 `adapter_model.safetensors`。
+
+```sh
+build/perfuse --model "$QWEN3_VL_4B" --model-id base --vision \
+  --lora-modules detect="$RELEASE/detect" ocr="$RELEASE/ocr" marks="$RELEASE/marks" \
+  --image-min-pixels 1024 --kv-cache-tokens 32K --max-seq-len 6144 \
+  --concurrent 8 --max-batched-tokens 4096
+```
+
+`GET /v1/models` 返回底座和已注册的别名。`/v1/completions` 与 `/v1/chat/completions` 均通过 `model` 选取一个别名，流式和非流式响应都回显该名称。使用 `"model":"base"` 可直接请求底座。未知名称返回 404。变更注册表需重启服务。
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ocr","prompt":"Hello","temperature":0,"max_tokens":16}'
+```
+
+各适配器共享语言底座，允许在同一批次中使用不同的秩。视觉编码器在启动时仅合并有增量的投影。KV 前缀、图像特征及在途编码按适配器隔离。当前支持标准 LoRA 的 A/B 权重和全局 `lora_alpha/r` 缩放，不支持 DoRA、逐层秩或缩放覆盖、预量化底座、权重卸载和 n-gram 投机解码。
+
+Qwen3-VL 可在上面的启动命令加 `--draft-model "$RELEASE/draft"`，让底座和三个适配器共享一份 EAGLE3 草稿。请求仍只指定 `model`，由该请求选中的底座或 LoRA 验证草稿。请使用与目标模型匹配的草稿目录，包含 `config.json`、`model.safetensors` 和权重内的 `d2t` 词表映射。
+
+生成服务默认使用 BF16。在支持 FP8 的 GPU 上，可加 `--fp8` 对语言底座在线量化，视觉编码器及 LoRA 因子仍用 BF16。4B 使用逐行激活缩放，固定投影和注意力归约顺序。后端按实际维度和页大小声明能否复用前缀，容量规划和调度共用这份声明。量化可能改变生成结果，请用目标数据和并发度对照 BF16 验证业务精度。语言侧在投影结果上叠加增量，与提前把 LoRA 合入 BF16 权重的舍入顺序不同。
+
+上例面向 24 GiB 的 RTX 4090。Web 小图 OCR 使用 `--image-min-pixels 1024`，默认下限为 65536 像素。图像网格仍按 32 像素对齐。对比冷、热推理时，启动日志中的 `prefix_caching`、`vision_caching` 和 `host_l2_tokens` 给出实际生效的配置。需要每次都重新编码图片和预填输入时，同时指定 `--no-vision-caching --no-prefix-caching`。
+
+**Qwen3-VL-Embedding-2B** 使用 `--runner pooling`，提供 `/health`、`/v1/models` 和 `/v1/embeddings`。默认维度为 2048，也可指定 512。仅支持 `float` 输出。单个请求使用 `input` 传一个字符串或至多 2048 个字符串，或使用与聊天相同的 `messages` 传一组图文消息。两者互斥。省略系统消息时默认使用 `Represent the user's input.`。
+
+```sh
+build/perfuse --runner pooling --model "$QWEN3_VL_EMBEDDING_2B" --model-id embed \
+  --vision --port 8001 --kv-cache-tokens 4K --max-seq-len 4096
+
+curl -fsS http://127.0.0.1:8001/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"embed","input":["示例一","示例二"],"dimensions":512}'
+```
+
+向量模式按顺序处理请求和数组元素，使用 `--max-batched-tokens` 控制单次预填充长度。GPU 对末尾的 `<|endoftext|>` 隐状态做归一化，跳过词表投影和采样。512 维结果取前 512 个分量，归一化后经 FP16 舍入再归一化。该模式目前不能与 LoRA 或生成模式混用。
+
 ### Qwen4 FITQ 2.0
 
 将 `MODEL` 指向 Morrowmake 发布的 [2.75 bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw) 或 [1.75 bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw) 完整快照。Perfuse 通过 `config.json` 的 `quantization_config` 自动识别格式。缺少 `tokenizer.json` 时，内置分词器会读取快照自带的 `tiktoken.model` 和 `tokenizer_config.json`，无需执行模型目录中的 Python 代码。
@@ -96,9 +136,13 @@ Qwen4 支持两种无损投机解码方案（互斥，不可同时传入），`G
 - 单路历史片段匹配（支持单轮最多 31 个历史候选）与 CUDA Graph 加速；
 - 多路并发、前缀缓存以及带图请求在预填完成后的纯文本解码阶段。
 
-此外，非 Qwen4 目标模型（如 Qwen3-VL，需 CUDA 12.8+、128 维注意力头、BF16/EXL3 且未启用 `--fp8`）保留了 `--draft-model ngram` 与 `--draft-model DIR`（匹配 Qwen3-VL 目标的 EAGLE3 草稿目录）入口。该路径**仅在整批全部采用贪心采样（`temperature: 0`）**、无惩罚参数（`presence_penalty`/`frequency_penalty` 为 `0`、`repetition_penalty` 为 `1.0`）、无结构化输出掩码、纯文本连续解码且并发路数不超过上限（`ngram` 限单路，EAGLE3 在 EXL3 下最多 8 路 / BF16 下最多 32 路）时触发投机解码；当 `temperature > 0` 时仅维护历史并使用普通解码，其他不满足投机条件的步骤使用普通解码，EAGLE3 可能同时预热草稿缓存（该路径不汇报 `mtp_stats`）。
+Qwen3-VL 的投机解码需要 CUDA 12.8+ 和 128 维注意力头。使用 `--draft-model DIR` 加载 EAGLE3 时，BF16 和在线 FP8 底座支持多 LoRA，最多 32 路；EXL3 最多 8 路，不支持 LoRA。`--draft-model ngram` 仅支持未注册 LoRA 的单路 BF16 或 EXL3。
 
-Qwen4 的 MTP 和 DFlash2 支持 `response_format`、强制 `tool_choice`，也允许有约束与无约束的请求混批。引擎沿草稿逐位置生成文法掩码，约束主模型的验收分布。单路遇到唯一合法的完整草稿时可以跳过草稿模型。带约束请求不使用 31 个 token 的历史长草稿。投机轮只选择已就绪且有足够生成余量和 KV 空间的序列。等图、客户端背压或对齐检查点的序列可以暂时留在批外。普通步和投机轮仍然共用主模型，切换前先收取在途结果。
+在 BF16 或在线 FP8 上，EAGLE3 通过通用调度器验证带文法、惩罚或随机采样的请求。原生接口支持每路 1～3 个候选，服务默认最多 2 个。动态调度按 32 个验证行分配预算，超过 10 路时每路仍可验证 1 个候选。剩余生成长度或可用 KV 不足时，调度器会单独缩短该路的草稿。换批时按请求保留最近 256 行草稿 KV 和尚未投影的已确认特征。
+
+目标模型按原请求的 LoRA、惩罚历史和文法状态逐位置采样。每路只提交连续匹配的候选和紧随其后的一个目标采样，遇到 EOS 即结束。连续的无约束贪心批次可在普通步内验证多分支草稿。两条路径均计入 `/health` 的 `mtp_stats`，按每路实际执行的验证计数，已经验收并排队的 token 出队时不重复统计。EXL3 的 EAGLE3 与 n-gram 目前只支持连续、无惩罚、无文法掩码的贪心验证。
+
+Qwen3-VL 的 BF16 / FP8 EAGLE3 和 Qwen4 的 MTP、DFlash2 均支持 `response_format`、强制 `tool_choice`，也允许有约束与无约束的请求混批。引擎沿草稿逐位置生成文法掩码，约束主模型的验收分布。单路遇到唯一合法的完整草稿时可以跳过草稿模型。带约束请求不使用 31 个 token 的历史长草稿。投机轮只选择已就绪且有足够生成余量和 KV 空间的序列。等图、客户端背压或对齐检查点的序列可以暂时留在批外。普通步和投机轮仍然共用主模型，切换前先收取在途结果。
 
 ### 统一 KV 缓存池与 1M 上下文
 
@@ -109,12 +153,16 @@ KV 缓存与前缀复用由一组统一参数控制（均支持 `K`/`M` 后缀�
 | `--kv-cache-tokens SIZE` | 服务总 KV 缓存容量（GPU 热池 + Host Pinned L2 LRU），默认 `max(8K, max-seq-len)` |
 | `--gpu-kv-tokens SIZE` | 可选 GPU 热槽预算；默认 `auto`（总池 `<= 256K` 全驻留 GPU，超过则默认 `64K`） |
 | `--max-seq-len SIZE` | 单请求最大上下文长度；默认按模型上限与 KV 池自动推导（未设池时为 `4096`） |
-| `--kv-cache-dtype fp16\|int4` | KV 存储精度；默认 `fp16`，Qwen4 可选 `int4` 以大幅降低显存占用 |
-| `--no-prefix-caching` | 关闭跨请求 Radix Tree 前缀复用（测冷启动预填耗时时使用） |
+| `--kv-cache-dtype fp16\|int4` | 默认 `fp16`。Qwen3 的 128 维 KV 头与 Qwen4 的 256 维 KV 头可选 `int4` |
+| `--active-kv-tokens SIZE` | 活跃池容量。使用分层 INT4 时可大于 GPU 热池，GPU 至少保留 16K token |
+| `--no-prefix-caching` | 关闭跨请求 KV 前缀复用，保留请求内分页 KV |
+| `--no-vision-caching` | 关闭图像特征缓存和在途编码合并，不影响已命中的 KV |
 
 **前缀复用**：默认开启统一 Radix Tree 状态缓存。多轮对话或跨会话切换时，客户端照常发送完整历史即可自动命中精确末尾 KV 与循环状态（响应 `usage.prompt_tokens_details.cached_tokens` 报告命中数）；命中的历史图片会跳过解码与 ViT 编码。超出活跃池的 KV 容量会自动作为 Host Pinned L2 冷缓存按需分配。
 
-Qwen4 续聊时保留系统和工具定义的缓存边界，在最新输入结束、生成提示开始前按整页保存循环状态，避免为每条历史回复拆开预填。调度器用预填耗时和循环状态大小估算重算与保存的成本，跳过离已有检查点、下一处提示边界或输入末尾过近的可选检查点。明确的共享分叉仍优先保存。
+Qwen3-VL-4B 的 INT4 KV 每个 K 或 V 头占 72 字节。36 层、8 个 KV 头合计每 token 41,472 字节。例子 `--kv-cache-dtype int4 --kv-cache-tokens 24K --active-kv-tokens 20K --gpu-kv-tokens 16K --max-seq-len 18K` 支持活跃请求超出 GPU 热池，另留 4K 作为冷前缀。长上下文访问主机页会消耗 PCIe 带宽。
+
+Qwen4 首轮和续聊都会保留系统和工具定义的缓存边界，在最新输入结束、生成提示开始前按页保存循环状态。对齐点落在最后一张图片内部时，检查点移至图片末尾，避免为每条历史回复拆开预填。调度器用预填耗时和循环状态大小估算重算与保存的成本，跳过离已有检查点、下一处提示边界或输入末尾过近的可选检查点。明确的共享分叉仍优先保存。
 
 对于带循环状态的模型，只有从同一检查点恢复的页面才能共享。即使输入相同，不同批次重新计算的 KV 也可能有数值差异。缓存会沿检查点所属的路径核对文本和图片，未能确认匹配的部分会重新计算。并发请求重复发布相同检查点时，先发布的副本继续有效，另一请求沿用自己计算的页面。
 
@@ -207,7 +255,7 @@ done
 `/v1/chat/completions` 支持：
 
 - **函数工具调用**：传入 `tools` 定义，支持 `tool_choice` 为 `auto`（默认）、`none`、`required` 或指定函数，支持流式增量 `delta.tool_calls` 与多轮工具回传（服务端不执行工具，请在收到 `finish_reason: "tool_calls"` 后执行并追加 `role: "tool"` 消息）。
-- **思考控制**：默认关闭思考；可通过 `reasoning_effort`（`off` / `low` / `high` / `xhigh`）或 `chat_template_kwargs.enable_thinking` 控制。
+- **思考控制**：Qwen4 默认关闭思考；可通过 `reasoning_effort`（`off` / `low` / `high` / `xhigh`）或 `chat_template_kwargs.enable_thinking` 控制。Qwen3-VL-4B-Instruct 使用原生模板，不提供独立思考通道。
 - **结构化输出**：支持 `response_format` 的 `json_object` 与 `json_schema` 语法约束解码。
 
 ```sh
@@ -394,8 +442,10 @@ asyncio.run(main())
 默认的 `perfuse` 可执行文件使用 CUDA 和内置 Qwen 协议。要接入其他架构，可以在自己的 Blood 入口装配以下服务，继续使用现有 HTTP、调度和缓存实现。
 
 1. 实现 [`core.ModelRunner`](pkg/core/src/runner.blood)。`inspect_model` 返回模型元数据，在 `ModelMeta.architecture` 声明 `ArchSpec`，供加载前规划 KV 池。`load_model` 按 `LoadRequest` 装载权重，失败时释放已创建的资源，成功时交出 `LoadedModel`。普通批次通过 `submit_step` 提交、`collect_step` 领取，序列和模型分别由 `release_seq`、`destroy_model` 释放。
-2. 如果支持投机轮，在加载结果中设置 `Speculation`，声明常规草稿上限、历史匹配宽度和需要统一宽度的批次范围。默认关闭。[引擎测试](pkg/engine/src/engine_tests.blood)里的内存后端示范了如何在无权重文件和 GPU 的情况下接入并验证调度。
+2. 如果支持投机轮，在加载结果中设置 `Speculation`，声明草稿宽度、批次上限、是否能验证带适配器的请求，以及能否在普通贪心步内验证。默认关闭。[引擎测试](pkg/engine/src/engine_tests.blood)里的内存后端示范了如何在无权重文件和 GPU 的情况下接入并验证调度。
 3. 模型没有内置聊天协议时，省略 `ArchSpec.chat_protocol`，在 `api.serve_with_adapters` 外用 `provide` 装配分词器、对话模板和输出解析器。只读 `Vocabulary` 供解码器和文法索引共用，ID 必须和模型及编码器一致。普通文本输出可直接使用 `OutputCodec.Text`。详见[文本协议接入示例](pkg/api/README.md)。
+
+生成模型共用调度、分页生命周期、文法和停止规则。每个后端都必须显式填写 `ArchSpec.prefix_stable`。只有前缀上的 KV 独立于混批、分块和后缀时才可声明为真。需要循环状态的模型还须提供同一位置的检查点。前向图应能返回 logits，让采样层继续应用文法掩码和惩罚。用[缓存契约](pkg/engine/src/cache_contract_tests.blood)和[投机调度契约](pkg/engine/src/round_contract_tests.blood)检查控制面，用 `check_prefix` 和 `check_concurrent` 对应的 CUDA 测试程序检查完整 logits 及图重放，再按[跨模型验收说明](benchmarks/README.md#4b-与-35b-的-http-功能验收)测试实际模型。
 
 ## 测试与基准
 
@@ -437,13 +487,14 @@ PERFUSE_FITQ_MODEL="$MODEL" PERFUSE_QWEN4_TIKTOKEN_DIR="$MODEL" BLOOD_NO_VERDICT
 
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target \
-  check_fitq check_qwen4_kv check_dflash2 check_speculative check_concurrent check_state_cache check_logit_mask check_q5_k
+  check_fitq check_qwen4_kv check_dflash2 check_speculative check_concurrent check_prefix check_state_cache check_logit_mask check_q5_k
 
 pkg/backend_cuda/csrc/build/test_cuda_fitq
 pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv
 pkg/backend_cuda/csrc/build/test_cuda_dflash2
 pkg/backend_cuda/csrc/build/test_cuda_speculative
 pkg/backend_cuda/csrc/build/test_cuda_concurrent
+pkg/backend_cuda/csrc/build/test_cuda_prefix
 pkg/backend_cuda/csrc/build/test_cuda_state_cache
 pkg/backend_cuda/csrc/build/test_cuda_logit_mask
 pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF 文件路径}"
@@ -451,7 +502,7 @@ pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF �
 
 ### RTX 5070 Ti（SM120）远程验证
 
-在本机用 Docker 构建，远端仅需 CUDA 12.8 运行库、PNG/WebP 运行库、rsync 和兼容的 NVIDIA 驱动。先把 DFlash2 快照放在远端 `~/perfuse-sm120/draft/`。脚本会更新该目录旁的 `bin/`，关闭 PTX JIT 并串行运行包括 FITQ 在内的十组 CUDA 测试，不启动常驻服务。
+在本机用 Docker 构建，远端仅需 CUDA 12.8 运行库、PNG/WebP 运行库、rsync 和兼容的 NVIDIA 驱动。先把 DFlash2 快照放在远端 `~/perfuse-sm120/draft/`。脚本会更新该目录旁的 `bin/`，关闭 PTX JIT 并串行运行包括 FITQ 和前缀一致性在内的 CUDA 测试，不启动常驻服务。
 
 ```sh
 # Build the image once on the development host.

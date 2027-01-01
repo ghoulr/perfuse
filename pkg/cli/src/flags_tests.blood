@@ -116,3 +116,25 @@ test "parse_concurrent_value, parse_optional_token_count" {
     assert (try parse_offload_mib_value("embedding")).is_err()
     assert (try parse_offload_mib_value("4294967296")).is_err()
 }
+
+test "parse_runner_value and validate_pooling_flags enforce Qwen3-VL BF16 pooling constraints" {
+    assert parse_runner_value("generate")? == .Generate
+    assert parse_runner_value("pooling")? == .Pooling
+    assert parse_runner_value("  pooling  ")? == .Pooling
+    assert (try parse_runner_value("")).is_err()
+    assert (try parse_runner_value("embedding")).is_err()
+    assert (try parse_runner_value("POOLING")).is_err()
+
+    validate_pooling_flags(PoolingFlagCheck {})?
+    validate_pooling_flags(PoolingFlagCheck { explicit_concurrent: .Some(1u32) })?
+
+    assert (try validate_pooling_flags(PoolingFlagCheck { use_fp8: true })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { has_asr: true })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { has_draft: true })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { has_generation_flags: true })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { prefill: .Int8 })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { kv_cache_dtype: .Int4 })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { offload: .Auto })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { offload: .Fixed(512u32) })).is_err()
+    assert (try validate_pooling_flags(PoolingFlagCheck { explicit_concurrent: .Some(2u32) })).is_err()
+}

@@ -28,6 +28,7 @@ priv fn next_work(
     adm: WaiterAdmission,
     cache: EngineCache,
     capacity: u64,
+    spec: core.Speculation,
     has_pending: bool,
 ) -> NextWork needs { Notifier } {
     let w = NextWork {
@@ -35,17 +36,21 @@ priv fn next_work(
         vision_active: cache.vision_grid > 0u64,
         pending: has_pending,
     }
+    let inline_only = spec.inline_greedy
     for i in 0u64..running.len() {
         let s = running[i]
         let pos = s.num_computed.to_u64()
         if s.pending_error.is_some() { w.retire = true }
         if decoding(s) {
             // A pending grammar sample prevents relay, but can be drained for verification.
-            let candidate = spec_candidate(s, capacity)
+            let candidate = spec_candidate(s, capacity, spec)
             if !candidate && !can_advance(s, capacity) { continue }
             if s.sampling.temperature == 0.0f32 { w.isolated = true }
             w.decode += 1u64
             w.decode_kv += pos
+            // A final token or an unsupported adapter can still require masking
+            // the ordinary batch. Keep other rows eligible for an explicit round.
+            if !spec.can_inline(s.sampling, s.grammar.is_some()) { inline_only = false }
             if candidate {
                 w.candidates += 1u64
                 w.draft_gain_eighths += s.recent_drafts.to_u64()
@@ -69,6 +74,8 @@ priv fn next_work(
         }
         if (end <= start && !waiting[first].media_pending) || waiting[first].pending_error.is_some() { w.retire = true }
     }
+    // Preserve a fused relay only if the whole eligible batch can use it.
+    if inline_only && w.decode <= spec.max_sequences.to_u64() { w.candidates = 0u64 }
     w.isolated = w.isolated && cache.policy.needs_state_anchor()
     w
 }

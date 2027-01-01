@@ -116,5 +116,28 @@ test "serve_on_signals prepares state pool before bind and cleans up on pool or 
         assert std.sync.Shared.with_mutex(st_bind, { s =>
             s.configure_calls == 1u32 && s.info_calls == 1u32 && s.destroy_calls == 1u32
         })
+
+        // 3. Invalid model.meta.lora_modules fails fast before pool config/bind and closes model.
+        let st_lora = std.sync.Shared.new_mutex(StartupPoolMock {})
+        defer std.sync.Shared.release_mutex(move st_lora)
+        provide { StartupPoolMockRunner(st_lora) } {
+            let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
+            let model = make_startup_test_model()
+            model.meta.lora_modules = [core.LoraModule { name: "test-model", path: "/lora/dup" }]
+            let got_cfg_err = try {
+                serve_on_signals(move model, tok, move signals, ServerOptions {
+                    port: occupied_port,
+                    model_id: "test-model",
+                })?
+                false
+            } catch {
+                core.EngineError.InvalidConfig { .. } => true
+                _ => ?
+            }
+            assert got_cfg_err
+        }
+        assert std.sync.Shared.with_mutex(st_lora, { s =>
+            s.configure_calls == 0u32 && s.info_calls == 0u32 && s.destroy_calls == 1u32
+        })
     }
 }

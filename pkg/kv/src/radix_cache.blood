@@ -21,12 +21,13 @@ pub fn ContentFingerprint.from_bytes(data: [u8]) -> ContentFingerprint {
     ContentFingerprint { lo, hi }
 }
 
-/// Content-addressed key for encoded vision features: image bytes + grid dimensions.
+/// Content-addressed key for encoded vision features: image bytes + grid dimensions + adapter.
 @derive(Copy, Eq, Hash)
 pub struct ImageCacheKey {
     pub fingerprint: ContentFingerprint
     pub rows: u32
     pub cols: u32
+    pub adapter_id: u32 = 0u32
 }
 
 /// Placement metadata of an image inside an expanded token sequence.
@@ -36,6 +37,7 @@ pub struct MediaSpan {
     pub rows: u32
     pub cols: u32
     pub fingerprint: ContentFingerprint
+    pub adapter_id: u32 = 0u32
 }
 
 pub fn MediaSpan.end(s: MediaSpan) -> u32 {
@@ -43,7 +45,7 @@ pub fn MediaSpan.end(s: MediaSpan) -> u32 {
 }
 
 pub fn MediaSpan.cache_key(s: MediaSpan) -> ImageCacheKey {
-    ImageCacheKey { fingerprint: s.fingerprint, rows: s.rows, cols: s.cols }
+    ImageCacheKey { fingerprint: s.fingerprint, rows: s.rows, cols: s.cols, adapter_id: s.adapter_id }
 }
 
 /// Unified cache token identity ("Token is Token"): text tokens and multimodal
@@ -120,6 +122,7 @@ pub fn host_cache_tokens_valid(tokens: u64, block_size: u32) -> bool {
 @derive(Eq, Hash)
 pub struct RadixBlockKey {
     pub parent_node: u64
+    pub adapter_id: u32 = 0u32
     pub units: Vec<CacheUnit>
 }
 
@@ -166,6 +169,7 @@ priv struct RadixNode {
 ///   commit strictly honors this locked layout and never reinterprets physical pages.
 pub linear struct PrefixLease {
     priv nodes: Vec<u64>
+    pub adapter_id: u32 = 0u32
     pub gpu_blocks: Vec<u32>
     /// Exact logical page order (`0..num_pages-1`): `.Some(gpu_blk)` for GPU-resident pages,
     /// `.None` for Host-resident pages whose logical indices are listed in `host_kv_page_indices`.
@@ -187,9 +191,14 @@ pub linear struct PrefixLease {
     priv detached_partial_ckpt: u64 = 0u64
 }
 
-pub fn PrefixLease.empty(kv_lcp_tokens: u64 = 0u64, pending_checkpoint_id: Option<u64> = .None) -> PrefixLease {
+pub fn PrefixLease.empty(
+    kv_lcp_tokens: u64 = 0u64,
+    pending_checkpoint_id: Option<u64> = .None,
+    adapter_id: u32 = 0u32,
+) -> PrefixLease {
     PrefixLease {
         nodes: [],
+        adapter_id,
         gpu_blocks: [],
         page_gpu_blocks: [],
         host_kv_nodes: [],
@@ -932,6 +941,7 @@ priv fn RadixStateCache.walk_prefix_nodes(
     c: RadixStateCache,
     units: [CacheUnit],
     allow_exact_end: bool,
+    adapter_id: u32 = 0u32,
 ) -> (Vec<u64>, u64) {
     let bs = c.config.block_size.to_u64()
     if units.is_empty() || bs == 0u64 {
@@ -946,6 +956,7 @@ priv fn RadixStateCache.walk_prefix_nodes(
         let full_step = if rem >= bs { bs } else { rem }
         let key = RadixBlockKey {
             parent_node: parent,
+            adapter_id,
             units: units[offset..(offset + full_step)].to_vec(),
         }
         if c.index.lookup(key) is .Some(nid) {
@@ -969,7 +980,7 @@ priv fn RadixStateCache.walk_prefix_nodes(
         let best_len = 0u64
         for ch_id in children {
             let .Some(ch) = c.nodes.get_view(ch_id) else { continue }
-            if ch.invalidated || ch.tail_writer { continue }
+            if ch.invalidated || ch.tail_writer || ch.key.adapter_id != adapter_id { continue }
             let clen = ch.key.units.len()
             if clen == 0u64 || clen >= full_step || clen > rem || clen <= best_len {
                 continue
@@ -1011,12 +1022,12 @@ priv struct PrefixMatchPlan {
 /// cross-shape probe may ignore the first token's execution shape, and
 /// it must return that shape for the subsequent exact lookup.
 priv fn RadixStateCache.match_path(
-    c: RadixStateCache, tip: u64, units: [CacheUnit], cross_shape: bool = false,
+    c: RadixStateCache, tip: u64, units: [CacheUnit], adapter_id: u32 = 0u32, cross_shape: bool = false,
 ) -> Option<u32> {
     let id = tip
     while id != 0u64 {
         let .Some(node) = c.nodes.get_view(id) else { return .None }
-        if node.invalidated || node.tail_writer { return .None }
+        if node.invalidated || node.tail_writer || node.key.adapter_id != adapter_id { return .None }
         let start = node.token_end - node.key.units.len()
         let first = if cross_shape && start == 0u64 { 1u64 } else { 0u64 }
         for i in first..node.key.units.len() {
@@ -1042,6 +1053,7 @@ priv fn RadixStateCache.resolve_prefix_path(
     units: [CacheUnit],
     need_checkpoint: bool,
     allow_exact_end: bool,
+    adapter_id: u32 = 0u32,
 ) -> PrefixMatchPlan {
     let bs = c.config.block_size.to_u64()
     if units.is_empty() || bs == 0u64 {
@@ -1057,7 +1069,7 @@ priv fn RadixStateCache.resolve_prefix_path(
         }
     }
 
-    let (kv_nodes, kv_lcp_tokens) = c.walk_prefix_nodes(units, allow_exact_end)
+    let (kv_nodes, kv_lcp_tokens) = c.walk_prefix_nodes(units, allow_exact_end, adapter_id)
     let ckpt_node = 0u64
     let ckpt_id: Option<u64> = .None
     let ckpt_len = 0u64
@@ -1109,9 +1121,9 @@ priv fn RadixStateCache.resolve_prefix_path(
     for id in c.checkpoint_nodes.items_view() {
         if ckpt_len == max_match { break }
         let .Some(n) = c.nodes.get_view(id) else { continue }
-        if n.token_end <= ckpt_len || n.token_end > max_match { continue }
+        if n.key.adapter_id != adapter_id || n.token_end <= ckpt_len || n.token_end > max_match { continue }
         let .Some(ck) = n.checkpoint else { continue }
-        if c.match_path(id, units).is_none() { continue }
+        if c.match_path(id, units, adapter_id).is_none() { continue }
         if ck.offload_pending {
             if n.token_end > pending_ckpt_len {
                 pending_ckpt_id = .Some(ck.ckpt_id)
@@ -1165,15 +1177,20 @@ pub fn RadixStateCache.peek_matched_tokens(
     units: [CacheUnit],
     need_checkpoint: bool,
     end: PrefixEnd = .StrictPrefix,
+    adapter_id: u32 = 0u32,
 ) -> u64 {
-    let plan = c.resolve_prefix_path(units, need_checkpoint, end == .ExactAllowed)
+    let plan = c.resolve_prefix_path(units, need_checkpoint, end == .ExactAllowed, adapter_id)
     if need_checkpoint { plan.ckpt_len } else { plan.kv_lcp_tokens }
 }
 
 /// Inspect both ready and strictly deeper pending-offload checkpoint prefix lengths
 /// before choosing a cache key, without promoting a rejected hit.
-pub fn RadixStateCache.probe_checkpoint_prefix(c: RadixStateCache, units: [CacheUnit]) -> CheckpointPrefixProbe {
-    let plan = c.resolve_prefix_path(units, true, false)
+pub fn RadixStateCache.probe_checkpoint_prefix(
+    c: RadixStateCache,
+    units: [CacheUnit],
+    adapter_id: u32 = 0u32,
+) -> CheckpointPrefixProbe {
+    let plan = c.resolve_prefix_path(units, true, false, adapter_id)
     CheckpointPrefixProbe {
         kv_lcp_tokens: plan.kv_lcp_tokens,
         matched_tokens: plan.ckpt_len,
@@ -1189,6 +1206,7 @@ pub fn RadixStateCache.probe_chunk_start_branch(
     units: [CacheUnit],
     min_tokens: u64,
     exclude_rows: u32 = 0u32,
+    adapter_id: u32 = 0u32,
     end: PrefixEnd = .StrictPrefix,
 ) -> ChunkStartProbe {
     let bs = c.config.block_size.to_u64()
@@ -1203,10 +1221,11 @@ pub fn RadixStateCache.probe_chunk_start_branch(
     let best_pending_len = 0u64
     for id in c.checkpoint_nodes.items_view() {
         let .Some(n) = c.nodes.get_view(id) else { continue }
+        if n.key.adapter_id != adapter_id { continue }
         let len = n.token_end
         if len < min_req || len > limit || len < best_matched { continue }
         let .Some(ck) = n.checkpoint else { continue }
-        let .Some(rows) = c.match_path(id, units, true) else { continue }
+        let .Some(rows) = c.match_path(id, units, adapter_id, true) else { continue }
         if rows == 0u32 || rows == exclude_rows { continue }
         if ck.offload_pending {
             if len > best_pending_len {
@@ -1234,11 +1253,12 @@ pub fn RadixStateCache.probe_chunk_start_branch(
 pub fn RadixStateCache.probe_exact_checkpoint_at_units(
     c: RadixStateCache,
     units: [CacheUnit],
+    adapter_id: u32 = 0u32,
 ) -> (bool, Option<u64>) {
     let pending: Option<u64> = .None
     for id in c.checkpoint_nodes.items_view() {
         let .Some(n) = c.nodes.get_view(id) else { continue }
-        if n.token_end != units.len() || c.match_path(id, units).is_none() { continue }
+        if n.key.adapter_id != adapter_id || n.token_end != units.len() || c.match_path(id, units, adapter_id).is_none() { continue }
         if n.checkpoint is .Some(ck) {
             if !ck.offload_pending { return (true, .None) }
             pending = .Some(ck.ckpt_id)
@@ -1257,6 +1277,7 @@ pub fn RadixStateCache.has_diverging_partial_child(
     units: [CacheUnit],
     aligned_len: u64,
     partial_end: u64,
+    adapter_id: u32 = 0u32,
 ) -> bool {
     let bs = c.config.block_size.to_u64()
     if bs == 0u64 || (aligned_len % bs) != 0u64 || (start_len % bs) != 0u64 ||
@@ -1268,10 +1289,15 @@ pub fn RadixStateCache.has_diverging_partial_child(
         return false
     }
     let parent = start_node
+    if parent != 0u64 {
+        let .Some(sn) = c.nodes.get_view(parent) else { return false }
+        if sn.invalidated || sn.tail_writer || sn.key.adapter_id != adapter_id { return false }
+    }
     let offset = start_len
     while offset < aligned_len {
         let key = RadixBlockKey {
             parent_node: parent,
+            adapter_id,
             units: units[offset..(offset + bs)].to_vec(),
         }
         let .Some(nid) = c.index.lookup(key) else { return false }
@@ -1290,7 +1316,7 @@ pub fn RadixStateCache.has_diverging_partial_child(
     }
     for ch_id in children {
         let .Some(ch) = c.nodes.get_view(ch_id) else { continue }
-        if ch.invalidated || ch.tail_writer || ch.key.units.len() <= plen { continue }
+        if ch.invalidated || ch.tail_writer || ch.key.adapter_id != adapter_id || ch.key.units.len() <= plen { continue }
         let same_prefix = for j in 0u64..plen {
             if ch.key.units[j] != units[aligned_len + j] { break false }
         } else { true }
@@ -1309,8 +1335,9 @@ pub fn RadixStateCache.has_diverging_partial_child(
 pub fn RadixStateCache.has_exact_checkpoint_at_units(
     c: RadixStateCache,
     units: [CacheUnit],
+    adapter_id: u32 = 0u32,
 ) -> bool {
-    let (ready, _) = c.probe_exact_checkpoint_at_units(units)
+    let (ready, _) = c.probe_exact_checkpoint_at_units(units, adapter_id)
     ready
 }
 
@@ -1332,9 +1359,11 @@ pub fn RadixStateCache.match_prefix(
     units: [CacheUnit],
     need_checkpoint: bool,
     end: PrefixEnd = .ExactAllowed,
+    adapter_id: u32 = 0u32,
     breakpoints: [u64] = [],
 ) -> PrefixLease
     ensures { r =>
+        r.adapter_id == adapter_id &&
         r.matched_tokens <= units.len() &&
         r.kv_lcp_tokens <= units.len() &&
         r.matched_tokens <= r.kv_lcp_tokens &&
@@ -1350,12 +1379,12 @@ pub fn RadixStateCache.match_prefix(
     let now = c.tick
     let bs = c.config.block_size.to_u64()
     if units.is_empty() || bs == 0u64 {
-        return PrefixLease.empty()
+        return PrefixLease.empty(0u64, .None, adapter_id)
     }
 
-    let plan = c.resolve_prefix_path(units, need_checkpoint, end == .ExactAllowed)
+    let plan = c.resolve_prefix_path(units, need_checkpoint, end == .ExactAllowed, adapter_id)
     if need_checkpoint && plan.ckpt_id.is_none() {
-        return PrefixLease.empty(plan.kv_lcp_tokens, plan.pending_ckpt_id)
+        return PrefixLease.empty(plan.kv_lcp_tokens, plan.pending_ckpt_id, adapter_id)
     }
 
     let matched_nodes = plan.nodes
@@ -1453,6 +1482,7 @@ pub fn RadixStateCache.match_prefix(
     let exact_end_hit = matched_tokens > 0u64 && matched_tokens == units.len()
     PrefixLease {
         nodes: matched_nodes,
+        adapter_id,
         gpu_blocks,
         page_gpu_blocks,
         host_kv_nodes,
@@ -1766,6 +1796,7 @@ pub fn RadixStateCache.publish_full_blocks(
     let bs = c.config.block_size.to_u64()
     let side_effects = EvictedResources {}
     let offset = lease.matched_tokens
+    let adapter_id = lease.adapter_id
 
     if bs == 0u64 || units.is_empty() || (units.len() % bs) != 0u64 || units.len() <= offset {
         if checkpoint_id is .Some(cid) {
@@ -1783,7 +1814,7 @@ pub fn RadixStateCache.publish_full_blocks(
     } else {
         (units.len() - offset) / bs
     }
-    if new_gpu_blocks.len() != needed_blocks || (c.config.requires_checkpoint && checkpoint_id.is_some() && c.has_exact_checkpoint_at_units(units)) {
+    if new_gpu_blocks.len() != needed_blocks || (c.config.requires_checkpoint && checkpoint_id.is_some() && c.has_exact_checkpoint_at_units(units, adapter_id)) {
         if checkpoint_id is .Some(cid) {
             side_effects.dropped_checkpoints.push(cid)
         }
@@ -1799,7 +1830,7 @@ pub fn RadixStateCache.publish_full_blocks(
     let valid = for i in 0u64..lease.nodes.len() {
         let nid = lease.nodes[i]
         let .Some(n) = c.nodes.get_view(nid) else { break false }
-        if n.invalidated { break false }
+        if n.invalidated || n.key.adapter_id != adapter_id { break false }
         if i < kept_count && (n.kv_residency != .Gpu || n.gpu_block.is_none()) {
             break false
         }
@@ -1814,6 +1845,7 @@ pub fn RadixStateCache.publish_full_blocks(
                 let block_start = offset - (offset % bs)
                 let ext_key = RadixBlockKey {
                     parent_node: leaf.parent,
+                    adapter_id,
                     units: units[block_start..(block_start + bs)].to_vec(),
                 }
                 if c.dedup_page(ext_key) is .Some(existing_id) {
@@ -1885,7 +1917,7 @@ pub fn RadixStateCache.publish_full_blocks(
         if old_owns_tw {
             if c.nodes.lookup(old_leaf) is .Some(leaf) {
                 let ext_units = units[block_start..(block_start + bs)].to_vec()
-                let new_key = RadixBlockKey { parent_node: leaf.parent, units: ext_units }
+                let new_key = RadixBlockKey { parent_node: leaf.parent, adapter_id, units: ext_units }
                 if c.dedup_page(new_key) is .Some(existing_id) {
                     let existing_blk: Option<u32> = match c.nodes.get_view(existing_id) {
                         .Some(en) => en.gpu_block
@@ -1925,7 +1957,7 @@ pub fn RadixStateCache.publish_full_blocks(
 
     while cur_offset < units.len() && blk_cursor < new_gpu_blocks.len() {
         let block_units = units[cur_offset..(cur_offset + bs)].to_vec()
-        let key = RadixBlockKey { parent_node: parent, units: block_units }
+        let key = RadixBlockKey { parent_node: parent, adapter_id, units: block_units }
         let gpu_blk = new_gpu_blocks[blk_cursor]
         blk_cursor += 1u64
 
@@ -1984,6 +2016,7 @@ pub fn RadixStateCache.publish_full_blocks(
     }
     let refreshed = PrefixLease {
         nodes: out_nodes,
+        adapter_id,
         gpu_blocks: out_gpu_blocks,
         page_gpu_blocks,
         host_kv_nodes: [],
@@ -2022,6 +2055,7 @@ pub fn RadixStateCache.publish_partial_anchor(
     let bs = c.config.block_size.to_u64()
     let side_effects = EvictedResources {}
     let aligned = lease.matched_tokens
+    let adapter_id = lease.adapter_id
     let partial_len = if units.len() > aligned { units.len() - aligned } else { 0u64 }
     let valid = bs > 0u64 && (aligned % bs) == 0u64 && partial_len > 0u64 && partial_len < bs &&
         !lease.owns_tail_writer && ((aligned == 0u64) == (lease.leaf_node == 0u64))
@@ -2031,13 +2065,13 @@ pub fn RadixStateCache.publish_partial_anchor(
                 valid = false
                 break
             }
-            if n.invalidated {
+            if n.invalidated || n.key.adapter_id != adapter_id {
                 valid = false
                 break
             }
         }
     }
-    if !valid || (c.config.requires_checkpoint && c.has_exact_checkpoint_at_units(units)) {
+    if !valid || (c.config.requires_checkpoint && c.has_exact_checkpoint_at_units(units, adapter_id)) {
         c.recycle_gpu_block(partial_gpu_block, mut side_effects)
         if checkpoint_id is .Some(cid) {
             side_effects.dropped_checkpoints.push(cid)
@@ -2050,6 +2084,7 @@ pub fn RadixStateCache.publish_partial_anchor(
     let parent = lease.leaf_node
     let key = RadixBlockKey {
         parent_node: parent,
+        adapter_id,
         units: units[aligned..units.len()].to_vec(),
     }
 
@@ -2206,6 +2241,7 @@ pub fn RadixStateCache.commit_exact_end(
 
     let parent = lease.leaf_node
     let offset = lease.matched_tokens
+    let adapter_id = lease.adapter_id
     let blk_cursor = 0u64
     let (cow_superseded, cow_ckpt) = if lease.detached_partial_leaf != 0u64 {
         (lease.detached_partial_leaf, lease.detached_partial_ckpt)
@@ -2222,7 +2258,7 @@ pub fn RadixStateCache.commit_exact_end(
     // Validate the entire lease and page layout before publishing any block.
     let reject_commit = for nid in lease.nodes {
         let .Some(n) = c.nodes.get_view(nid) else { break true }
-        if n.invalidated { break true }
+        if n.invalidated || n.key.adapter_id != adapter_id { break true }
     } else { bs == 0 || offset > units.len() }
     if !reject_commit {
         let needed_blocks = if offset >= units.len() {
@@ -2238,7 +2274,7 @@ pub fn RadixStateCache.commit_exact_end(
             let rem = units.len() - offset
             (rem + bs - 1u64) / bs
         }
-        reject_commit = new_gpu_blocks.len() < needed_blocks || (c.config.requires_checkpoint && c.has_exact_checkpoint_at_units(units))
+        reject_commit = new_gpu_blocks.len() < needed_blocks || (c.config.requires_checkpoint && c.has_exact_checkpoint_at_units(units, adapter_id))
     }
     if reject_commit {
         for b in new_gpu_blocks {
@@ -2263,6 +2299,7 @@ pub fn RadixStateCache.commit_exact_end(
                 }
                 let new_key = RadixBlockKey {
                     parent_node: leaf.parent,
+                    adapter_id,
                     units: extended_units,
                 }
                 if c.dedup_page(new_key) is .Some(existing_id) {
@@ -2284,6 +2321,7 @@ pub fn RadixStateCache.commit_exact_end(
                 let cow_units = units[block_start..(block_start + cow_len)].to_vec()
                 let cow_key = RadixBlockKey {
                     parent_node: leaf.parent,
+                    adapter_id,
                     units: cow_units,
                 }
                 let gpu_blk = new_gpu_blocks[blk_cursor]
@@ -2303,7 +2341,7 @@ pub fn RadixStateCache.commit_exact_end(
         let rem = units.len() - offset
         let step = if rem >= bs { bs } else { rem }
         let block_units = units[offset..(offset + step)].to_vec()
-        let key = RadixBlockKey { parent_node: parent, units: block_units }
+        let key = RadixBlockKey { parent_node: parent, adapter_id, units: block_units }
         let gpu_blk = new_gpu_blocks[blk_cursor]
         blk_cursor += 1u64
 

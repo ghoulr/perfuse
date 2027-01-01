@@ -10,6 +10,9 @@ pub service QwenLoader {
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
     }
+    fn configure_eagle_rounds(_handle: u64) -> Speculation fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support EAGLE3 rounds" }
+    }
     fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
     }
@@ -35,6 +38,12 @@ pub service QwenLoader {
     fn fitq_table(_handle: u64, _path: [u8]) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "FITQ models require the CUDA backend" }
     }
+    fn load_lora(
+        _handle: u64, _adapter_id: u32, _name: [u8], _data: [u8],
+        _rows: u32, _cols: u32, _dtype: DType, _scale: f32,
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support LoRA" }
+    }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn supports_images(_handle: u64) -> bool { false }
@@ -47,7 +56,20 @@ pub fn load_qwen_model(
     request: LoadRequest,
 ) -> LoadedModel needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let meta = move base_meta
+    meta.validate_lora(request)?
     let caps = meta.resolve_capabilities()?
+    let mtp = request.draft_model == "mtp"
+    if mtp && caps.speculative != .NativeMtp {
+        fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
+    }
+    if request.draft_model == "ngram" {
+        if meta.qwen4.is_some() {
+            fail EngineError.InvalidConfig { msg: "--draft-model ngram is not supported for Qwen4 models" }
+        }
+        if meta.config.use_fp8 != 0u8 {
+            fail EngineError.InvalidConfig { msg: "--draft-model ngram cannot be combined with --fp8" }
+        }
+    }
     let offload_placement = prepare_qwen_options(mut meta, caps, request)?
     let fitq_plan = match parse_quantization_config(meta.quantization_config)? {
         .Fitq(fq) => {
@@ -67,6 +89,7 @@ pub fn load_qwen_model(
         fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
     }
 
+    load_lora_modules(handle, meta)?
     if fitq_plan is .Some(plan) {
         for m in plan.matrices {
             QwenLoader.fitq_matrix(
@@ -78,19 +101,15 @@ pub fn load_qwen_model(
         }
     }
 
-    let mtp = request.draft_model == "mtp"
-    let block_drafts = 0u32
-    if mtp {
-        if caps.speculative != .NativeMtp {
-            fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
-        }
+    let (speculation, draft_label) = if mtp {
         QwenLoader.configure_qwen4_mtp_rounds(handle, request.draft_config)?
+        (qwen_speculation(true, 0u32, request.draft_config), "")
     } else if request.draft_model == "ngram" {
         QwenLoader.configure_draft(handle, 0u32)?
+        (Speculation {}, "spec=ngram")
     } else if !request.draft_model.is_empty() {
-        block_drafts = load_draft_dir(handle, request.draft_model, meta, request.draft_config)?
-    }
-    let speculation = qwen_speculation(mtp, block_drafts, request.draft_config)
+        load_draft_dir(handle, request.draft_model, meta, request.draft_config)?
+    } else { (Speculation {}, "") }
     if request.offload == .Auto && caps.supports_weight_offload {
         offload_placement = auto_offload(handle, meta, request, caps.has_aux_weights, mtp, speculation.max_drafts > 0u32)?
     }
@@ -110,8 +129,7 @@ pub fn load_qwen_model(
     QwenLoader.finalize_model(handle, request.num_kv_blocks, request.block_size)?
     LoadedModel {
         handle, meta, num_kv_blocks: request.num_kv_blocks, block_size: request.block_size,
-        speculation, offload_placement,
-        draft_label: if block_drafts > 0u32 { "spec=dflash2(block=${block_drafts + 1u32})" } else { "" },
+        speculation, offload_placement, draft_label,
         grouped_prefill: QwenLoader.supports_grouped_prefill(handle),
     }
 }
@@ -126,7 +144,7 @@ priv fn prepare_qwen_options(
     let int8_active = int8_prefill && (request.max_batched_tokens == 0u32 || request.max_batched_tokens >= 256u32)
     meta.config.int8_prefill = if int8_active { 1u8 } else { 0u8 }
     meta.offload_mib = 0u32
-    meta.max_batched_tokens = 0u32
+    meta.max_batched_tokens = request.max_batched_tokens
     let .Fixed(budget_mib) = request.offload else { return .None }
     if budget_mib == 0u32 { return .None }
     if !caps.supports_weight_offload {
@@ -173,7 +191,7 @@ pub fn qwen_speculation(mtp: bool, block_drafts: u32, config: MtpConfig) -> Spec
 priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
     let has_vision = m.vision.is_some()
     let has_hybrid = m.qwen4.is_some()
-    let supports_int4_kv = has_hybrid && m.config.head_dim == 256u32
+    let supports_int4_kv = m.config.head_dim == (if has_hybrid { 256u32 } else { 128u32 })
     let supports_exl3 = has_hybrid && is_exl3
 
     let state_mode = PrefixStateMode.PureKv
@@ -200,6 +218,8 @@ priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
     ArchSpec {
         default_model_id: if has_hybrid { "qwen4-35b-a3b" } else if has_vision { "qwen3-vl" } else { "qwen3" },
         state_mode,
+        // A runner can certify online quantization when its scales are batch independent.
+        prefix_stable: m.config.use_fp8 == 0u8,
         tail_context_tokens,
         supports_int4_kv,
         supports_tiered_kv: supports_int4_kv,

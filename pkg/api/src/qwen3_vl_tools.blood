@@ -1,0 +1,183 @@
+namespace api
+
+@derive(Copy)
+priv enum JsonToolPhase { Content, Header, Arguments, End }
+
+@derive(Copy)
+priv struct JsonToolStream {
+    open: u32
+    close: u32
+    index: u64 = 0
+    phase: JsonToolPhase = .Content
+    depth: u64 = 0
+    quoted: bool = false
+    escaped: bool = false
+}
+
+priv fn json_tool_stream(vocab: tokenizer.Vocabulary) -> JsonToolStream fails { Error } {
+    if vocab.added_token_id("<tool_call>") is .Some(open)
+        && vocab.added_token_id("</tool_call>") is .Some(close) && open != close
+    {
+        return JsonToolStream { open, close }
+    }
+    fail Error.Internal { msg: "tokenizer is missing required Qwen3-VL tool tokens" }
+}
+
+// The template writes the name first. Start streaming at the opening brace
+// of arguments, even when the same token also contains part of the first key.
+priv fn json_tool_header(body: str) -> Option<(str, u64)> fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    p.enter_object()?
+    let .Some(key) = p.next_field_key()? else { return .None }
+    if !std.json.key_eq(key, "name") { return .None }
+    let name = p.read_str()?
+    let .Some(args) = p.next_field_key()? else { return .None }
+    if name.is_empty() || !std.json.key_eq(args, "arguments") { return .None }
+    p.enter_object()?
+    .Some((name, p.offset() - 1))
+}
+
+priv fn complete_json_tool(body: str) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    c.next_field()?.is_some() && c.next_field()?.is_some() && c.next_field()?.is_none() && c.at_end()
+}
+
+// Only track the argument boundary here. The JSON parser validates the
+// complete envelope before the call counts towards finish_reason.
+priv fn JsonToolStream.argument_end(mut p: JsonToolStream, body: str, start: u64) -> u64 {
+    for i in start..body.len() {
+        let b = body.byte(i)
+        if p.escaped { p.escaped = false }
+        else if p.quoted && b == '\\' { p.escaped = true }
+        else if b == '"' { p.quoted = !p.quoted }
+        else if !p.quoted && b == '{' { p.depth += 1 }
+        else if !p.quoted && b == '}' {
+            p.depth -= 1
+            if p.depth == 0 {
+                p.phase = .End
+                return i + 1
+            }
+        }
+    }
+    body.len()
+}
+
+priv fn JsonToolStream.append(mut p: JsonToolStream, mut state: OutputState, piece: str, mut delta: AssistantStreamDelta) {
+    let start = state.buffer.len()
+    state.buffer.push(piece)
+    if p.phase is .Header && piece.contains("{") {
+        let .Some((name, at)) = json_tool_header(state.buffer) ?? .None else { return }
+        delta.tool_calls.push(ToolCallDelta {
+            index: p.index, id: .Some("call_${state.req_seq}_${p.index}"), name: .Some(name),
+        })
+        p.phase = .Arguments
+        start = at
+    }
+    if p.phase is .Arguments {
+        let end = p.argument_end(state.buffer, start)
+        if end > start {
+            delta.tool_calls.push(ToolCallDelta { index: p.index, arguments: state.buffer[start..end].clone() })
+        }
+    }
+}
+
+// Hold only the possible separator before the first call. The history
+// template restores it when the client replays the assistant message.
+priv fn json_tool_content(mut pending: str, move text: str) -> str {
+    if text.is_empty() { return "" }
+    if !pending.is_empty() {
+        text = "$pending$text"
+        pending = ""
+    }
+    if !text.ends_with("\n") { return text }
+    pending = "\n"
+    text[0..text.len() - 1].clone()
+}
+
+priv fn JsonToolStream.push(mut p: JsonToolStream, mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32) -> AssistantStreamDelta {
+    let delta = AssistantStreamDelta {}
+    if id == p.open && !p.quoted {
+        if p.phase is .Content {
+            delta.content = json_tool_content(mut state.buffer, state.decoder.flush())
+        } else {
+            state.incomplete_tool_call = true
+            if !(p.phase is .Header) { p.index += 1 }
+        }
+        state.buffer = ""
+        state.decoder = tokenizer.StreamDecoder.new(false)
+        p.phase = .Header
+        p.depth = 0
+    } else if p.phase is .Content {
+        if p.index == 0 {
+            delta.content = json_tool_content(mut state.buffer, state.decoder.push_piece(vocab, id))
+        }
+    } else if id == p.close && !p.quoted {
+        if p.phase is .End && (complete_json_tool(state.buffer) ?? false) {
+            delta.completed_tool_calls = 1
+        } else {
+            state.incomplete_tool_call = true
+        }
+        if !(p.phase is .Header) { p.index += 1 }
+        p.phase = .Content
+        state.decoder = tokenizer.StreamDecoder.new(true)
+        state.buffer = ""
+    } else {
+        let piece = state.decoder.push_piece(vocab, id)
+        p.append(mut state, piece, mut delta)
+    }
+    delta
+}
+
+// The Instruct template has no thinking preamble or reasoning channel.
+pub layer OutputCodec.Qwen3Vl: OutputCodec {
+    fn supports_tools() -> bool { true }
+
+    fn start(vocab: tokenizer.Vocabulary, options: StreamOptions) -> OutputState fails { Error } {
+        if !options.parse_tools { return OutputState {} }
+        OutputState { json_tools: .Some(json_tool_stream(vocab)?) }
+    }
+
+    fn push(mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let .Some(p) = state.json_tools else {
+            return AssistantStreamDelta { content: state.decoder.push_piece(vocab, id) }
+        }
+        let delta = p.push(mut state, vocab, id)
+        state.json_tools = .Some(p)
+        delta
+    }
+
+    fn finish(mut state: OutputState, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let tail = state.decoder.flush()
+        if state.json_tools.take() is .Some(parser) && !(parser.phase is .Content) {
+            let p = parser
+            state.incomplete_tool_call = true
+            let delta = AssistantStreamDelta {}
+            p.append(mut state, tail, mut delta)
+            return delta
+        }
+        state.buffer.push(tail)
+        AssistantStreamDelta { content: std.mem.replace(mut state.buffer, "") }
+    }
+
+    fn compile(
+        spec: StructuredConstraintSpec,
+        tools: [ToolSchema],
+        move index: std.sync.Shared<grammar.VocabIndex>,
+        vocab: tokenizer.Vocabulary,
+        enable_thinking: bool,
+    ) -> Option<grammar.Matcher> fails { Error } {
+        if !(spec is .ToolRequired | .ToolFunction { .. }) {
+            return compile_json_structured_matcher(spec, move index, false, 0u32)?
+        }
+        errdefer std.sync.Shared.release(move index)
+        let ctrl = json_tool_stream(vocab)?
+        let name: Option<str> = if spec is .ToolFunction { name } { .Some(name.clone()) } else { .None }
+        let defs = selected_tool_defs(tools, name)?
+        let compiled = try {
+            grammar.compile_json_tool_call(defs.view_of(), ctrl.open, ctrl.close, name.is_none())?
+        } catch {
+            e => fail map_grammar_error(e)
+        }
+        .Some(grammar.Matcher.new(move index, move compiled))
+    }
+}

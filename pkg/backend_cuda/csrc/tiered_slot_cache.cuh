@@ -1048,6 +1048,7 @@ struct TieredKvLayer {
         host_bytes = 0;
     }
 
+    template<class Tile = qwen4_kv::QuantTileD256>
     void init_with_gpu_slices(
         uint32_t virt_blocks,
         uint32_t gpu_blocks,
@@ -1076,15 +1077,15 @@ struct TieredKvLayer {
         if (v_slots_64 > static_cast<uint64_t>(INT32_MAX) || g_slots_64 > static_cast<uint64_t>(INT32_MAX)) {
             throw std::runtime_error("TieredKvLayer: sub-slot count exceeds int32 range");
         }
-        const size_t s_bytes = static_cast<size_t>(nkv) * static_cast<size_t>(eff_st) * sizeof(qwen4_kv::QuantTileD256);
+        const size_t s_bytes = static_cast<size_t>(nkv) * eff_st * sizeof(Tile);
         if (s_bytes == 0 || (s_bytes % sizeof(uint4)) != 0 || s_bytes > UINT32_MAX) {
             throw std::runtime_error("TieredKvLayer: slot_bytes must be a positive 16-byte multiple");
         }
         try {
             // Contiguous sub-slot layout [num_slots, nkv, slot_tokens] occupies identical total bytes
             // as [num_blocks, nkv, block_size] so Strata L2 / CoW page geometry stays 100% unchanged.
-            const size_t plane_host_bytes = qwen4_kv::kv_layer_bytes(virt_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
-            const size_t plane_gpu_bytes = qwen4_kv::kv_layer_bytes(gpu_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
+            const size_t plane_host_bytes = v_slots_64 * s_bytes;
+            const size_t plane_gpu_bytes = g_slots_64 * s_bytes;
 
             alloc_tiered_host_mapped(host_k_ptr, host_k_dev, host_k_mmap_bytes, plane_host_bytes,
                                      "alloc tiered KV host_k", "map tiered KV host_k device pointer");
@@ -1141,6 +1142,7 @@ struct TieredKvLayer {
         }
     }
 
+    template<class Tile = qwen4_kv::QuantTileD256>
     void init(
         uint32_t virt_blocks,
         uint32_t gpu_blocks,
@@ -1150,8 +1152,8 @@ struct TieredKvLayer {
         uint32_t phys_slot_tokens = 0,
         uint32_t promote_target = DEFAULT_TARGET_PROMOTES
     ) {
-        init_with_gpu_slices(virt_blocks, gpu_blocks, nkv, blk_size, stream,
-                             nullptr, nullptr, phys_slot_tokens, promote_target);
+        init_with_gpu_slices<Tile>(virt_blocks, gpu_blocks, nkv, blk_size, stream,
+                                   nullptr, nullptr, phys_slot_tokens, promote_target);
     }
 
     // Invalidates all GPU hot-cache entries on `stream` without modifying Host Mapped backing.

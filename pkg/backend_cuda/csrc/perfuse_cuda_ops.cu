@@ -1,5 +1,8 @@
 #include "perfuse_cuda_ops.h"
 #include "gpu_compat.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include <hipblaslt/hipblaslt-ext.hpp>
+#endif
 #include "q5_k.cuh"
 #include "cublaslt_plan.cuh"
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
@@ -255,7 +258,7 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    enum Kind { Dense, Prefill, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
+    enum Kind { Dense, Prefill, Stable, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
 
     bool operator==(const GemmKey& o) const {
         return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
@@ -273,9 +276,13 @@ struct GemmKeyHash {
     }
 };
 
-using GemmPlan = perfuse::CublasLtPlan;
+struct GemmPlan : perfuse::CublasLtPlan {
+    enum Kernel { Library, ResidualBf16, SmallFp8, RepeatTile } kernel = Library;
+};
 
 #if defined(__HIP_PLATFORM_AMD__)
+constexpr int stable_tile_rows = 16;
+
 struct GemmCache : std::unordered_map<GemmKey, GemmPlan, GemmKeyHash> {
     hipStream_t owner_stream = nullptr;
 };
@@ -518,6 +525,10 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
 using GemmCache = std::unordered_map<GemmKey, GemmPlan, GemmKeyHash>;
 #endif
 
+#if !defined(__HIP_PLATFORM_AMD__)
+#include "stable_gemm.cuh"
+#endif
+
 const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspace,
                            cudaDataType_t dtype, const GemmKey& key, const void* bias = nullptr) {
     auto it = cache.find(key);
@@ -540,23 +551,27 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         throw std::runtime_error("INT8 split-K requires 16-byte aligned halves");
     }
     const int k_part = split_k ? key.k / 2 : key.k;
+    int rows = key.m;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Even a single hipBLASLt kernel can rotate its K traversal between row
+    // tiles. Batch independent decode tiles over the padded scratch rows.
+    if (key.kind == GemmKey::Stable) rows = stable_tile_rows;
+#endif
     check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, k_part, key.n, key.k), "LayoutA");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, key.m, key.k), "LayoutB");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, rows, key.k), "LayoutB");
     const auto output_type = int8 ? CUDA_R_32I : key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, key.m, key.n), "LayoutC");
-    if (split_k) {
-        // Each input half keeps its original leading dimension. Outputs are disjoint.
-        const int batch = 2;
-        const int64_t out_stride = int64_t(key.m) * key.n;
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, rows, key.n), "LayoutC");
+    if (split_k || key.m > rows) {
+        const int batch = split_k ? 2 : (key.m + rows - 1) / rows;
         auto set_batch = [&](cublasLtMatrixLayout_t desc, int64_t stride) {
             check_cublas(cublasLtMatrixLayoutSetAttribute(
                 desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)), "LayoutBatchCount");
             check_cublas(cublasLtMatrixLayoutSetAttribute(
                 desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)), "LayoutBatchStride");
         };
-        set_batch(plan.a_desc, k_part);
-        set_batch(plan.b_desc, k_part);
-        set_batch(plan.c_desc, out_stride);
+        set_batch(plan.a_desc, split_k ? k_part : 0);
+        set_batch(plan.b_desc, split_k ? k_part : int64_t(rows) * key.k);
+        set_batch(plan.c_desc, int64_t(rows) * key.n);
     }
 
     cublasLtMatmulPreference_t pref = nullptr;
@@ -565,7 +580,7 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         guard(pref, cublasLtMatmulPreferenceDestroy);
     check_cublas(cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
-    if (key.kind == GemmKey::Prefill) {
+    if (key.kind == GemmKey::Prefill || key.kind == GemmKey::Stable) {
         // Split-K changes the reduction order when prefix reuse changes the row count.
 #if !defined(__HIP_PLATFORM_AMD__)
         const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
@@ -574,9 +589,37 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
 #endif
     }
 #if defined(__HIP_PLATFORM_AMD__)
-    plan.algo = select_rocm_gemm_algo(lt, cache.owner_stream, plan, pref, workspace, dtype, output_type, key, bias != nullptr);
+    if (key.kind == GemmKey::Stable && key.m > rows) {
+        // Batch count alone can change the heuristic's split-K choice.
+        auto single = key;
+        single.m = rows;
+        plan.algo = dense_plan(cache, lt, workspace, dtype, single).algo;
+        const float alpha = 1.f, beta = key.accum ? 1.f : 0.f;
+        size_t required = 0;
+        const auto status = hipblaslt_ext::matmulIsAlgoSupported(
+            lt, plan.op_desc, &alpha, plan.a_desc, plan.b_desc, &beta,
+            plan.c_desc, plan.c_desc, plan.algo, required);
+        if (status == HIPBLAS_STATUS_INVALID_VALUE || status == HIPBLAS_STATUS_NOT_SUPPORTED ||
+            (status == HIPBLAS_STATUS_SUCCESS && required > workspace)) {
+            plan.kernel = GemmPlan::RepeatTile;
+        } else {
+            check_cublas(status, "batched projection algorithm");
+        }
+    } else {
+        plan.algo = select_rocm_gemm_algo(lt, cache.owner_stream, plan, pref, workspace, dtype, output_type, key, bias != nullptr);
+    }
 #else
     cublasLtMatmulHeuristicResult_t best{};
+    // Disabling split-K alone still lets cuBLASLt change the reduction order.
+    // Retune tile sizes within the algorithm family used for decode.
+    if (key.kind == GemmKey::Stable && key.m > 16) {
+        auto reference = key;
+        reference.m = 16;
+        best.algo = dense_plan(cache, lt, workspace, dtype, reference).algo;
+        const uint32_t mode = CUBLASLT_SEARCH_LIMITED_BY_ALGO_ID;
+        check_cublas(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_SEARCH_MODE, &mode, sizeof(mode)), "PrefSearchMode");
+    }
     int returned = 0;
     check_cublas(cublasLtMatmulAlgoGetHeuristic(
         lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
@@ -585,6 +628,8 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
     }
     plan.algo = best.algo;
+    if (key.kind == GemmKey::Stable && dtype == CUDA_R_16BF)
+        tune_stable_gemm(lt, plan, workspace, key);
 #endif
     return cache.emplace(key, std::move(plan)).first->second;
 }
@@ -817,6 +862,8 @@ __global__ void gemv_bf16_vec8_kernel(
     int n = blockIdx.x * 4 + warp_id;
     if (n >= N) return;
 
+    X += size_t(blockIdx.y) * M_VAL * K;
+    Y += size_t(blockIdx.y) * M_VAL * N;
     int k_vecs = K >> 3;
     const Bf16x8* w_row = reinterpret_cast<const Bf16x8*>(W + static_cast<size_t>(n) * K);
 
@@ -1158,8 +1205,10 @@ __global__ void fused_rope_gqa_decode_d128_kernel(
     }
 }
 
+#include "dense_kv.cuh"
+
 // General Prefill/Mixed-Batch QK-Norm + RoPE + KV-Scatter kernel.
-template<class T, bool Normalize = true>
+template<class T, bool Normalize = true, bool Int4 = false>
 __global__ void fused_qkv_norm_rope_cache_kernel(
     const T* __restrict__ qkv_buf,
     T* __restrict__ q_buf,
@@ -1169,8 +1218,8 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
     const T* __restrict__ sin_cache,
     const uint32_t* __restrict__ positions,
     const int32_t* __restrict__ slot_mapping,
-    T* __restrict__ k_cache,
-    T* __restrict__ v_cache,
+    std::conditional_t<Int4, dense_kv::Plane, T*> k_cache,
+    std::conditional_t<Int4, dense_kv::Plane, T*> v_cache,
     int num_heads,
     int num_kv_heads,
     int head_dim,
@@ -1214,8 +1263,13 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
             int offset = j >= 60 ? 0 : (j % 3 == 1 ? hw.x : (j % 3 == 2 ? hw.y : 0));
             float cf = float(cos_row[offset * half + j]);
             float sf = float(sin_row[offset * half + j]);
-            q_dst[j] = T(af * cf - bf * sf);
-            q_dst[j + half] = T(bf * cf + af * sf);
+            float lo = af * cf - bf * sf, hi = bf * cf + af * sf;
+            if constexpr (Int4) {
+                lo = qwen4_kv::hadamard32_warp(lo, lane);
+                hi = qwen4_kv::hadamard32_warp(hi, lane);
+            }
+            q_dst[j] = T(lo);
+            q_dst[j + half] = T(hi);
         }
     } else {
         int kv_h = h - num_heads;
@@ -1227,8 +1281,6 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
         int phys_blk = slot / block_size;
         int blk_off = slot % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_h) * block_size + blk_off) * head_dim;
-        T* k_dst = k_cache + kv_base;
-        T* v_dst = v_cache + kv_base;
 
         float sum_sq = 0.0f;
         for (int j = lane; j < half; j += 32) {
@@ -1248,15 +1300,25 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
             int offset = j >= 60 ? 0 : (j % 3 == 1 ? hw.x : (j % 3 == 2 ? hw.y : 0));
             float cf = float(cos_row[offset * half + j]);
             float sf = float(sin_row[offset * half + j]);
-            k_dst[j] = T(af * cf - bf * sf);
-            k_dst[j + half] = T(bf * cf + af * sf);
-
-            v_dst[j] = v_src[j];
-            v_dst[j + half] = v_src[j + half];
+            if constexpr (Int4) {
+                k_cache.write(slot, kv_h, num_kv_heads, j / 32, af * cf - bf * sf);
+                k_cache.write(slot, kv_h, num_kv_heads, (j + half) / 32, bf * cf + af * sf);
+                v_cache.write(slot, kv_h, num_kv_heads, j / 32, float(v_src[j]));
+                v_cache.write(slot, kv_h, num_kv_heads, (j + half) / 32, float(v_src[j + half]));
+            } else {
+                k_cache[kv_base + j] = T(af * cf - bf * sf);
+                k_cache[kv_base + j + half] = T(bf * cf + af * sf);
+                v_cache[kv_base + j] = v_src[j];
+                v_cache[kv_base + j + half] = v_src[j + half];
+            }
         }
     }
 }
 
+#include "bf16_small.cuh"
+#ifdef PERFUSE_SM89
+#include "fp8_small.cuh"
+#endif
 #include "attention.cuh"
 
 // Split only canonical one-token rows. Other batches use the query offsets.
@@ -1285,10 +1347,10 @@ __global__ void paged_attention_d128_kernel(
     int s = 0, attend_len;
     if constexpr (Verify) {
         s = t / (gridDim.x/num_seqs);
-        attend_len = int(context_lens[s])-1 + paths[t].length;
+        attend_len = attention::verified_length(context_lens[s], t, gridDim.x / num_seqs, paths);
     } else if constexpr (Split) {
         s = t;
-        attend_len = context_lens[t];
+        attend_len = context_lens[s];
     } else {
         while (s + 1 < num_seqs && int(query_starts[s+1]) <= t) ++s;
         attend_len = int(context_lens[s]) - (int(query_starts[s+1]) - 1 - t);
@@ -1326,7 +1388,7 @@ __global__ void paged_attention_d128_kernel(
 
     for (int kv_pos = start + sw; kv_pos < attend_len; kv_pos += 8) {
         int phys_blk, blk_off;
-        if (Verify && kv_pos >= int(context_lens[s])-1) {
+        if (Verify && paths && kv_pos >= int(context_lens[s])-1) {
             int slot = paths[t].slots[kv_pos - (int(context_lens[s])-1)];
             phys_blk = slot / 16;
             blk_off = slot % 16;
@@ -1393,7 +1455,7 @@ __global__ void paged_attention_d128_kernel(
         }
     }
     if constexpr (Split) {
-        auto& dst = partials[(size_t(t)*num_heads + head)*gridDim.z + blockIdx.z];
+        auto& dst = partials[(size_t(Verify ? t : s)*num_heads + head)*gridDim.z + blockIdx.z];
         dst.values[tid] = g_val;
         if (!tid) {
             dst.maximum = g_max;
@@ -1673,14 +1735,24 @@ __global__ void quantize_bf16_to_fp8_pad_kernel(
     }
 }
 
-// Ultra-fast 1-block dynamic per-tensor activation quantizer for decode (M_pad * K <= 131072).
+// One block per scale. Decode uses one tensor, multi-LoRA uses one scale per token.
 __global__ void quantize_act_fp8_1blk_kernel(
     const __nv_bfloat16* __restrict__ src,
     uint8_t* __restrict__ dst,
     float* __restrict__ scale_out,
     int active_elems,
-    int padded_elems
+    int padded_elems,
+    int rows = 1
 ) {
+    const size_t offset = size_t(blockIdx.x) * padded_elems;
+    if (blockIdx.x >= rows) {
+        auto* pad = reinterpret_cast<uint2*>(dst + offset);
+        for (int i = threadIdx.x; i < padded_elems / 8; i += blockDim.x) pad[i] = make_uint2(0, 0);
+        return;
+    }
+    src += offset;
+    dst += offset;
+    scale_out += blockIdx.x;
     float amax = 0.0f;
     int vecs = active_elems >> 3;
     const Bf16x8* sv = reinterpret_cast<const Bf16x8*>(src);
@@ -1729,6 +1801,25 @@ __global__ void quantize_act_fp8_1blk_kernel(
             dv[i] = make_uint2(0u, 0u);
         }
     }
+}
+
+// In-place for ordinary projections, out-of-place when adding a residual.
+__global__ void restore_fp8_rows(const Bf16x8* raw, const float* scales, Bf16x8* y,
+                                 int width, bool residual) {
+    const int col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const size_t i = size_t(blockIdx.x) * width + col;
+    const float s = scales[blockIdx.x];
+    const Bf16x8 value = raw[i];
+    Bf16x8 out;
+    if (residual) out = y[i];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 v = __bfloat1622float2(value.v[j]);
+        float2 add = residual ? __bfloat1622float2(out.v[j]) : make_float2(0, 0);
+        out.v[j] = __floats2bfloat162_rn(fmaf(v.x, s, add.x), fmaf(v.y, s, add.y));
+    }
+    y[i] = out;
 }
 
 // Fused 1-block RMSNorm + dynamic per-tensor FP8 quantizer for H == 1024, B <= 32!
@@ -2031,7 +2122,30 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
     }
 }
 
+// Last-token pooling. The compact MRL representation follows the FP16
+// storage round trip before its final normalization.
+__global__ void pool_embedding(const __nv_bfloat16* hidden, float* out, int dim, int width) {
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < dim; i += 32) {
+        float v = float(hidden[i]);
+        sum += v*v;
+    }
+    float inv = rsqrtf(fmaxf(warp_reduce_sum(sum), 1e-16f));
+    sum = 0.f;
+    for (int i = threadIdx.x; i < dim; i += 32) {
+        float v = float(hidden[i])*inv;
+        if (dim < width) v = __half2float(__float2half(v));
+        out[i] = v;
+        sum += v*v;
+    }
+    if (dim < width) {
+        inv = rsqrtf(fmaxf(warp_reduce_sum(sum), 1e-16f));
+        for (int i = threadIdx.x; i < dim; i += 32) out[i] *= inv;
+    }
+}
+
 #include "exl3.cuh"
+#include "lora.cuh"
 #include "linear.cuh"
 #include "fitq_materialize.cuh"
 #include "fitq_load.cuh"
@@ -2212,6 +2326,8 @@ struct SpecRoundTrace {
 
 // Both streams share the same compute buffers. A slot owns all host data until collect.
 struct StepSlot {
+    bool verified = false;
+    uint32_t embedding_dim = 0;
     PinnedBuf metadata;
     PinnedBuf tokens;
     PinnedBuf logit_masks;
@@ -2262,7 +2378,6 @@ struct StepMetadata {
 
 #include "speculative.cuh"
 #include "eagle.cuh"
-#include "qwen4_kv.cuh"
 #include "tiered_slot_cache.cuh"
 #include "tiered_prefetch.cuh"
 #include "grouped_prefill.cuh"
@@ -2306,6 +2421,7 @@ struct KvLayout {
 #include "qwen4_mtp_rounds.cuh"
 #include "qwen4_dflash2.cuh"
 #include "qwen4_dflash2_rounds.cuh"
+#include "eagle_rounds.cuh"
 #include "state_cache.cuh"
 
 static_assert(sizeof(PerfuseCudaDFlash2Config) == 112,
@@ -2472,9 +2588,16 @@ struct PenaltyStatePool {
     }
 };
 
+// The paged kernel reduces the same 64 keys in the same order for a
+// prefill tile, a suffix miss, a decode or a verified candidate.
+bool fixed_attention_layout(const PerfuseCudaModelConfig& cfg, uint32_t page_size) {
+    return cfg.head_dim == 128 && page_size == 16;
+}
+
 struct Qwen3CudaState {
     std::unique_ptr<speculative::Decoder> draft;
     std::unique_ptr<eagle::Model> eagle;
+    std::unique_ptr<eagle::Rounds> eagle_rounds;
     PerfuseCudaModelConfig cfg;
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt_handle = nullptr;
@@ -2482,10 +2605,19 @@ struct Qwen3CudaState {
     static constexpr size_t WORKSPACE_BYTES = 32ULL * 1024ULL * 1024ULL;
     static constexpr int GRAPH_MAX_BATCH = 32;
 
+    // Each eligible projection has a fixed reduction, independent of the
+    // presence of a vision encoder, a draft model or any other requests.
+    bool stable_rows() const {
+        return adapters.max_rank || (!use_exl3 && !qwen4 && fixed_attention_layout(cfg, block_size));
+    }
+
+    bool stable_bf16() const { return stable_rows() && !cfg.use_fp8; }
+
     GemmCache gemm_cache;
     std::unordered_map<int, GraphEntry> decode_graphs;
 
     WeightArena weight_arena;
+    lora::Adapters adapters;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
@@ -2495,6 +2627,7 @@ struct Qwen3CudaState {
 
     void init_vision() {
         encoder->init(*this);
+        adapters.install_vision(*encoder, stream);
         vision_worker = std::make_unique<vision::Worker>(*encoder);
     }
 
@@ -2549,6 +2682,28 @@ struct Qwen3CudaState {
 
     uint32_t num_kv_blocks = 0;
     uint32_t requested_gpu_kv_blocks = 0;
+    bool dense_int4 = false;
+    std::vector<tiered_cache::TieredKvLayer> dense_tiered;
+    tiered_cache::TieredPromoteScratch dense_promote;
+
+    bool int4_kv() const { return qwen4 ? qwen4->use_int4_kv : dense_int4; }
+
+    int dense_kv_row_bytes() const {
+        return dense_int4 ? sizeof(dense_kv::Tile) : cfg.head_dim * sizeof(__nv_bfloat16);
+    }
+
+    size_t dense_kv_page_bytes() const {
+        return size_t(cfg.num_key_value_heads) * block_size * dense_kv_row_bytes();
+    }
+
+    dense_kv::Plane dense_plane(int layer, bool key) const {
+        auto* buf = (key ? k_cache : v_cache)[layer].ptr;
+        if (dense_tiered.empty()) return {buf, dense_kv_row_bytes()};
+        const auto& pool = dense_tiered[layer];
+        return {key ? pool.host_k_dev : pool.host_v_dev, dense_kv_row_bytes(),
+                key ? pool.gpu_k : pool.gpu_v, pool.virt_to_gpu, pool.num_virt_blocks, buf};
+    }
+
     uint32_t block_size = 0;
     int64_t total_kv_slots = 0;
     int graph_max_blocks = 0;
@@ -2570,6 +2725,7 @@ struct Qwen3CudaState {
     DeviceBuf gate_up_buf;
     DeviceBuf mlp_act_buf;
     DeviceBuf act_fp8_buf; // E4M3 quantized activations for SM 8.9 cuBLASLt FP8
+    DeviceBuf fp8_row_scales;
     DeviceBuf d_act_scale; // [1] float dynamic activation scale
     DeviceBuf d_amax_scratch; // [1024] float per-block absmax scratchpad
     DeviceBuf d_amax_slots;   // [2 * num_layers] uint32 per-layer fused absmax slots
@@ -2604,6 +2760,7 @@ struct Qwen3CudaState {
             }
         }
         total += penalty_state.gen_counts.bytes + penalty_state.prompt_seen.bytes;
+        if (eagle_rounds) total += eagle_rounds->tails.bytes;
         return total;
     }
 
@@ -2661,6 +2818,7 @@ struct Qwen3CudaState {
     uint32_t next_slot = 0;
     size_t last_count = 0;
     uint64_t last_step_gpu_us = 0;
+    PerfuseCudaDraftStats last_step_drafts{};
     std::unordered_map<uint64_t, uint64_t> sample_steps;
     uint64_t unseeded_step = 0;
     uint64_t random_seed = (static_cast<uint64_t>(std::random_device{}()) << 32) | std::random_device{}();
@@ -2886,12 +3044,28 @@ struct Qwen3CudaState {
             return result;
         }
         Linear result = load_dense(inputs, group, tied);
+        if (!adapters.pending.empty() && group.begin()->name != "lm_head") {
+            int offset = 0;
+            for (const auto& part : group) {
+                adapters.bind(result.adapters, part.name, inputs, part.outputs, offset);
+                offset += part.outputs;
+            }
+        }
         if (cfg.use_fp8) {
             result.fp8 = quantize_to_fp8(result.dense, result.outputs, result.inputs);
             result.weight.reset();
             result.dense = nullptr;
         }
         return result;
+    }
+
+    void apply_lora(const Linear& op, int rows, const DeviceBuf& input, DeviceBuf& output,
+                    cudaGraphNode_t fork = nullptr) {
+        if (op.adapters.empty()) return;
+        GraphEntry::capture_sibling(stream, fork, [&] {
+            adapters.shrink(stream, op.adapters, rows, op.inputs, input.as<__nv_bfloat16>(), fork != nullptr);
+        });
+        adapters.expand_into(stream, op.adapters, rows, op.outputs, output);
     }
 
     void project(const Linear& op, int rows, const DeviceBuf& input, DeviceBuf& output,
@@ -2919,9 +3093,12 @@ struct Qwen3CudaState {
         }
         if (op.dense) {
             run_gemm(rows, op.outputs, op.inputs, x, op.dense, y, residual, allow_gemv);
+        } else if (stable_rows() && ((op.outputs | op.inputs) & 15) == 0) {
+            return project_fp8_rows(op, rows, x, y, residual);
         } else {
             run_fp8_linear(rows, op.outputs, op.inputs, x, op.fp8, y, residual);
         }
+        apply_lora(op, rows, input, output);
     }
 
     const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate, GemmKey::Kind kind = GemmKey::Dense) {
@@ -2937,6 +3114,24 @@ struct Qwen3CudaState {
         bool accumulate, GemmKey::Kind kind = GemmKey::Dense
     ) {
         const GemmPlan& plan = get_or_create_plan(M, N, K, accumulate, kind);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (plan.kernel == GemmPlan::RepeatTile) {
+            // A single tile always uses the original, unbatched plan.
+            for (int row = 0; row < M; row += stable_tile_rows) {
+                auto* x = static_cast<const __nv_bfloat16*>(X) + size_t(row) * K;
+                auto* y = static_cast<__nv_bfloat16*>(Y) + size_t(row) * N;
+                run_cublas_gemm(stable_tile_rows, N, K, x, W, y, accumulate, kind);
+            }
+            return;
+        }
+#endif
+        if (plan.kernel == GemmPlan::ResidualBf16) {
+            bf16_small::residual<<<dim3(N/16, M/16), 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(X), static_cast<const __nv_bfloat16*>(W),
+                static_cast<__nv_bfloat16*>(Y), N, K);
+            check_cuda(cudaGetLastError(), "BF16 residual projection");
+            return;
+        }
         const float alpha = 1.0f;
         const float beta = accumulate ? 1.0f : 0.0f;
         check_cublas(cublasLtMatmul(
@@ -3010,7 +3205,7 @@ struct Qwen3CudaState {
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "Fp8TransA");
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)), "Fp8TransB");
 #if !defined(__HIP_PLATFORM_AMD__)
-            int8_t fast_accum = 1;
+            int8_t fast_accum = stable_rows() ? 0 : 1;
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)), "Fp8FastAccum");
 #endif
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &init_scale_a, sizeof(init_scale_a)), "Fp8ScaleA");
@@ -3026,6 +3221,14 @@ struct Qwen3CudaState {
                 pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)
             ), "Fp8PrefWorkspace");
 
+#if !defined(__HIP_PLATFORM_AMD__)
+            if (stable_rows()) {
+                // Keep the reduction order independent of the other LoRA requests.
+                const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+                check_cublas(cublasLtMatmulPreferenceSetAttribute(pref,
+                    CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "Fp8PrefReduction");
+            }
+#endif
             constexpr int MAX_HEURS = 16;
             cublasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
             int returned = 0;
@@ -3040,7 +3243,10 @@ struct Qwen3CudaState {
             }
 
             plan.algo = heurs[0].algo;
-            if (returned > 1 && tune_X != nullptr && tune_W != nullptr && tune_Y != nullptr) {
+#if !defined(__HIP_PLATFORM_AMD__)
+            if (stable_rows()) tune_stable_gemm(lt_handle, plan, ws, key);
+#endif
+            if (!stable_rows() && returned > 1 && tune_X != nullptr && tune_W != nullptr && tune_Y != nullptr) {
                 cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
                     const float alpha = 1.0f;
@@ -3132,14 +3338,22 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "quantize_bf16_to_fp8_pad_kernel(act)");
     }
 
-    // Runs cuBLASLt SM 8.9 FP8 GEMM using already-quantized `act_fp8_buf` and `d_act_scale`.
-    void run_cublas_fp8_prequant(
+    // Runs FP8 GEMM using already-quantized `act_fp8_buf` and `d_act_scale`.
+    void run_fp8_prequant(
         int M_pad, int N, int K,
         const Fp8Matrix& W,
         __nv_bfloat16* Y,
         bool accumulate
     ) {
         GemmPlan& plan = get_or_create_fp8_plan(M_pad, N, K, accumulate);
+#ifdef PERFUSE_SM89
+        if (plan.kernel == GemmPlan::SmallFp8) {
+            fp8_small::launch(stream, act_fp8_buf.as<uint8_t>(), W.data.as<uint8_t>(),
+                              W.scale.as<float>(), Y, N, K);
+            check_cuda(cudaGetLastError(), "small FP8 projection");
+            return;
+        }
+#endif
         const float* scale_a_ptr = W.scale.as<float>();
         const float* scale_b_ptr = d_act_scale.as<float>();
         check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_a_ptr, sizeof(scale_a_ptr)), "SetFp8ScaleA");
@@ -3160,6 +3374,33 @@ struct Qwen3CudaState {
             WORKSPACE_BYTES,
             stream
         ), "cublasLtMatmul(fp8)");
+    }
+
+    void project_fp8_rows(const Linear& op, int M, const __nv_bfloat16* X, __nv_bfloat16* Y, bool accumulate) {
+        const int N = op.outputs, K = op.inputs;
+        // Use the same FP8 path for singleton decode and mixed prefill. cuBLASLt
+        // on SM89 uses a scalar activation scale, so apply row scales afterwards.
+        const auto& group = op.adapters;
+        // Shrink and the base projection read the same input and write disjoint buffers.
+        auto fork = group.empty() ? nullptr : GraphEntry::capture_tail(stream);
+        const int padded = (M + 15) & ~15;
+        auto* scales = fp8_row_scales.as<float>();
+        quantize_act_fp8_1blk_kernel<<<padded, 256, 0, stream>>>(
+            X, act_fp8_buf.as<uint8_t>(), scales, K, K, M);
+        check_cuda(cudaGetLastError(), "quantize FP8 rows");
+        // The residual projections (O and down) no longer need the normalized input.
+        auto* raw = accumulate ? normed_buf.as<__nv_bfloat16>() : Y;
+        run_fp8_prequant(padded, N, K, op.fp8, raw, false);
+        if (!group.empty()) {
+            GraphEntry::capture_sibling(stream, fork, [&] {
+                adapters.shrink(stream, group, M, K, X, fork != nullptr);
+            });
+            adapters.restore_expand(stream, group, M, N, raw, scales, Y, accumulate);
+            return;
+        }
+        restore_fp8_rows<<<dim3(M, (N + 1023) / 1024), 128, 0, stream>>>(
+            reinterpret_cast<const Bf16x8*>(raw), scales, reinterpret_cast<Bf16x8*>(Y), N / 8, accumulate);
+        check_cuda(cudaGetLastError(), "restore FP8 rows");
     }
 
     void run_fp8_linear(
@@ -3185,7 +3426,7 @@ struct Qwen3CudaState {
         if ((N & 15) == 0 && (K & 15) == 0) {
             int M_pad = (M + 15) & ~15;
             quantize_act_bf16_to_fp8(X, M, M_pad, K);
-            run_cublas_fp8_prequant(M_pad, N, K, W, Y, accumulate);
+            run_fp8_prequant(M_pad, N, K, W, Y, accumulate);
             return;
         }
 
@@ -3228,6 +3469,10 @@ struct Qwen3CudaState {
         const size_t max_act_k = std::max(H, std::max(Q_DIM, I));
 
         bool moved = false;
+        if (adapters.max_rank) {
+            moved |= adapters.ids.ensure(T_pad * sizeof(uint32_t));
+            moved |= adapters.low.ensure(T_pad * adapters.max_rank * sizeof(float));
+        }
         if (eagle) moved |= eagle->features.ensure(T_pad*3*H*sizeof(__nv_bfloat16));
         if (use_exl3) {
             size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
@@ -3245,6 +3490,8 @@ struct Qwen3CudaState {
         moved |= mlp_act_buf.ensure(T_pad * I * sizeof(__nv_bfloat16));
         if (cfg.use_fp8 != 0) {
             moved |= act_fp8_buf.ensure(std::max<size_t>(T_pad, NS_pad) * max_act_k);
+            if (stable_rows())
+                moved |= fp8_row_scales.ensure(std::max(T_pad, NS_pad) * sizeof(float));
             moved |= d_act_scale.ensure(sizeof(float));
             moved |= d_amax_scratch.ensure(1024 * sizeof(float));
             moved |= d_amax_slots.ensure(static_cast<size_t>(cfg.num_hidden_layers) * 2 * sizeof(uint32_t));
@@ -3274,18 +3521,51 @@ struct Qwen3CudaState {
                           const attention::TreePath* paths = nullptr, bool prefill = false) {
         const auto& lw = layers[l];
         const int NH = cfg.num_attention_heads, NKV = cfg.num_key_value_heads, D = cfg.head_dim;
-        dim3 qk_grid(T, NH + NKV);
-        fused_qkv_norm_rope_cache_kernel<<<qk_grid, 32, 0, stream>>>(
-            qkv_buf.as<Scalar>(), q_buf.as<Scalar>(),
-            lw.q_norm.as<Scalar>(), lw.k_norm.as<Scalar>(),
-            cos_cache.as<Scalar>(), sin_cache.as<Scalar>(),
-            meta.positions, meta.slots,
-            k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-            NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps, image_grid_ptr);
-        check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
+        const size_t tiles64 = (size_t(T) + size_t(num_seqs)*63) / 64;
+        auto scatter = [&](auto k, auto v) {
+            constexpr bool Int4 = std::is_same_v<decltype(k), dense_kv::Plane>;
+            fused_qkv_norm_rope_cache_kernel<Scalar, true, Int4><<<dim3(T, NH + NKV), 32, 0, stream>>>(
+                qkv_buf.as<Scalar>(), q_buf.as<Scalar>(),
+                lw.q_norm.as<Scalar>(), lw.k_norm.as<Scalar>(),
+                cos_cache.as<Scalar>(), sin_cache.as<Scalar>(), meta.positions, meta.slots,
+                k, v, NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps, image_grid_ptr);
+            check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
+        };
 
+        // Prefill, suffix replay and verification use identical softmax tiles for
+        // cacheable rows. KV encoding only changes how the tile is loaded.
+        auto tiled = [&](auto k, auto v) {
+            constexpr bool Int4 = std::is_same_v<decltype(k), dense_kv::Plane>;
+            auto run = [&](auto* queries, int tiles) {
+                using Index = std::remove_cv_t<std::remove_pointer_t<decltype(queries)>>;
+                attention::paged_prefill<Scalar, 64, 1, Int4, Index><<<dim3(tiles, NH), 128, 0, stream>>>(
+                    q_buf.as<Scalar>(), k, v, queries, meta.contexts, meta.tables,
+                    attn_out_buf.as<Scalar>(), num_seqs, NKV, max_blocks_stride);
+            };
+            if (paths) run(paths, T);
+            else run(meta.starts, tiles64);
+        };
+
+        if (dense_int4) {
+            auto k = dense_plane(l, true), v = dense_plane(l, false);
+            scatter(k, v);
+            if (!dense_tiered.empty()) {
+                // Tree candidates use private slots and the real batch's prefix tables.
+                const auto* starts = paths ? StepMetadata(d_meta_packed.ptr, num_seqs, num_seqs, num_seqs).starts
+                                           : meta.starts;
+                tiered_cache::launch_promote_kv(stream, dense_tiered[l].view(), dense_promote,
+                    starts, meta.contexts, meta.tables, nullptr, nullptr,
+                    T, num_seqs, max_blocks_stride, NKV, block_size, 0, 0, false);
+            }
+            tiled(k, v);
+            check_cuda(cudaGetLastError(), "INT4 paged attention");
+            return;
+        }
+        scatter(k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>());
         dim3 attn_grid(T, NH);
-        if (paths && partitions > 1) {
+        if (stable_rows() && fixed_attention_layout(cfg, block_size)) {
+            tiled(k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>());
+        } else if (paths && partitions > 1) {
             auto* partials = attn_partials.as<attention::Partial>();
             int width = T / num_seqs, ratio = NH / NKV;
             int group = width <= 4 && ratio%4 == 0 ? 4 : width <= 8 && ratio%2 == 0 ? 2 : 1;
@@ -3311,12 +3591,11 @@ struct Qwen3CudaState {
                 partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions);
         } else if (D == 128 && block_size == 16 &&
                    ((prefill && max_blocks_stride <= 8) || (T >= 32 && T / num_seqs >= 4))) {
-            // A single warp is cheaper for short prompts. Large tiles use
-            // grid.y for the query dimension, which is limited to 65535.
-            int tiles = int((size_t(T) + size_t(num_seqs)*63) / 64);
+            // A single warp is cheaper for short prompts.
+            int tiles = int(tiles64);
             int group = 1, threads = 128;
             auto kernel = attention::paged_prefill<Scalar, 64>;
-            if (max_blocks_stride <= 8 || tiles > 65535) {
+            if (max_blocks_stride <= 8) {
                 tiles = int((size_t(T) + size_t(num_seqs)*15) / 16);
                 threads = 32;
                 kernel = attention::prefill<Scalar>;
@@ -3325,8 +3604,7 @@ struct Qwen3CudaState {
                 group = (NH/NKV)%2 == 0 && tiles*NH >= 128 ? 2 : 1;
                 kernel = group == 2 ? attention::paged_prefill<Scalar, 16, 2> : attention::paged_prefill<Scalar, 16>;
             }
-            auto grid = threads == 32 ? dim3(tiles, NH) : dim3(NH/group, tiles);
-            kernel<<<grid, threads, 0, stream>>>(
+            kernel<<<dim3(tiles, NH/group), threads, 0, stream>>>(
                 q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                 meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
                 num_seqs, NKV, max_blocks_stride);
@@ -3344,8 +3622,15 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "paged_attention_kernel");
     }
 
-    // Pure decode uses a fixed metadata layout and a graph per batch size.
-    void launch_decode_forward(int B, int partitions) {
+    template<class Scalar>
+    void sample_logits(const StepMetadata& meta, int rows) {
+        sample_logits_kernel<<<rows, 256, 0, stream>>>(
+            logits_buf.as<Scalar>(), meta.sampling, out_tokens_dev.as<uint32_t>(), rows, cfg.vocab_size);
+        check_cuda(cudaGetLastError(), "sample_logits_kernel");
+    }
+
+    // Pure decode uses a fixed metadata layout.
+    void launch_decode_forward(int B, int partitions, bool skip_sample) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int NH = static_cast<int>(cfg.num_attention_heads);
@@ -3364,7 +3649,7 @@ struct Qwen3CudaState {
         const uint32_t* p_context_lens = meta.contexts;
         const int32_t* p_block_tables = meta.tables;
 
-        const bool use_fused_gqa_d128 = partitions == 1 && (D == 128) && (gqa_ratio == 1 || gqa_ratio == 2 || gqa_ratio == 4);
+        const bool use_fused_gqa_d128 = !dense_int4 && partitions == 1 && (D == 128) && (gqa_ratio == 1 || gqa_ratio == 2 || gqa_ratio == 4);
         const bool fp8 = (cfg.use_fp8 != 0);
         const int B_pad = (B + 15) & ~15;
         // Use vectorized GEMV for small batches and cuBLASLt for larger projections.
@@ -3399,7 +3684,7 @@ struct Qwen3CudaState {
 
             // 1. Fused QKV Projection
             if (use_fp8_fused_norm) {
-                run_cublas_fp8_prequant(B_pad, QKV_DIM, H, lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
+                run_fp8_prequant(B_pad, QKV_DIM, H, lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
             } else if (fp8) {
                 run_fp8_linear(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
             } else {
@@ -3443,7 +3728,7 @@ struct Qwen3CudaState {
                         attn_out_buf.as<__nv_bfloat16>(), attn_amax_ptr, act_fp8_buf.as<uint8_t>(),
                         d_act_scale.as<float>(), active_v, padded_v);
                     check_cuda(cudaGetLastError(), "quantize_from_amax_fp8_kernel(attn)");
-                    run_cublas_fp8_prequant(B_pad, H, Q_DIM, lw.o.fp8, hidden_buf.as<__nv_bfloat16>(), true);
+                    run_fp8_prequant(B_pad, H, Q_DIM, lw.o.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 } else {
                     run_fp8_linear(B, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 }
@@ -3468,7 +3753,7 @@ struct Qwen3CudaState {
                 check_cuda(cudaGetLastError(), "fused_gate_up_silu_fp8_vec16_kernel");
             } else if (fp8) {
                 if (use_fp8_fused_norm) {
-                    run_cublas_fp8_prequant(B_pad, 2 * I, H, lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>(), false);
+                    run_fp8_prequant(B_pad, 2 * I, H, lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>(), false);
                 } else {
                     run_fp8_linear(B, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>(), false);
                 }
@@ -3513,7 +3798,7 @@ struct Qwen3CudaState {
 
             if (fp8) {
                 if (use_fp8_fast_amax) {
-                    run_cublas_fp8_prequant(B_pad, H, I, lw.down.fp8, hidden_buf.as<__nv_bfloat16>(), true);
+                    run_fp8_prequant(B_pad, H, I, lw.down.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 } else {
                     run_fp8_linear(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 }
@@ -3529,20 +3814,21 @@ struct Qwen3CudaState {
                 run_gemm(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, hidden_buf.as<__nv_bfloat16>(), true);
                 launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), next_norm_w, next_norm_out, B);
             }
+            if (eagle_rounds) {
+                eagle->save<__nv_bfloat16>(stream, hidden_buf.as<__nv_bfloat16>(), B, H, l+1, cfg.num_hidden_layers);
+            }
         }
 
-        // 6. LM head and sampling
+        // 6. LM head
         if (use_fp8_fused_norm) {
-            run_cublas_fp8_prequant(B_pad, V, H, lm_head.fp8, logits_buf.as<__nv_bfloat16>(), false);
+            run_fp8_prequant(B_pad, V, H, lm_head.fp8, logits_buf.as<__nv_bfloat16>(), false);
         } else if (fp8) {
             run_fp8_linear(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.fp8, logits_buf.as<__nv_bfloat16>(), false);
         } else {
             run_cublas_gemm(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.dense, logits_buf.as<__nv_bfloat16>(), false);
         }
 
-        sample_logits_kernel<<<B, 256, 0, stream>>>(
-            logits_buf.as<__nv_bfloat16>(), meta.sampling, out_tokens_dev.as<uint32_t>(), B, V);
-        check_cuda(cudaGetLastError(), "sample_logits_kernel");
+        if (!skip_sample) sample_logits<__nv_bfloat16>(meta, B);
     }
 
     enum class Pass { Normal, Prime, Tree, Chain };
@@ -3556,8 +3842,8 @@ struct Qwen3CudaState {
         const int I = static_cast<int>(cfg.intermediate_size);
         const int V = static_cast<int>(cfg.vocab_size);
 
-        bool verify = pass == Pass::Tree || pass == Pass::Chain;
-        StepMetadata meta(verify ? draft->metadata.ptr : d_meta_packed.ptr, T, NS, num_seqs);
+        const bool private_kv = pass == Pass::Tree || pass == Pass::Chain;
+        StepMetadata meta(private_kv ? draft->metadata.ptr : d_meta_packed.ptr, T, NS, num_seqs);
         if (pass == Pass::Tree) {
             StepMetadata real(d_meta_packed.ptr, num_seqs, num_seqs, num_seqs);
             meta.contexts = real.contexts;
@@ -3585,10 +3871,12 @@ struct Qwen3CudaState {
             }
         };
         auto project_layer = [&](const Linear& op, const DeviceBuf& input, DeviceBuf& output, bool residual = false) {
-            if (prefill) {
+            if (prefill || stable_bf16()) {
+                auto fork = op.adapters.empty() ? nullptr : GraphEntry::capture_tail(stream);
                 // A single row lets cuBLASLt pick GEMV. Scratch rows are padded to 16.
-                run_cublas_gemm(std::max(T, 2), op.outputs, op.inputs, input.ptr, op.dense,
-                                output.ptr, residual, GemmKey::Prefill);
+                run_cublas_gemm(std::max(T, stable_bf16() ? 16 : 2), op.outputs, op.inputs, input.ptr, op.dense,
+                                output.ptr, residual, stable_rows() ? GemmKey::Stable : GemmKey::Prefill);
+                apply_lora(op, T, input, output, fork);
             } else {
                 project(op, T, input, output, residual);
             }
@@ -3625,10 +3913,11 @@ struct Qwen3CudaState {
                 project_layer(lw.down, mlp_act_buf, hidden_buf, true);
             }
             if (l < 3) media.apply(stream, hidden, H, l + 1);
-            if (eagle && pass != Pass::Normal) {
+            if (eagle && (pass != Pass::Normal || (eagle_rounds && NS))) {
                 eagle->save<Scalar>(stream, hidden, T, H, l+1, cfg.num_hidden_layers);
             }
         }
+        if (eagle_rounds && private_kv) eagle_rounds->save_private(*this, meta, T);
 
         if (NS <= 0) return;
 
@@ -3641,38 +3930,69 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaGetLastError(), "gather final norm");
 
-        project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
+        if (stable_bf16()) {
+            run_cublas_gemm(std::max(NS, 16), V, H, sample_hidden_buf.ptr, lm_head.dense,
+                            logits_buf.ptr, false, GemmKey::Stable);
+        } else {
+            project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
+        }
 
-        if (skip_sample) return;
-
-        sample_logits_kernel<<<NS, 256, 0, stream>>>(
-            logits_buf.as<Scalar>(), meta.sampling, out_tokens_dev.as<uint32_t>(), NS, V);
-        check_cuda(cudaGetLastError(), "sample_logits_kernel");
+        if (!skip_sample) sample_logits<Scalar>(meta, NS);
     }
 
     // At most one warp of partitions per head across the batch. For short
     // contexts and larger batches there is already enough parallel work.
     int decode_partitions(int batch, int pages) const {
-        if (cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
+        if (dense_int4 || stable_rows() || cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
         return 32 / batch;
     }
 
-    void launch_decode(int batch, int partitions) {
+    void launch_decode(int batch, int partitions, bool skip_sample = false) {
         if (use_exl3) {
-            launch_general_forward<__half>(batch, batch, graph_max_blocks, batch, {nullptr, 0, images}, partitions);
+            launch_general_forward<__half>(batch, batch, graph_max_blocks, batch, {nullptr, 0, images},
+                                           partitions, Pass::Normal, skip_sample);
+        } else if (stable_rows()) {
+            // Keep LoRA updates before activation, including the packed gate/up projection.
+            launch_general_forward<__nv_bfloat16>(batch, batch, graph_max_blocks, batch, {nullptr, 0, images},
+                                                  partitions, Pass::Normal, skip_sample);
         } else {
-            launch_decode_forward(batch, partitions);
+            launch_decode_forward(batch, partitions, skip_sample);
         }
+    }
+
+    void launch_eagle_target(int rows, int batch, int stride, bool use_graph) {
+        auto forward = [&] {
+            launch_general_forward<__nv_bfloat16>(rows, batch, stride, rows, {nullptr, 0, images},
+                                                 1, Pass::Normal, true);
+        };
+        if (!use_graph) return forward();
+
+        // Decode owns four positive key ranges and the implicit trees use negative keys.
+        // Share their invalidation on scratch growth, but bound the number of new shapes.
+        constexpr int base = 4 * GRAPH_MAX_BATCH;
+        const int key = base + rows * GRAPH_MAX_BATCH + batch;
+        auto it = decode_graphs.find(key);
+        if (it == decode_graphs.end()) {
+            auto count = std::count_if(decode_graphs.begin(), decode_graphs.end(),
+                                       [](const auto& item) { return item.first > base; });
+            if (count >= GRAPH_MAX_BATCH) return forward();
+            warm_projections(rows);
+            auto entry = GraphEntry::capture(stream, forward, /*allow_oom=*/true);
+            it = decode_graphs.emplace(key, std::move(entry)).first;
+        }
+        if (!it->second.exec) return forward();
+        check_cuda(cudaGraphLaunch(it->second.exec, stream), "launch EAGLE3 target graph");
     }
 
     cudaGraphExec_t speculative_graph(int pages, int batch = 1) {
 #if CUDART_VERSION >= 12080
-        auto shape = eagle::shape_for(batch, use_exl3);
+        auto shape = eagle::shape_for(batch);
         int n = batch*shape.nodes;
-        int partitions = decode_partitions(1, pages);
+        int partitions = decode_partitions(use_exl3 ? 1 : batch, pages);
         int splits = partitions == 1 ? 1 : pages <= 48 ? 8 : 16;
         // Share a fixed partials buffer across all verifier batch sizes.
         splits = std::min(splits, speculative::partials_per_head/n);
+        if (!use_exl3) splits = partitions;
         int key = -(batch*32 + splits);
         auto it = decode_graphs.find(key);
         if (it != decode_graphs.end()) return it->second.exec;
@@ -3706,9 +4026,9 @@ struct Qwen3CudaState {
             if (eagle) eagle->propose<T>(*this, tree, real, extend ? chain : check, shape, arm != 0);
             if (extend) {
                 speculative::prepare_chain<<<2*cfg.num_hidden_layers, 256, 0, stream>>>(
-                    real, chain, total_kv_slots, cfg.max_seq_len, draft->caches.as<uint4*>(), cfg.num_key_value_heads);
+                    real, chain, total_kv_slots, cfg.max_seq_len, draft->caches.as<dense_kv::Plane>(), cfg.num_key_value_heads);
                 int stride = graph_max_blocks+speculative::chain_pages;
-                launch_general_forward<T>(length, 1, stride, length, {nullptr, 0, images}, 1, Pass::Chain);
+                launch_general_forward<T>(length, 1, stride, length, {nullptr, 0, images}, use_exl3 ? 1 : splits, Pass::Chain);
                 speculative::accept_chain<<<1, length, 0, stream>>>(tree, chain, relay,
                     eagle ? eagle->batch_inputs.as<eagle::Inputs>()->lengths : nullptr, eagle ? eagle->scratch : 0);
                 if (eagle) eagle->extend<T>(*this, chain);
@@ -3727,7 +4047,7 @@ struct Qwen3CudaState {
         }
         speculative::capture(stream, entry.graph, [&] {
             speculative::commit<<<dim3(2*cfg.num_hidden_layers, batch), 128, 0, stream>>>(
-                tree, draft->caches.as<uint4*>(), real.slots, cfg.num_key_value_heads);
+                tree, draft->caches.as<dense_kv::Plane>(), real.slots, cfg.num_key_value_heads);
             speculative::advance<<<batch, 1, 0, stream>>>(tree, relay);
         }, &branch.node);
         check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "instantiate speculative graph");
@@ -3742,49 +4062,53 @@ struct Qwen3CudaState {
         const int V = static_cast<int>(cfg.vocab_size);
 
         if (cfg.use_fp8 == 0) {
-            if (lm_head.dense) (void)get_or_create_plan(B, V, H, false);
-            if (!use_exl3 && (B > 4 || (H & 7) || (cfg.intermediate_size & 7) ||
+            const auto kind = stable_bf16() ? GemmKey::Stable : GemmKey::Dense;
+            const int rows = stable_bf16() ? std::max(16, B) : B;
+            if (lm_head.dense) (void)get_or_create_plan(rows, V, H, false, kind);
+            if (!use_exl3 && (rows > 4 || (H & 7) || (cfg.intermediate_size & 7) ||
                               ((cfg.num_attention_heads * cfg.head_dim) & 7))) {
                 const auto& lw = layers.front();
                 auto warm = [&](const Linear& op, bool residual) {
-                    (void)get_or_create_plan(B, op.outputs, op.inputs, residual);
+                    (void)get_or_create_plan(rows, op.outputs, op.inputs, residual, kind);
                 };
                 warm(lw.qkv, false);
                 warm(lw.o, true);
                 warm(lw.gate_up, false);
                 warm(lw.down, true);
             }
-        } else if (B >= 3 && !layers.empty()) {
-            const int I = static_cast<int>(cfg.intermediate_size);
-            const int Q_DIM = static_cast<int>(cfg.num_attention_heads * cfg.head_dim);
-            const int KV_DIM = static_cast<int>(cfg.num_key_value_heads * cfg.head_dim);
-            const int QKV_DIM = Q_DIM + 2 * KV_DIM;
+        } else if ((B >= 3 || stable_rows()) && !layers.empty()) {
             const int B_pad = (B + 15) & ~15;
-            if ((H & 15) == 0 && (I & 15) == 0 && (Q_DIM & 15) == 0 && (QKV_DIM & 15) == 0 && (V & 15) == 0) {
-                const CudaLayerWeights& lw = layers[0];
-                const uint8_t* tx = act_fp8_buf.as<uint8_t>();
-                // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
-                (void)get_or_create_fp8_plan(B_pad, QKV_DIM, H, false, tx, &lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, H, Q_DIM, true, tx, &lw.o.fp8, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, 2 * I, H, false, tx, &lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, H, I, true, tx, &lw.down.fp8, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, V, H, false, tx, &lm_head.fp8, logits_buf.as<__nv_bfloat16>());
-            }
+            const CudaLayerWeights& lw = layers[0];
+            const uint8_t* tx = act_fp8_buf.as<uint8_t>();
+            auto warm_fp8 = [&](const Linear& op, bool residual, __nv_bfloat16* ty) {
+                if ((op.outputs & 15) == 0 && (op.inputs & 15) == 0) {
+                    (void)get_or_create_fp8_plan(B_pad, op.outputs, op.inputs, residual && !stable_rows(), tx, &op.fp8, ty);
+                }
+            };
+            // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
+            warm_fp8(lw.qkv, false, qkv_buf.as<__nv_bfloat16>());
+            warm_fp8(lw.o, true, hidden_buf.as<__nv_bfloat16>());
+            warm_fp8(lw.gate_up, false, gate_up_buf.as<__nv_bfloat16>());
+            warm_fp8(lw.down, true, hidden_buf.as<__nv_bfloat16>());
+            warm_fp8(lm_head, false, logits_buf.as<__nv_bfloat16>());
         }
     }
 
-    cudaGraphExec_t decode_graph(int B, int pages) {
-        int partitions = decode_partitions(B, pages);
-        int key = partitions > 1 ? B + GRAPH_MAX_BATCH : B;
+    cudaGraphExec_t decode_graph(int B, int pages, bool skip_sample = false) {
+        const int partitions = decode_partitions(B, pages);
+        // Masks and penalties share a logits-only graph. Capture it on first use.
+        const int key = B + GRAPH_MAX_BATCH * ((partitions > 1) + 2 * skip_sample);
         auto it = decode_graphs.find(key);
         if (it != decode_graphs.end()) return it->second.exec;
         warm_projections(B);
 
-        auto entry = GraphEntry::capture(stream, [&] { launch_decode(B, partitions); });
+        auto entry = GraphEntry::capture(stream, [&] { launch_decode(B, partitions, skip_sample); });
         return decode_graphs.emplace(key, std::move(entry)).first->second.exec;
     }
 
     void finalize(uint32_t n_blocks, uint32_t blk_size) {
+        if (!adapters.pending.empty() && (qwen4 || use_exl3 || (draft && !eagle)))
+            throw std::runtime_error("LoRA requires a dense BF16 or FP8 model without ngram speculation");
         if (cfg.int8_prefill && (!qwen4 || !use_exl3)) {
             throw std::runtime_error("--int8-prefill requires a Qwen4 EXL3 model");
         }
@@ -3794,6 +4118,9 @@ struct Qwen3CudaState {
         uint64_t total_slots_u64 = static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(blk_size);
         if (total_slots_u64 > static_cast<uint64_t>(INT32_MAX)) {
             throw std::runtime_error("num_kv_blocks * block_size exceeds INT32_MAX");
+        }
+        if (dense_int4 && blk_size != 16) {
+            throw std::runtime_error("dense INT4 KV requires 16-token pages");
         }
         int private_pages = draft ? speculative::chain_pages : 0;
         if (eagle) private_pages = std::max(private_pages, eagle::batch_limit(use_exl3));
@@ -3806,8 +4133,8 @@ struct Qwen3CudaState {
         graph_max_blocks = static_cast<int>((cfg.max_seq_len + blk_size - 1) / blk_size);
 
         if (requested_gpu_kv_blocks > 0) {
-            if (!qwen4 || !qwen4->use_int4_kv) {
-                throw std::runtime_error("gpu_kv_blocks requires Qwen4 with INT4 KV cache");
+            if (!int4_kv()) {
+                throw std::runtime_error("gpu_kv_blocks requires INT4 KV cache");
             }
             if (requested_gpu_kv_blocks > n_blocks) {
                 throw std::runtime_error("gpu_kv_blocks (" + std::to_string(requested_gpu_kv_blocks) +
@@ -3815,14 +4142,13 @@ struct Qwen3CudaState {
             }
         }
 
+        uint32_t hot_blocks = requested_gpu_kv_blocks;
+        if (!hot_blocks && int4_kv() && n_blocks > tiered_cache::AUTO_TIER_TRIGGER_BLOCKS)
+            hot_blocks = tiered_cache::AUTO_GPU_KV_BLOCKS;
+        if (hot_blocks == n_blocks) hot_blocks = 0;
+
         if (qwen4) {
-            if (requested_gpu_kv_blocks > 0) {
-                qwen4->tiered_kv_blocks = (requested_gpu_kv_blocks < n_blocks) ? requested_gpu_kv_blocks : 0u;
-            } else if (qwen4->use_int4_kv && n_blocks > tiered_cache::AUTO_TIER_TRIGGER_BLOCKS) {
-                qwen4->tiered_kv_blocks = tiered_cache::AUTO_GPU_KV_BLOCKS;
-            } else {
-                qwen4->tiered_kv_blocks = 0u;
-            }
+            qwen4->tiered_kv_blocks = hot_blocks;
             if (qwen4_offload) {
                 qwen4_offload->finalize_and_verify();
             }
@@ -3918,7 +4244,10 @@ struct Qwen3CudaState {
             image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
         }
 #endif
+        for (const auto& entries : adapters.pending)
+            if (!entries.empty()) throw std::runtime_error("unsupported LoRA target: " + entries.begin()->first);
         if (eagle) eagle->init(*this);
+        if (eagle_rounds) eagle_rounds->init(cfg.hidden_size, private_pages * speculative::nodes, cfg.num_key_value_heads);
         raw_weights.clear();
 
         size_t half = cfg.head_dim / 2;
@@ -3945,11 +4274,14 @@ struct Qwen3CudaState {
         check_cuda(cudaMemcpy(cos_cache.ptr, host_cos.data(), rope_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload cos");
         check_cuda(cudaMemcpy(sin_cache.ptr, host_sin.data(), rope_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload sin");
 
-        size_t layer_kv_bytes = (size_t(num_kv_blocks) + private_pages)
-            * static_cast<size_t>(cfg.num_key_value_heads)
-            * static_cast<size_t>(block_size)
-            * static_cast<size_t>(cfg.head_dim)
-            * sizeof(__nv_bfloat16);
+        if (hot_blocks) {
+            tiered_cache::check_host_pinned_budget(2 * dense_kv_page_bytes() * num_kv_blocks * cfg.num_hidden_layers);
+            dense_tiered.resize(cfg.num_hidden_layers);
+            for (auto& layer : dense_tiered)
+                layer.init<dense_kv::Tile>(num_kv_blocks, hot_blocks, cfg.num_key_value_heads, block_size, stream);
+            dense_promote.ensure(std::min<int>(hot_blocks, tiered_cache::PROMOTE_MAX_COLD_QUEUE));
+        }
+        const size_t layer_kv_bytes = ((hot_blocks ? 0 : num_kv_blocks) + private_pages) * dense_kv_page_bytes();
         k_cache.resize(cfg.num_hidden_layers);
         v_cache.resize(cfg.num_hidden_layers);
         for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
@@ -3959,10 +4291,16 @@ struct Qwen3CudaState {
 
         if (draft) {
             enable_token_history();
-            draft->init(graph_max_blocks, k_cache, v_cache);
+            std::vector<dense_kv::Plane> planes;
+            for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+                planes.push_back(dense_plane(l, true));
+                planes.push_back(dense_plane(l, false));
+            }
+            draft->init(graph_max_blocks, planes);
         }
         cublas_workspace.ensure(WORKSPACE_BYTES);
         int samples = draft ? speculative::sample_rows : GRAPH_MAX_BATCH;
+        if (eagle_rounds) samples = std::max(samples, eagle::max_round_rows);
         ensure_scratchpads(1024, samples, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
         if (fp8) {
             float one = 1.0f;
@@ -4013,12 +4351,14 @@ struct Qwen3CudaState {
         const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
         const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
         const uint32_t* vocab_masks_ptr, size_t vocab_masks_len, uint32_t vocab_mask_words,
-        const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len, uint32_t has_prefill
+        const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len, uint32_t has_prefill,
+        const uint32_t* adapter_ids, size_t adapter_count, uint32_t embedding_dim
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
         if (slot.pending) throw std::runtime_error("step slot still pending");
-        if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+        if ((eagle_rounds && eagle_rounds->pending) ||
+            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
             (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
             throw std::runtime_error("cannot call submit_step while a speculative round is pending");
         }
@@ -4034,6 +4374,13 @@ struct Qwen3CudaState {
             throw std::runtime_error("invalid query_starts or context_lens");
         }
         const size_t num_seqs = context_lens_len;
+        if (embedding_dim && (embedding_dim > cfg.hidden_size || num_seqs != 1 || sample_token_indices_len ||
+            qwen4 || draft || use_exl3 || cfg.use_fp8 || !adapters.pending.empty()))
+            throw std::runtime_error("pooling requires one dense BF16 input without sampling");
+        if (adapter_count && (!adapter_ids || adapter_count != num_seqs))
+            throw std::runtime_error("adapter count must match sequence count");
+        for (size_t i = 0; i < adapter_count; ++i)
+            if (adapter_ids[i] > adapters.pending.size()) throw std::runtime_error("unknown LoRA adapter");
         if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4) && seq_ids_len != num_seqs)) {
             throw std::runtime_error("seq_ids length mismatch");
         }
@@ -4144,16 +4491,12 @@ struct Qwen3CudaState {
             }
         }
         const bool defer_sample = has_logit_mask || any_penalties;
-        // A cached prompt can have just one token left. Keep it on the prefill path.
-        const bool bf16_prefill = !qwen4 && !use_exl3 && !cfg.use_fp8 && has_prefill;
-        bool is_canonical_decode = !bf16_prefill && !qwen4 && !vision_len && !defer_sample && (token_ids_len == num_seqs)
-            && (sample_token_indices_len == num_seqs)
-            && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
-            && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
-        const bool use_qwen4_decode_graph = qwen4 && !vision_len && (token_ids_len == num_seqs)
-            && (sample_token_indices_len == num_seqs)
-            && (num_seqs >= 1 && num_seqs <= static_cast<size_t>(qwen4::Engine::MAX_DECODE_GRAPH_BATCH))
-            && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
+        const size_t T = token_ids_len, NS = sample_token_indices_len;
+        // Layout describes the forward only. Logit processing selects a sampling
+        // variant after layout validation, independently of the request protocol.
+        const size_t graph_limit = qwen4 ? qwen4::Engine::MAX_DECODE_GRAPH_BATCH : GRAPH_MAX_BATCH;
+        bool decode_layout = !vision_len && T == num_seqs && NS == num_seqs &&
+                             num_seqs <= graph_limit && max_blocks_per_seq <= size_t(graph_max_blocks);
 
         std::vector<uint8_t> vision_seqs;
         uint32_t max_ctx_len = 0, max_q_len = 0;
@@ -4197,16 +4540,11 @@ struct Qwen3CudaState {
                 }
             }
 #endif
-            if (is_canonical_decode) {
-                if (qs != s || qe != s + 1 || sample_token_indices_ptr[s] != s) {
-                    is_canonical_decode = false;
-                } else {
-                    uint32_t p = ctx_len - 1;
-                    int32_t expected_slot = row[p / block_size] * static_cast<int32_t>(block_size) + static_cast<int32_t>(p % block_size);
-                    if (slot_mapping_ptr[s] != expected_slot) {
-                        is_canonical_decode = false;
-                    }
-                }
+            if (decode_layout) {
+                uint32_t p = ctx_len - 1;
+                int32_t slot = row[p / block_size] * int32_t(block_size) + int32_t(p % block_size);
+                decode_layout = qs == s && qe == s + 1 && sample_token_indices_ptr[s] == s &&
+                                slot_mapping_ptr[s] == slot;
             }
         }
         for (size_t i = 0; i < sample_token_indices_len; ++i) {
@@ -4238,11 +4576,10 @@ struct Qwen3CudaState {
                 seq_ids_ptr, num_seqs, vision_seqs);
         }
 
-        const size_t T = token_ids_len, NS = sample_token_indices_len;
-        const size_t stride = (is_canonical_decode || use_qwen4_decode_graph)
+        const size_t stride = decode_layout
             ? static_cast<size_t>(graph_max_blocks) : max_blocks_per_seq;
         const size_t blocks = (num_seqs - 1) * stride + max_blocks_per_seq;
-        const size_t ensure_blocks = use_qwen4_decode_graph ? num_seqs * stride : blocks;
+        const size_t ensure_blocks = qwen4 && decode_layout ? num_seqs * stride : blocks;
         const size_t bytes = StepMetadata::bytes(T, NS, num_seqs, blocks);
         uint32_t grouped_micro_chunk = 0;
         const bool use_grouped_prefill = qwen4 && !qwen4_mtp && !qwen4_dflash2 &&
@@ -4272,9 +4609,12 @@ struct Qwen3CudaState {
         } else {
             ensure_scratchpads(T, NS, num_seqs, blocks);
         }
-        slot.metadata.ensure(bytes);
-        slot.snapshot.ensure(NS * sizeof(uint32_t));
-        slot.tokens.ensure(NS * sizeof(uint32_t));
+        const size_t id_capacity = eagle ? std::max<size_t>(T, speculative::sample_rows) : T;
+        slot.metadata.ensure(bytes + (adapters.max_rank ? id_capacity * sizeof(uint32_t) : 0));
+        size_t result_bytes = embedding_dim ? embedding_dim * sizeof(float) : NS * sizeof(uint32_t);
+        slot.snapshot.ensure(result_bytes);
+        slot.tokens.ensure(result_bytes);
+        slot.embedding_dim = embedding_dim;
         StepMetadata meta(slot.metadata.ptr, T, NS, num_seqs);
         for (size_t i = 0; i < NS; ++i) {
             const auto& p = sampling_ptr[i];
@@ -4297,30 +4637,59 @@ struct Qwen3CudaState {
             std::memcpy(meta.tables + s * stride, block_tables_ptr + s * max_blocks_per_seq,
                         max_blocks_per_seq * sizeof(int32_t));
         }
+        // A cached BF16 prompt can have a single row left. Preserve the prefill
+        // projection when its reduction differs from the decode projection.
+        const bool bf16_prefill = !use_exl3 && !cfg.use_fp8 && has_prefill;
+        const bool dense_graph = !qwen4 && decode_layout && (!bf16_prefill || stable_bf16());
         size_t limit = eagle ? eagle::batch_limit(use_exl3) : 1;
-        bool eligible = !defer_sample && draft && num_seqs == NS && NS <= limit;
-        bool speculate = eligible && draft->active == int(NS) && is_canonical_decode && prev_sample_slots_len;
-        for (size_t i = 0; eligible && i < NS; ++i) {
-            eligible = sampling_ptr[i].temperature == 0 && sample_token_indices_ptr[i] == query_starts_ptr[i+1]-1;
+        bool can_prime = draft && num_seqs == NS && NS <= limit;
+        bool eligible = !defer_sample && can_prime;
+        bool speculate = eligible && draft->active == int(NS) && dense_graph && !has_prefill && prev_sample_slots_len;
+        for (size_t i = 0; can_prime && i < NS; ++i) {
+            can_prime = sample_token_indices_ptr[i] == query_starts_ptr[i+1]-1;
+            eligible &= can_prime && sampling_ptr[i].temperature == 0;
             if (speculate) {
                 const auto& prev = draft->owners[i];
                 speculate = prev_sample_slots_ptr[i] == int(i) && sample_seq_ids_ptr[i] == prev.id &&
+                            prev.adapter == (adapter_count ? adapter_ids[i] : 0u) &&
                             context_lens_ptr[i] == prev.context+1 && positions_ptr[i] == prev.position+1;
             }
         }
         speculate &= eligible;
-        bool prime = eagle && eligible && !speculate;
+        slot.verified = speculate && eagle_rounds;
+        if (slot.verified) {
+            result_bytes = 3 * NS * sizeof(uint32_t);
+            slot.snapshot.ensure(result_bytes);
+            slot.tokens.ensure(result_bytes);
+        }
+        bool prime = eagle && (eligible || (eagle_rounds && can_prime)) && !speculate;
         if (prime && T > NS && prev_sample_slots_len) {
             // Prompt KV projection reads the shifted, explicit token IDs.
             for (size_t i = 1; i < T; ++i) if (prev_sample_slots_ptr[i] >= 0) prime = false;
         }
         auto graph = speculate ? speculative_graph(max_blocks_per_seq, NS) :
-                     is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
+                     dense_graph && (!prime || eagle_rounds) ? decode_graph(T, max_blocks_per_seq, defer_sample) : nullptr;
         const uint32_t bslot = next_slot & 1u;
         const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
         const uint8_t* step_skip_mask_dev = nullptr;
         check_cuda(cudaEventRecord(slot.started, stream), "record step start");
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
+        if (adapters.max_rank) {
+            auto* ids = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(slot.metadata.ptr) + bytes);
+            // A single request can switch from its tree to a full copy chain inside the graph.
+            const size_t adapter_rows = !speculate ? T : NS == 1 ? speculative::chain :
+                NS * eagle::shape_for(static_cast<int>(NS)).nodes;
+            if (speculate) {
+                const size_t width = adapter_rows / num_seqs;
+                for (size_t i = 0; i < num_seqs; ++i)
+                    std::fill(ids + i * width, ids + (i + 1) * width, adapter_count ? adapter_ids[i] : 0u);
+            } else {
+                for (size_t i = 0; i < num_seqs; ++i)
+                    std::fill(ids + query_starts_ptr[i], ids + query_starts_ptr[i+1], adapter_count ? adapter_ids[i] : 0u);
+            }
+            check_cuda(cudaMemcpyAsync(adapters.ids.ptr, ids, adapter_rows * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, stream), "upload LoRA row ids");
+        }
         if (has_logit_mask) {
             const size_t mask_bytes = vocab_masks_len * sizeof(uint32_t);
             const size_t off_bytes = mask_seq_offsets_len * sizeof(int32_t);
@@ -4348,7 +4717,8 @@ struct Qwen3CudaState {
             bool track = eagle ? prime || speculate : eligible;
             draft->active = track ? NS : 0;
             for (int i = 0; i < draft->active; ++i) {
-                draft->owners[i] = {sample_seq_ids_ptr[i], context_lens_ptr[i], positions_ptr[sample_token_indices_ptr[i]]};
+                draft->owners[i] = {sample_seq_ids_ptr[i], context_lens_ptr[i], positions_ptr[sample_token_indices_ptr[i]],
+                                    adapter_count ? adapter_ids[i] : 0u};
             }
         }
         auto prepare_step_penalties = [&]() {
@@ -4444,7 +4814,7 @@ struct Qwen3CudaState {
             } else {
                 qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
                                static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media,
-                               defer_sample);
+                               decode_layout, defer_sample);
             }
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
         } else if (graph) {
@@ -4502,9 +4872,18 @@ struct Qwen3CudaState {
             check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel");
         }
 
+        if (embedding_dim) {
+            const int h = cfg.hidden_size;
+            launch_rmsnorm(hidden_buf.as<__nv_bfloat16>() + (T-1)*h, final_norm.as<__nv_bfloat16>(),
+                           sample_hidden_buf.as<__nv_bfloat16>(), 1);
+            pool_embedding<<<1, 32, 0, stream>>>(sample_hidden_buf.as<__nv_bfloat16>(),
+                slot.snapshot.as<float>(), embedding_dim, h);
+            check_cuda(cudaGetLastError(), "pool last token");
+        }
+
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
         if (NS) {
-            check_cuda(cudaMemcpyAsync(slot.snapshot.ptr, out_tokens_dev.ptr, NS * sizeof(uint32_t),
+            check_cuda(cudaMemcpyAsync(slot.snapshot.ptr, out_tokens_dev.ptr, result_bytes,
                                        cudaMemcpyDeviceToDevice, stream), "snapshot samples");
         }
         if (qwen4_mtp_rounds) {
@@ -4527,8 +4906,8 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");
-        if (NS) {
-            check_cuda(cudaMemcpyAsync(slot.tokens.ptr, slot.snapshot.ptr, NS * sizeof(uint32_t),
+        if (result_bytes) {
+            check_cuda(cudaMemcpyAsync(slot.tokens.ptr, slot.snapshot.ptr, result_bytes,
                                        cudaMemcpyDeviceToHost, copy_stream), "download samples");
         }
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
@@ -4537,8 +4916,13 @@ struct Qwen3CudaState {
             if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid, NS);
             else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid, NS);
         }
+        if (eagle_rounds) {
+            eagle_rounds->after_step(*this, bslot, T, NS, num_seqs, meta,
+                                     adapter_count ? adapter_ids : nullptr, prime, speculate);
+        }
         } catch (...) {
             if (draft) draft->active = 0;
+            if (eagle_rounds) eagle_rounds->primed = 0;
             recover_after_submit_failure();
             // Sampling can overwrite the preceding ticket before priming fails.
             // Invalidate the relay if even its saved copy cannot be restored.
@@ -4578,7 +4962,7 @@ struct Qwen3CudaState {
         return submitted;
     }
 
-    void collect_step(uint32_t index, uint32_t* tokens, size_t count) {
+    void collect_step(uint32_t index, void* tokens, size_t count, bool embedding = false) {
         last_step_gpu_us = 0;
         if (index >= 2 || !slots[index].pending) throw std::runtime_error("invalid or idle step slot");
         StepSlot& slot = slots[index];
@@ -4586,12 +4970,25 @@ struct Qwen3CudaState {
         cudaError_t sync_rc = cudaEventSynchronize(slot.copied);
         if (qwen4) qwen4_grouped_prefill.on_step_collected(index);
         if (sync_rc != cudaSuccess) {
+            if (eagle_rounds) eagle_rounds->poisoned = true;
             if (qwen4_mtp_rounds && qwen4_mtp) qwen4_mtp->poisoned = true;
             if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->poisoned = true;
             check_cuda(sync_rc, "collect step");
         }
-        if (slot.count != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
+        if (bool(slot.embedding_dim) != embedding ||
+            (embedding ? slot.embedding_dim : slot.count) != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
         if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
+        last_step_drafts = {};
+        if (slot.verified) {
+            const auto* drafts = slot.tokens.as<uint32_t>() + count;
+            for (size_t i = 0; i < count; ++i) {
+                if (!drafts[i]) continue;
+                ++last_step_drafts.rounds;
+                last_step_drafts.drafted += drafts[i];
+                last_step_drafts.accepted += drafts[count + i];
+                last_step_drafts.max_drafts = std::max(last_step_drafts.max_drafts, drafts[i]);
+            }
+        }
         float elapsed_ms = 0.0f;
         check_cuda(cudaEventElapsedTime(&elapsed_ms, slot.started, slot.computed), "measure step time");
         if (std::isfinite(elapsed_ms) && elapsed_ms > 0.0f) {
@@ -5129,6 +5526,8 @@ struct Qwen3CudaState {
         uint8_t reset_first
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
+        if (eagle_rounds && eagle_rounds->pending)
+            throw std::runtime_error("cannot seed penalties during an EAGLE3 round");
         if ((seen_tokens_len > 0 && !seen_tokens_ptr) || (gen_tokens_len > 0 && !gen_tokens_ptr)) {
             throw std::runtime_error("null token pointer in seed_penalty_state");
         }
@@ -5211,9 +5610,10 @@ struct Qwen3CudaState {
         if (qwen4) {
             qwen4->append_planes(layout, k_cache, v_cache);
             if (qwen4_mtp) qwen4_mtp->append_planes(layout, *qwen4);
+        } else if (!dense_tiered.empty()) {
+            for (const auto& layer : dense_tiered) layout.add_tiered(layer, dense_kv_page_bytes());
         } else {
-            layout.add_attention(k_cache, v_cache, size_t(cfg.num_key_value_heads) * block_size *
-                                                    cfg.head_dim * sizeof(__nv_bfloat16));
+            layout.add_attention(k_cache, v_cache, dense_kv_page_bytes());
         }
         if (token_history.ptr) layout.add(token_history, block_size * sizeof(uint32_t));
 
@@ -5228,7 +5628,7 @@ struct Qwen3CudaState {
             constexpr size_t MIB = 1024ULL * 1024ULL;
             std::fprintf(stderr,
                 "perfuse: tiered_kv: virt_blocks=%u, gpu_hot_blocks=%u, slot_tokens=%u, tiered_kv_gpu_mib=%llu, tiered_kv_host_mib=%llu\n",
-                num_kv_blocks, qwen4->tiered_kv_blocks, qwen4->tiered_slot_tokens(block_size),
+                num_kv_blocks, unsigned(layout.tiered.front().num_gpu_blocks()), unsigned(layout.tiered.front().slot_tokens),
                 static_cast<unsigned long long>((layout.gpu_bytes + MIB - 1) / MIB),
                 static_cast<unsigned long long>((layout.host_bytes + MIB - 1) / MIB));
         } else {
@@ -5249,7 +5649,7 @@ struct Qwen3CudaState {
     PerfuseCudaStatePoolInfo state_pool_info() const {
         if (!finalized) throw std::runtime_error("model must be finalized before querying state pool info");
         PerfuseCudaStatePoolInfo info{};
-        info.kv_page_bytes_gpu = (qwen4 && qwen4->tiered_kv_active() && num_kv_blocks > 0)
+        info.kv_page_bytes_gpu = tiered_invalidator.active()
             ? ((tiered_gpu_kv_total_bytes + num_kv_blocks - 1) / num_kv_blocks)
             : kv_pool.gpu_page_bytes;
         info.kv_page_bytes_host = kv_pool.host_page_stride;
@@ -5563,6 +5963,7 @@ struct Qwen3CudaState {
         if (!sync_ok && qwen4_mtp) {
             qwen4_mtp->poisoned = true;
         }
+        if (!sync_ok && eagle_rounds) eagle_rounds->poisoned = true;
         if (!sync_ok && qwen4_dflash2_rounds) {
             qwen4_dflash2_rounds->poisoned = true;
         }
@@ -5685,6 +6086,11 @@ void perfuse_cuda_asr_destroy(uint64_t handle) {
     delete reinterpret_cast<cohere::Engine*>(static_cast<uintptr_t>(handle));
 }
 
+int32_t perfuse_cuda_fp8_prefix_stable(const PerfuseCudaModelConfig* cfg, uint32_t block_size) {
+    return cfg && fixed_attention_layout(*cfg, block_size) &&
+           ((cfg->hidden_size | cfg->intermediate_size | cfg->vocab_size) & 15) == 0;
+}
+
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle) {
     return ffi_call([&]() -> int32_t {
         if (!out_handle) { set_error("out_handle is null"); return -1; }
@@ -5726,11 +6132,18 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
         if (!state || state->finalized || state->draft || state->qwen4_dflash2 || !state->raw_weights.empty()) {
             throw std::runtime_error("configure speculation once before loading weights");
         }
-        if (state->qwen4 || CUDART_VERSION < 12080 || state->cfg.use_fp8 || state->cfg.head_dim != 128 ||
+        if (state->qwen4 || CUDART_VERSION < 12080 || state->cfg.head_dim != 128 ||
             state->cfg.max_seq_len > INT_MAX - (speculative::max_batch+1)*eagle::candidates) {
-            throw std::runtime_error("speculation requires CUDA 12.8+, 128-wide heads and BF16 or EXL3");
+            throw std::runtime_error("speculation requires CUDA 12.8+ and 128-wide heads");
         }
-        if (vocab_size) {
+        if (!vocab_size) {
+            if (state->cfg.use_fp8 || !state->adapters.pending.empty()) {
+                throw std::runtime_error("ngram speculation requires BF16 or EXL3 without LoRA");
+            }
+        } else {
+            if (state->use_exl3 && !state->adapters.pending.empty()) {
+                throw std::runtime_error("LoRA requires a dense BF16 or FP8 model");
+            }
             const auto& c = state->cfg;
             if (vocab_size > c.vocab_size || vocab_size < eagle::beam || vocab_size > 65535 ||
                 c.hidden_size % 256 || c.hidden_size > 8192 || c.intermediate_size % 8 ||
@@ -5744,12 +6157,24 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
     });
 }
 
+int32_t perfuse_cuda_configure_eagle_rounds(uint64_t handle, uint32_t* max_sequences) {
+    return ffi_call([&]() -> int32_t {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (!state || !max_sequences || !state->eagle || state->use_exl3 || state->finalized || state->eagle_rounds) {
+            throw std::runtime_error("configure EAGLE3 rounds once on a dense EAGLE3 model before finalize");
+        }
+        state->eagle_rounds = std::make_unique<eagle::Rounds>();
+        *max_sequences = speculative::max_batch;
+        return 0;
+    });
+}
+
 int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
     clear_error();
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     if (!state || state->cfg.use_fp8 || state->finalized ||
-        state->use_fitq || !state->raw_weights.empty()) {
-        set_error("EXL3 requires an empty model without --fp8 or FITQ");
+        state->use_fitq || state->eagle_rounds || !state->raw_weights.empty()) {
+        set_error("EXL3 requires an empty model without --fp8, FITQ or managed EAGLE3 rounds");
         return -1;
     }
     state->use_exl3 = true;
@@ -5761,7 +6186,7 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
     return ffi_call([&]() -> int32_t {
         if (!handle || !config) { set_error("invalid Qwen4 configuration"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-        if (state->qwen4 || state->draft || state->finalized || !state->raw_weights.empty()) {
+        if (state->qwen4 || state->draft || state->dense_int4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 must be configured once on an empty model without a draft");
         }
         if (state->cfg.use_fp8) {
@@ -6133,13 +6558,17 @@ int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache
         }
         if (kv_cache_dtype == PERFUSE_CUDA_KV_CACHE_FP16) {
             if (state->qwen4) state->qwen4->use_int4_kv = false;
+            else state->dense_int4 = false;
             return 0;
         }
         if (kv_cache_dtype != PERFUSE_CUDA_KV_CACHE_INT4) {
             throw std::runtime_error("unsupported kv_cache_dtype: " + std::to_string(kv_cache_dtype));
         }
         if (!state->qwen4) {
-            throw std::runtime_error("INT4 KV cache is only supported for Qwen4 models");
+            if (state->cfg.head_dim != 128)
+                throw std::runtime_error("INT4 KV requires head_dim == 128 for dense models or 256 for Qwen4");
+            state->dense_int4 = true;
+            return 0;
         }
         if (state->cfg.head_dim != qwen4_kv::HEAD_DIM) {
             throw std::runtime_error("Qwen4 INT4 KV cache requires head_dim == 256 (got " +
@@ -6161,8 +6590,8 @@ int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_bl
             state->requested_gpu_kv_blocks = 0u;
             return 0;
         }
-        if (!state->qwen4 || !state->qwen4->use_int4_kv) {
-            throw std::runtime_error("gpu_kv_blocks requires Qwen4 with INT4 KV cache");
+        if (!state->int4_kv()) {
+            throw std::runtime_error("gpu_kv_blocks requires INT4 KV cache");
         }
         if (gpu_kv_blocks < tiered_cache::MIN_GPU_KV_BLOCKS) {
             throw std::runtime_error("gpu_kv_blocks must be >= " +
@@ -6262,13 +6691,14 @@ int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
 }
 
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
-                                  uint32_t rows, uint32_t cols, uint64_t* out_id) {
+                                  uint32_t rows, uint32_t cols, uint32_t adapter_id, uint64_t* out_id) {
     clear_error();
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
-        state->vision_worker->submit(state->next_image, data, len, rows, cols);
+        if (adapter_id > state->adapters.pending.size()) throw std::runtime_error("unknown vision adapter");
+        state->vision_worker->submit(state->next_image, data, len, rows, cols, adapter_id);
         *out_id = state->next_image++;
         return 0;
     } catch (const std::exception& e) {
@@ -6303,6 +6733,20 @@ void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {
     if (state->vision_worker) state->vision_worker->release(id);
 #endif
     state->images.erase(id);
+}
+
+int32_t perfuse_cuda_load_lora(uint64_t handle, uint32_t id, const uint8_t* name, size_t name_len,
+                               const uint8_t* data, size_t bytes,
+                               uint32_t rows, uint32_t cols, uint32_t dtype, float scale) {
+    return ffi_call([&] {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (!state || state->finalized) throw std::runtime_error("invalid LoRA load state");
+        if (state->draft && !state->eagle)
+            throw std::runtime_error("LoRA is not supported with ngram speculation");
+        state->adapters.load(id, std::string(reinterpret_cast<const char*>(name), name_len),
+            data, bytes, rows, cols, dtype, scale);
+        return 0;
+    });
 }
 
 int32_t perfuse_cuda_load_weight(
@@ -6455,6 +6899,7 @@ int32_t perfuse_cuda_is_healthy(uint64_t handle) {
     if (handle == 0) return 0;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     if (!state->finalized) return 0;
+    if (state->eagle_rounds && state->eagle_rounds->poisoned) return 0;
     if (state->qwen4_mtp && state->qwen4_mtp->poisoned) return 0;
     if (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->poisoned) return 0;
     if (cudaPeekAtLastError() != cudaSuccess) return 0;
@@ -6535,8 +6980,11 @@ int32_t perfuse_cuda_working_pool_budget(uint64_t handle, PerfuseCudaWorkingPool
         info.active_slots = static_cast<uint32_t>(state->penalty_state.standalone_seq_map.size());
         info.pool_capacity = static_cast<uint32_t>(cur_cap);
         info.max_graph_batch = static_cast<uint32_t>(Qwen3CudaState::GRAPH_MAX_BATCH);
-        info.slot_bytes = static_cast<uint64_t>(penalty_slot);
-        info.grow_overlap_bytes = penalty_slot;
+        const auto* rounds = state->eagle_rounds.get();
+        const size_t tail = rounds ? rounds->slot_bytes() : 0;
+        info.slot_bytes = penalty_slot + tail;
+        info.grow_overlap_bytes = std::max(penalty_slot, tail);
+        if (rounds) info.grow_overhead_bytes = (cur_cap - rounds->progress.size()) * tail;
     }
     *out = info;
     return 0;
@@ -6555,6 +7003,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
             return -1;
         }
         if (state->slots[0].pending || state->slots[1].pending ||
+            (state->eagle_rounds && state->eagle_rounds->pending) ||
             (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
             (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending) ||
             (state->qwen4 && !state->qwen4->seq_map.empty()) ||
@@ -6593,6 +7042,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
             trimmed = true;
         } else if (!state->qwen4 && state->penalty_state.capacity > std::max(4, keep)) {
             state->decode_graphs.clear();
+            if (state->eagle_rounds) state->eagle_rounds->trim();
             state->penalty_state.trim_pool_if_idle(keep, state->stream);
             trimmed = true;
         }
@@ -6623,7 +7073,7 @@ int32_t perfuse_cuda_submit_batch(
     const uint32_t* vocab_masks_ptr, size_t vocab_masks_len,
     uint32_t vocab_mask_words,
     const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len,
-    uint32_t has_prefill, uint32_t* out_slot
+    uint32_t has_prefill, const uint32_t* adapter_ids, size_t adapter_count, uint32_t embedding_dim, uint32_t* out_slot
 ) {
     clear_error();
     if (handle == 0) { set_error("invalid model handle"); return -1; }
@@ -6644,7 +7094,7 @@ int32_t perfuse_cuda_submit_batch(
             sample_seq_ids_ptr, sample_seq_ids_len,
             sampling_ptr, sampling_len, vision_ptr, vision_len,
             vocab_masks_ptr, vocab_masks_len, vocab_mask_words,
-            mask_seq_offsets_ptr, mask_seq_offsets_len, has_prefill
+            mask_seq_offsets_ptr, mask_seq_offsets_len, has_prefill, adapter_ids, adapter_count, embedding_dim
         );
         return 0;
     } catch (const std::exception& e) {
@@ -6687,7 +7137,15 @@ int32_t perfuse_cuda_submit_step(
         sample_seq_ids_ptr, sample_seq_ids_len,
         sampling_ptr, sampling_len,
         vision_ptr, vision_len,
-        nullptr, 0, 0, nullptr, 0, token_ids_len > context_lens_len, out_slot);
+        nullptr, 0, 0, nullptr, 0, token_ids_len > context_lens_len, nullptr, 0, 0, out_slot);
+}
+
+int32_t perfuse_cuda_collect_embedding(uint64_t handle, uint32_t slot, float* out, size_t count) {
+    return ffi_call([&] {
+        if (!handle) throw std::runtime_error("invalid model handle");
+        reinterpret_cast<Qwen3CudaState*>(handle)->collect_step(slot, out, count, true);
+        return 0;
+    });
 }
 
 int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* tokens, size_t count) {
@@ -6696,6 +7154,11 @@ int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* toke
         reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->collect_step(slot, tokens, count);
         return 0;
     });
+}
+
+void perfuse_cuda_last_step_drafts(uint64_t handle, PerfuseCudaDraftStats* stats) {
+    if (handle && stats)
+        *stats = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->last_step_drafts;
 }
 
 uint64_t perfuse_cuda_last_step_gpu_us(uint64_t handle) {
@@ -6773,6 +7236,7 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
     if (!preserve_rng) {
         state->sample_steps.erase(seq_id);
     }
+    if (state->eagle_rounds) state->eagle_rounds->release(*state, seq_id);
     state->penalty_state.release_seq(seq_id, state->qwen4 != nullptr);
     if (state->qwen4) {
         if (((state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
@@ -6977,6 +7441,7 @@ int32_t perfuse_cuda_submit_speculative_round_masked(
 ) {
     static_assert(sizeof(PerfuseCudaSamplingParams) == 28, "PerfuseCudaSamplingParams ABI layout must be 28 bytes");
     static_assert(sizeof(PerfuseCudaSpecSeq) == 72, "PerfuseCudaSpecSeq ABI layout must be 72 bytes");
+    static_assert(offsetof(PerfuseCudaSpecSeq, adapter_id) == 68, "PerfuseCudaSpecSeq.adapter_id offset mismatch");
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
@@ -6987,6 +7452,7 @@ int32_t perfuse_cuda_submit_speculative_round_masked(
         if (mutated_gpu) {
             state->recover_after_submit_failure();
             state->last_count = 0;
+            if (state->eagle_rounds) state->eagle_rounds->primed = 0;
             if (state->qwen4 && !mutated_seq_slots.empty()) {
                 for (size_t i = 0; i < num_seqs; ++i) {
                     state->qwen4->set_committed_len(seqs[i].seq_id, 0u);
@@ -7007,14 +7473,18 @@ int32_t perfuse_cuda_submit_speculative_round_masked(
     };
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
-        if (!state->finalized || !state->qwen4) {
-            throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        if (!state->finalized || (!state->qwen4 && !state->eagle_rounds)) {
+            throw std::runtime_error("speculative rounds mode is not enabled and finalized");
         }
         if (!seqs || num_seqs == 0) {
             throw std::runtime_error("submit_speculative_round requires non-empty seqs");
         }
         const bool any_step_pending = state->slots[0].pending || state->slots[1].pending;
-        if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
+        if (state->eagle_rounds) {
+            *out_slot = state->eagle_rounds->submit(
+                *state, any_step_pending, seqs, num_seqs, block_tables, block_tables_len,
+                external_draft_tokens, external_draft_tokens_len, out_drafts, out_drafts_len, mutated_gpu);
+        } else if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
             *out_slot = state->qwen4_dflash2_rounds->submit_speculative_round(
                 *state, *state->qwen4, *state->qwen4_dflash2,
                 any_step_pending,
@@ -7072,10 +7542,14 @@ int32_t perfuse_cuda_collect_speculative_round_masked(
     return ffi_call([&]() -> int32_t {
         if (!handle) { set_error("invalid model handle"); return -1; }
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        if (!state->finalized || !state->qwen4) {
-            throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        if (!state->finalized || (!state->qwen4 && !state->eagle_rounds)) {
+            throw std::runtime_error("speculative rounds mode is not enabled and finalized");
         }
-        if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
+        if (state->eagle_rounds) {
+            state->eagle_rounds->collect(
+                *state, slot, masks, masks_len, out_tokens, out_tokens_len, out_counts, out_counts_len,
+                out_suffix_ready, out_suffix_ready_len);
+        } else if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
             state->qwen4_dflash2_rounds->collect_speculative_round(
                 *state, *state->qwen4, slot,
                 masks, masks_len, out_tokens, out_tokens_len, out_counts, out_counts_len,

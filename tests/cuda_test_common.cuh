@@ -22,6 +22,18 @@ inline void check_cuda(cudaError_t err, const char* what) {
     }
 }
 
+inline bool gpu_supports_fp8() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    int dev = 0, major = 0, minor = 0;
+    check_cuda(cudaGetDevice(&dev), "fp8 test device");
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "fp8 test cc major");
+    check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "fp8 test cc minor");
+    return major > 8 || (major == 8 && minor >= 9);
+#endif
+}
+
 inline void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("FAILED: " + msg);
 }

@@ -1,0 +1,103 @@
+namespace api
+
+priv fn parse_lora_module_spec(spec: str) -> core.LoraModule fails { core.EngineError } {
+    let eq = try {
+        spec.find("=")?
+    } catch {
+        NotFound => fail core.EngineError.InvalidConfig { msg: "invalid --lora-modules entry '$spec' (expected name=dir)" }
+    }
+    let name = spec[0u64..eq].clone()
+    let path = spec[(eq + 1u64)..spec.len()].clone()
+    if name.trim().is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "empty adapter name in --lora-modules entry '$spec'" }
+    }
+    if path.trim().is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "empty adapter path in --lora-modules entry '$spec'" }
+    }
+    core.LoraModule { name, path }
+}
+
+priv fn push_lora_module(mut modules: Vec<core.LoraModule>, spec: str) fails { core.EngineError } {
+    let parsed = parse_lora_module_spec(spec)?
+    for existing in modules {
+        if existing.name == parsed.name {
+            fail core.EngineError.InvalidConfig { msg: "duplicate --lora-modules name: ${parsed.name}" }
+        }
+    }
+    modules.push(move parsed)
+}
+
+/// Parses `--lora-modules NAME=DIR [NAME2=DIR2 ...]` or `--lora-modules=NAME=DIR`.
+pub fn take_lora_modules_flag(
+    args: Vec<str>,
+    mut i: u64,
+    mut modules: Vec<core.LoraModule>,
+) -> bool fails { core.EngineError }
+    requires i < args.len()
+{
+    let arg = args[i]
+    if arg == "--lora-modules" {
+        let next = i + 1u64
+        if next >= args.len() || args[next].starts_with("-") {
+            fail core.EngineError.InvalidConfig { msg: "missing value for --lora-modules" }
+        }
+        while next < args.len() && !args[next].starts_with("-") {
+            push_lora_module(mut modules, args[next])?
+            next += 1u64
+        }
+        i = next
+        return true
+    }
+    let prefix = "--lora-modules="
+    if arg.starts_with(prefix) {
+        push_lora_module(mut modules, arg[prefix.len()..arg.len()])?
+        i += 1u64
+        return true
+    }
+    false
+}
+
+pub fn extract_lora_names(
+    modules: [core.LoraModule],
+    base_model_id: str,
+    asr_enabled: bool,
+    asr_file_id: str,
+    asr_live_id: str,
+) -> Vec<str> fails { core.EngineError } {
+    core.validate_lora_modules(modules)?
+    let names: Vec<str> = Vec.with_capacity(modules.len())
+    for m in modules {
+        if m.name == base_model_id {
+            fail core.EngineError.InvalidConfig { msg: "LoRA module name '${m.name}' conflicts with base model id '$base_model_id'" }
+        }
+        if asr_enabled && ((!asr_file_id.is_empty() && m.name == asr_file_id) || (!asr_live_id.is_empty() && m.name == asr_live_id)) {
+            fail core.EngineError.InvalidConfig { msg: "LoRA module name '${m.name}' conflicts with ASR model id" }
+        }
+        names.push(m.name.clone())
+    }
+    names
+}
+
+priv fn resolve_model_adapter(requested: str, base_model_id: str, lora_names: [str]) -> u32 fails { Error } {
+    if requested == base_model_id {
+        return 0u32
+    }
+    for i in 0u64..lora_names.len() {
+        if lora_names[i] == requested {
+            return (i + 1u64).to_u32()
+        }
+    }
+    if lora_names.is_empty() {
+        fail Error.NotFound {
+            msg: "model '$requested' not found; loaded model is '$base_model_id'",
+        }
+    }
+    let available = base_model_id.clone()
+    for name in lora_names {
+        available.push(", ")
+        available.push(name)
+    }
+    fail Error.NotFound {
+        msg: "model '$requested' not found; loaded models: $available",
+    }
+}

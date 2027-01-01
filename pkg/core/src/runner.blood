@@ -39,6 +39,7 @@ pub fn StepWork.prefill_kv(w: StepWork) -> u64 {
 
 pub struct StepBatch {
     pub work: StepWork = StepWork {}
+    pub embedding_dim: u32 = 0u32
     pub vision: Vec<VisionSlice> = []
     pub token_ids: Vec<u32>
     pub prev_sample_slots: Vec<i32>
@@ -47,6 +48,7 @@ pub struct StepBatch {
     pub query_starts: Vec<u32>
     pub context_lens: Vec<u32>
     pub seq_ids: Vec<u64> = []
+    pub adapter_ids: Vec<u32> = []
     pub block_tables: Vec<i32>
     pub max_blocks_per_seq: u32
     pub sample_token_indices: Vec<u32>
@@ -75,6 +77,7 @@ pub fn StepBatch.new() -> StepBatch {
 
 pub fn StepBatch.clear(mut b: StepBatch) {
     b.work = StepWork {}
+    b.embedding_dim = 0u32
     b.vision.clear()
     b.token_ids.clear()
     b.prev_sample_slots.clear()
@@ -83,6 +86,7 @@ pub fn StepBatch.clear(mut b: StepBatch) {
     b.query_starts.clear()
     b.context_lens.clear()
     b.seq_ids.clear()
+    b.adapter_ids.clear()
     b.block_tables.clear()
     b.max_blocks_per_seq = 0u32
     b.sample_token_indices.clear()
@@ -106,6 +110,15 @@ pub linear struct SpecRoundTicket {
     priv slot: u32
     priv num_samples: u64
     priv num_seqs: u64
+}
+
+/// Verified proposals from a completed step, before cancellation and stop filtering.
+@repr(C) @derive(Copy)
+pub struct DraftReport {
+    pub rounds: u32 = 0u32
+    pub drafted: u32 = 0u32
+    pub accepted: u32 = 0u32
+    pub max_drafts: u32 = 0u32
 }
 
 pub const MAX_SPEC_DRAFTS: u32 = 32u32
@@ -137,6 +150,7 @@ pub struct SpecSeq {
     pub block_count: u32 = 0u32
     pub proposal_offset: u32 = 0u32
     pub sampling: SamplingParams = SamplingParams {}
+    pub adapter_id: u32 = 0u32
 }
 
 pub struct SpecRoundBatch {
@@ -227,6 +241,10 @@ pub linear struct KvTransferTicket {
 @derive(Copy, Eq)
 pub struct Speculation {
     pub max_drafts: u32 = 0u32
+    pub max_sequences: u32 = std.u32.MAX
+    pub supports_adapters: bool = false
+    /// The ordinary step already verifies a tree for unmodified greedy samples.
+    pub inline_greedy: bool = false
     /// Exact, optional history-match width for one unconstrained sequence.
     pub suffix_drafts: u32 = 0u32
     pub full_width_single: bool = false
@@ -235,6 +253,17 @@ pub struct Speculation {
     /// Soft verification row budget for adaptive, non-uniform batches. Zero disables it.
     pub ragged_verify_budget: u32 = 0u32
     pub external_proposals: bool = false
+}
+
+pub fn Speculation.can_verify(spec: Speculation, adapter_id: u32) -> bool {
+    spec.max_drafts > 0u32 && (adapter_id == 0u32 || spec.supports_adapters)
+}
+
+pub fn Speculation.can_inline(spec: Speculation, sampling: SamplingParams, masked: bool) -> bool
+ensures { inline => !inline || (!masked && sampling.temperature == 0.0f32) } {
+    spec.inline_greedy && !masked && sampling.temperature == 0.0f32 &&
+        sampling.presence_penalty == 0.0f32 && sampling.frequency_penalty == 0.0f32 &&
+        sampling.repetition_penalty == 1.0f32
 }
 
 pub struct LoadRequest {
@@ -268,8 +297,12 @@ pub service ModelRunner {
     fn image_ready(_handle: u64, _id: u64) -> bool fails { EngineError } { true }
     fn release_image(_handle: u64, _id: u64) {}
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
+    fn collect_embedding(_handle: u64, _slot: u32, mut _out: [f32]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support pooling" }
+    }
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError }
     fn last_step_gpu_us(_handle: u64) -> u64 { 0u64 }
+    fn last_step_drafts(_handle: u64) -> DraftReport { DraftReport {} }
     fn try_grouped_prefill(
         _handle: u64,
         _seq_id: u64,
@@ -506,6 +539,12 @@ pub fn LoadedModel.submit_step(
     m: LoadedModel,
     batch: StepBatch,
 ) -> StepTicket needs { ModelRunner } fails { EngineError } {
+    let num_seqs = if batch.query_starts.is_empty() { 0u64 } else { batch.query_starts.len() - 1u64 }
+    if !batch.adapter_ids.is_empty() && batch.adapter_ids.len() != num_seqs {
+        fail EngineError.InvalidConfig {
+            msg: "step batch adapter_ids length ${batch.adapter_ids.len()} must match sequence count $num_seqs"
+        }
+    }
     let slot = ModelRunner.submit_step(m.handle, batch)?
     StepTicket {
         owner: m.handle,
@@ -524,6 +563,11 @@ requires ticket.owner == m.handle && out_tokens.len() == ticket.num_samples.to_u
     let StepTicket { slot, .. } = move ticket
     ModelRunner.collect_step(m.handle, slot, mut out_tokens)?
     ModelRunner.last_step_gpu_us(m.handle)
+}
+
+pub fn LoadedModel.last_step_drafts(m: LoadedModel) -> DraftReport needs { ModelRunner } {
+    if !m.speculation.inline_greedy { return DraftReport {} }
+    ModelRunner.last_step_drafts(m.handle)
 }
 
 pub fn LoadedModel.try_grouped_prefill(
@@ -554,12 +598,16 @@ pub fn LoadedModel.submit_speculative_round(
     if !m.speculative_rounds() {
         fail EngineError.InvalidConfig { msg: "speculative rounds are not configured on this model" }
     }
-    if batch.seqs.is_empty() {
-        fail EngineError.InvalidConfig { msg: "speculative round batch must not be empty" }
+    if batch.seqs.is_empty() || batch.seqs.len() > m.speculation.max_sequences.to_u64() {
+        fail EngineError.InvalidConfig { msg: "invalid speculative round batch size ${batch.seqs.len()}" }
     }
     let total_rows = 0u64
     for s in batch.seqs {
-        if s.drafts == 0u32 || s.drafts > MAX_SPEC_DRAFTS {
+        if !m.speculation.can_verify(s.adapter_id) {
+            fail EngineError.InvalidConfig { msg: "proposer cannot verify adapter ${s.adapter_id}" }
+        }
+        let suffix = batch.seqs.len() == 1u64 && s.drafts == m.speculation.suffix_drafts
+        if s.drafts == 0u32 || s.drafts > MAX_SPEC_DRAFTS || (!suffix && s.drafts > m.speculation.max_drafts) {
             fail EngineError.InvalidConfig { msg: "invalid speculative draft width ${s.drafts}" }
         }
         if s.kv_position.to_u64() + s.drafts.to_u64() + 1u64 > m.meta.config.max_seq_len.to_u64() {

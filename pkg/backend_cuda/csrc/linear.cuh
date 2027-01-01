@@ -23,6 +23,7 @@ struct Linear {
     const __nv_bfloat16* dense = nullptr;
     Fp8Matrix fp8;
     std::vector<exl3::Matrix> quantized;
+    lora::Group adapters;
 };
 
 struct CudaLayerWeights {

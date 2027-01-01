@@ -446,19 +446,20 @@ priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.ToolArg>
     args
 }
 
-priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.ToolArg> fails { std.json.Bad, Error } {
+priv fn parse_tool_arguments(value: Option<std.json.Cursor>) -> (Vec<tokenizer.ToolArg>, str) fails { std.json.Bad, Error } {
+    let .Some(cur) = value else { return ([], "{}") }
     let k = cur.kind()?
     if k is .Null {
-        return []
+        return ([], "{}")
     }
     if k is .Object {
-        return parse_args_object_cursor(cur)?
+        return (parse_args_object_cursor(cur)?, json_from_cursor(cur, true)?)
     }
     if k is .Str {
         let s = cur.as_str()?
         let trimmed = s.trim()
         if trimmed.is_empty() {
-            return []
+            return ([], "{}")
         }
         let sb: [u8] = trimmed
         let check = std.json.Cursor.new(sb)
@@ -474,7 +475,7 @@ priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.ToolArg> fai
         if !(inner.kind()? is .Object) {
             fail Error.BadRequest { msg: "tool call 'arguments' JSON must be an object" }
         }
-        return parse_args_object_cursor(inner)?
+        return (parse_args_object_cursor(inner)?, s)
     }
     fail Error.BadRequest { msg: "tool call 'arguments' must be a JSON string or object" }
 }
@@ -523,12 +524,8 @@ priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: s
         if name.is_empty() {
             fail Error.BadRequest { msg: "tool call 'function.name' must not be empty" }
         }
-        let arguments: Vec<tokenizer.ToolArg> = if fn_cur.get_field("arguments")? is .Some(ac) {
-            parse_tool_arguments(ac)?
-        } else {
-            []
-        }
-        out.push(tokenizer.ToolCall { id, name, arguments })
+        let (arguments, arguments_json) = parse_tool_arguments(fn_cur.get_field("arguments")?)?
+        out.push(tokenizer.ToolCall { id, name, arguments, arguments_json })
     }
     out
 }

@@ -1,0 +1,136 @@
+namespace core
+
+priv fn make_entry(name: str, dtype: DType, move shape: Vec<i64>) -> TensorEntry {
+    TensorEntry { name: name.clone(), dtype, shape: move shape, data_start: 0u64, data_end: 0u64 }
+}
+
+test "parse_adapter_config accepts standard PEFT LoRA and rejects unsupported options" {
+    let ok = parse_adapter_config(r#"{"peft_type":"LORA","r":16,"lora_alpha":32,"bias":"none","alpha_pattern":{},"rank_pattern":{},"use_dora":false,"modules_to_save":null}"#, "adapter_config.json")?
+    assert ok.rank == 16u32 && ok.scale == 2.0f32
+
+    let frac = parse_adapter_config(
+        r#"{"peft_type":"LORA","r":16,"lora_alpha":24.0,"bias":null,"modules_to_save":[]}"#,
+        "adapter_config.json",
+    )?
+    assert frac.rank == 16u32 && frac.scale == 1.5f32
+
+    let bad_configs = [
+        r#"{"r":4,"lora_alpha":8}"#,
+        r#"{"peft_type":"IA3","r":4,"lora_alpha":8}"#,
+        r#"{"peft_type":"LORA","lora_alpha":8}"#,
+        r#"{"peft_type":"LORA","r":0,"lora_alpha":8}"#,
+        r#"{"peft_type":"LORA","r":-4,"lora_alpha":8}"#,
+        r#"{"peft_type":"LORA","r":4.5,"lora_alpha":8}"#,
+        r#"{"peft_type":"LORA","r":4.0,"lora_alpha":8}"#,
+        r#"{"peft_type":"LORA","r":4}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":0}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":-2}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_dora":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_rslora":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_qalora":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_bdlora":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"fan_in_fan_out":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"lora_bias":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"ensure_weight_tying":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"bias":"all"}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"bias":"lora_only"}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"rank_pattern":{"q_proj":8}}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"alpha_pattern":{"q_proj":16}}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"modules_to_save":["lm_head"]}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"target_parameters":["experts.gate_up_proj"]}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"trainable_token_indices":[1,2]}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"layer_replication":[[0,2]]}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"alora_invocation_tokens":[42]}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"loftq_config":{"loftq_bits":4}}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"megatron_config":{"tp":2}}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"corda_config":{"method":"kpm"}}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"init_lora_weights":"pissa"}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"init_lora_weights":"PiSSA_niter_4"}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"init_lora_weights":"OLoRA"}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_dora":false,"use_dora":true}"#,
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8} trailing"#,
+        r#"[]"#,
+    ]
+    for raw in bad_configs {
+        assert (try parse_adapter_config(raw, "adapter_config.json")).is_err()
+    }
+}
+
+test "validate_lora_tensors checks dtypes, names, shapes, and rank" {
+    let ok = [
+        make_entry("base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight", .F32, [4i64, 8i64]),
+        make_entry("base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight", .Bf16, [6i64, 4i64]),
+        make_entry("base_model.model.model.visual.merger.linear_fc2.lora_A.weight", .F16, [4i64, 6i64]),
+    ]
+    validate_lora_tensors(ok, 4u32, "adapter_model.safetensors")?
+    assert strip_lora_prefix(ok[0].name) == "model.language_model.layers.0.self_attn.q_proj.lora_A.weight"
+    assert strip_lora_prefix(ok[2].name) == "model.visual.merger.linear_fc2.lora_A.weight"
+    // Empty tensor list
+    let empty: Vec<TensorEntry> = []
+    assert (try validate_lora_tensors(empty.view_of(), 4u32, "adapter_model.safetensors")).is_err()
+
+    // Wrong rank in lora_A (rows=2 != 4)
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model.model.layers.0.q_proj.lora_A.weight", .F32, [2i64, 8i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+
+    // Wrong rank in lora_B (cols=2 != 4)
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model.model.layers.0.q_proj.lora_B.weight", .F32, [8i64, 2i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+
+    // Unsupported dtype
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model.model.layers.0.q_proj.lora_A.weight", .I8, [4i64, 8i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+
+    // Non-2D shape
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model.model.layers.0.q_proj.lora_A.weight", .F32, [4i64, 8i64, 1i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+
+    // Zero / negative dimension
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model.model.layers.0.q_proj.lora_A.weight", .F32, [4i64, 0i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+
+    // Unsupported suffix (DoRA magnitude vector) and empty stem
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model.model.layers.0.q_proj.lora_magnitude_vector", .F32, [4i64, 1i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+    assert (try validate_lora_tensors(
+        [make_entry("base_model.model..lora_A.weight", .F32, [4i64, 8i64])],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+
+    // Duplicate name after stripping prefix
+    assert (try validate_lora_tensors(
+        [
+            make_entry("base_model.model.model.x.lora_A.weight", .F32, [4i64, 2i64]),
+            make_entry("model.x.lora_A.weight", .F32, [4i64, 2i64]),
+        ],
+        4u32, "adapter_model.safetensors",
+    )).is_err()
+}
+
+test "validate_lora_modules accepts unique modules and rejects empty or duplicate entries" {
+    let ok = [
+        LoraModule { name: "detect", path: "/a/detect" },
+        LoraModule { name: "ocr", path: "/a/ocr" },
+    ]
+    validate_lora_modules(ok)?
+
+    let dup = [
+        LoraModule { name: "detect", path: "/a/detect" },
+        LoraModule { name: "detect", path: "/a/ocr" },
+    ]
+    assert (try validate_lora_modules(dup)).is_err()
+    assert (try validate_lora_modules([LoraModule { name: "", path: "/a/detect" }])).is_err()
+    assert (try validate_lora_modules([LoraModule { name: "detect", path: "" }])).is_err()
+}

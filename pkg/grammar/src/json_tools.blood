@@ -1,0 +1,54 @@
+namespace grammar
+
+priv fn compile_json_arguments(mut b: Builder, prims: JsonPrimitives, tool: ToolDef) -> u32 fails { Error } {
+    if tool.parameters_json.is_empty() {
+        let (rule, start, end) = b.new_rule()
+        let empty = b.add_literal_str(start, "{}")
+        b.add_eps(empty, end)
+        return rule
+    }
+    let registry = SchemaRegistry.parse(tool.parameters_json)?
+    let schema = std.json.Cursor.new(registry.resources[0].schema)
+    let compiler = new_schema_compiler(prims, .Embedded)
+    let rule = try {
+        compile_schema_cursor(mut compiler, mut b, compile_scope(registry), schema, 0, TYPE_OBJECT)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidSchema { msg: "malformed parameters JSON for tool '${tool.name}'" }
+        _ => ?
+    }
+    let .Some(id) = rule else {
+        fail Error.InvalidSchema { msg: "tool '${tool.name}' parameters must admit a JSON object" }
+    }
+    id
+}
+
+/// Match one or more tagged JSON calls, binding each name to its own argument schema.
+pub fn compile_json_tool_call(tools: [ToolDef], open: u32, close: u32, multiple: bool) -> CompiledGrammar fails { Error } {
+    if tools.is_empty() {
+        fail Error.InvalidSchema { msg: "forced tool calling requires at least one tool definition" }
+    }
+    let b = Builder.new()
+    let prims = build_json_primitives(mut b)
+    let (root, start, end) = b.new_rule()
+    let body = b.add_node()
+    b.add_token(start, open, body)
+    let key = b.add_literal_str(body, "\n{\"name\"")
+    let name = b.add_node()
+    json_separator(mut b, key, ':', name)
+    let args_end = b.add_node()
+    for tool in tools {
+        let args = compile_json_arguments(mut b, prims, tool)?
+        let named = b.add_literal_str(name, std.json.encode(tool.name))
+        let comma = emit_comma(mut b, named)
+        let done = emit_kv_pair(mut b, comma, "arguments", args)
+        b.add_eps(done, args_end)
+        check_budget(b, 0)?
+    }
+    let last = b.add_literal_str(args_end, "}\n")
+    let after = b.add_node()
+    b.add_token(last, close, after)
+    b.add_eps(after, end)
+    b.add_byte(after, '\n', end)
+    if multiple { b.add_eps(end, start) }
+    b.finalize(root)
+}

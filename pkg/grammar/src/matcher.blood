@@ -786,10 +786,14 @@ priv fn advance_token(mut m: Matcher, v: VocabIndex, token_id: u32) -> bool fail
         m.finished = m.can_accept
         return m.finished
     }
-    if token_id >= v.tok_count || v.is_special[token_id.to_u64()] {
-        return advance_special(mut m, token_id)
+    // Added tokens such as Qwen3-VL's tool delimiters may be ordinary
+    // bytes inside a JSON string and explicit token edges outside it.
+    if token_id < v.tok_count && !v.is_special[token_id.to_u64()]
+        && advance_bytes(mut m, v.token_bytes(token_id), token_id)?
+    {
+        return true
     }
-    advance_bytes(mut m, v.token_bytes(token_id), token_id)?
+    advance_special(mut m, token_id)
 }
 
 priv fn advance_special(mut m: Matcher, token_id: u32) -> bool {

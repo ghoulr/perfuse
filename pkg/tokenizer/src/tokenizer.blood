@@ -812,17 +812,74 @@ priv fn append_chatml_text(
     offsets.clear()
 }
 
+// Keep adjacent text and boundary newlines together for ChatML BPE merges.
+priv fn encode_qwen3_content(
+    prefix: str, msg: PartMessage, suffix: str, mut out: Vec<u32>, mut breakpoints: Vec<u64>,
+) needs { Encoding } {
+    let text = std.text.Builder.new()
+    let offsets: Vec<u64> = []
+    text.push_str(prefix)
+    for i in 0..msg.parts.len() {
+        let marked = part_marked(msg, i)
+        match msg.parts[i] {
+            .Text { text: value } => {
+                text.push_str(value)
+                if marked { offsets.push(text.len()) }
+            }
+            .Image => {
+                let before = std.mem.replace(mut text, std.text.Builder.new())
+                append_chatml_text(move before, mut offsets, mut out, mut breakpoints)
+                Encoding.append(core.image_placeholder(), true, mut out)
+                if marked { push_prefix_hint(mut breakpoints, out.len()) }
+            }
+        }
+    }
+    text.push_str(suffix)
+    append_chatml_text(move text, mut offsets, mut out, mut breakpoints)
+}
+
+priv fn encode_qwen3_vl_tools(
+    messages: [PartMessage], tools: [str], mut out: Vec<u32>, mut breakpoints: Vec<u64>,
+) -> u64 needs { Encoding } {
+    Encoding.append("<|im_start|>", true, mut out)
+    let has_system = !messages.is_empty() && (messages[0].role == "system" || messages[0].role == "developer")
+    if has_system {
+        encode_qwen3_content("system\n", messages[0], "\n\n", mut out, mut breakpoints)
+    } else {
+        Encoding.append("system\n", false, mut out)
+    }
+    Encoding.append(TOOLS_HEADER, true, mut out)
+    for schema in tools { Encoding.append("$schema\n", false, mut out) }
+    Encoding.append(
+        "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+        true, mut out,
+    )
+    if has_system { 1u64 } else { 0u64 }
+}
+
+priv fn encode_qwen3_vl_calls(calls: [ToolCall], mut out: Vec<u32>) needs { Encoding } {
+    for i in 0..calls.len() {
+        let call = calls[i]
+        Encoding.append(if i == 0 { "<tool_call>" } else { "\n<tool_call>" }, true, mut out)
+        Encoding.append("\n{\"name\": ${std.json.encode(call.name)}, \"arguments\": ${call.arguments_json}}\n", false, mut out)
+        Encoding.append("</tool_call>", true, mut out)
+    }
+}
+
 pub fn format_qwen3(
     messages: [PartMessage],
     options: Qwen3EncodeOptions,
+    tools_json: [str] = [],
 ) -> EncodedChat needs { Encoding } {
     let token_ids: Vec<u32> = []
     let prefix_hints: Vec<u64> = []
     let breakpoints: Vec<u64> = []
     let in_leading_system = true
-    let saw_leading_system = false
+    let saw_leading_system = options.vl && !tools_json.is_empty()
+    let start = if saw_leading_system { encode_qwen3_vl_tools(messages, tools_json, mut token_ids, mut breakpoints) } else { 0u64 }
 
-    for msg in messages {
+    for i in start..messages.len() {
+        let msg = messages[i]
         let is_system = msg.role == "system" || msg.role == "developer"
         if !is_system && in_leading_system {
             in_leading_system = false
@@ -830,28 +887,21 @@ pub fn format_qwen3(
                 push_prefix_hint(mut prefix_hints, token_ids.len())
             }
         }
-        Encoding.append("<|im_start|>", true, mut token_ids)
-        // Preserve ChatML BPE merges across adjacent text parts and leading newlines.
-        let text = std.text.Builder.new()
-        let offsets: Vec<u64> = []
-        text.push_str(msg.role)
-        text.push_str("\n")
-        for i in 0u64..msg.parts.len() {
-            let marked = part_marked(msg, i)
-            match msg.parts[i] {
-                .Text { text: value } => {
-                    text.push_str(value)
-                    if marked { offsets.push(text.len()) }
-                }
-                .Image => {
-                    let before = std.mem.replace(mut text, std.text.Builder.new())
-                    append_chatml_text(move before, mut offsets, mut token_ids, mut breakpoints)
-                    Encoding.append(core.image_placeholder(), true, mut token_ids)
-                    if marked { push_prefix_hint(mut breakpoints, token_ids.len()) }
-                }
+        if options.vl && msg.role == "tool" {
+            if i == start || messages[i - 1].role != "tool" {
+                Encoding.append("<|im_start|>user", true, mut token_ids)
             }
+            Encoding.append("\n<tool_response>", true, mut token_ids)
+            encode_qwen3_content("\n", msg, "\n", mut token_ids, mut breakpoints)
+            Encoding.append("</tool_response>", true, mut token_ids)
+            if i + 1 < messages.len() && messages[i + 1].role == "tool" { continue }
+        } else {
+            Encoding.append("<|im_start|>", true, mut token_ids)
+            let calls = options.vl && !msg.tool_calls.is_empty()
+            let suffix = if calls && !msg.parts.is_empty() { "\n" } else { "" }
+            encode_qwen3_content("${msg.role}\n", msg, suffix, mut token_ids, mut breakpoints)
+            if calls { encode_qwen3_vl_calls(msg.tool_calls.view_of(), mut token_ids) }
         }
-        append_chatml_text(move text, mut offsets, mut token_ids, mut breakpoints)
         Encoding.append("<|im_end|>\n", true, mut token_ids)
         if is_system && in_leading_system {
             saw_leading_system = true

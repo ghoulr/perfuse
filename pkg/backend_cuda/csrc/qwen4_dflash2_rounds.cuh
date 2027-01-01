@@ -250,7 +250,7 @@ struct DFlash2UploadView {
 // ============================================================================
 
 struct RoundsEngine {
-    qwen4_spec::MaskedVerify masked_verify;
+    speculative::MaskedVerify masked_verify;
     static constexpr uint32_t WIDE_VERIFY_ROWS = qwen4::Engine::SUFFIX_ROWS; // 32
     static constexpr uint32_t WIDE_DRAFTS = WIDE_VERIFY_ROWS - 1u;           // 31
     // Orthogonal Philox key salt for DFlash2 selector_walk_kernel so u_draft is
