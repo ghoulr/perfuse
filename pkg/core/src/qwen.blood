@@ -72,7 +72,7 @@ priv fn load_qwen_model(
                 load_vision: meta.vision.is_some() && WeightLoader.supports_images(handle),
                 fitq: true,
             },
-            plan.shard_sha256,
+            plan.upload_sha256,
         )?
         .None => load_weights(handle, meta.model_dir, caps.has_aux_weights, mtp)?
     }

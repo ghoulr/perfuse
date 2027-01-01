@@ -171,10 +171,6 @@ ensures { limit => limit <= max_concurrent.to_u64() && (max_concurrent == 0 || l
     allowed
 }
 
-// ============================================================================
-// Unified Radix State Cache + Strata L1/L2 Pool + VRAM Ledger (Milestone J)
-// ============================================================================
-
 priv linear struct InflightKvOffload {
     ticket: core.KvTransferTicket
     ops: Vec<kv.OffloadOp>
@@ -383,19 +379,18 @@ priv fn EngineCache.free_checkpoint_by_id(mut cache: EngineCache, ckpt_id: u64, 
     })
 }
 
+priv fn free_evicted_slots(model: core.LoadedModel, fx: kv.EvictedResources) needs { core.ModelRunner } {
+    if fx.freed_host_slots.is_empty() { return }
+    let slots = [p.0 for p in fx.freed_host_slots]
+    let gens = [p.1 for p in fx.freed_host_slots]
+    model.free_host_kv_slots(slots.view_of(), gens.view_of())
+}
+
 priv fn EngineCache.apply_evictions(mut cache: EngineCache, fx: kv.EvictedResources, model: core.LoadedModel) needs { core.ModelRunner } {
     for cid in fx.dropped_checkpoints {
         cache.free_checkpoint_by_id(cid, model)
     }
-    if !fx.freed_host_slots.is_empty() && cache.state_pool_ok {
-        let slots: Vec<u32> = Vec.with_capacity(fx.freed_host_slots.len())
-        let gens: Vec<u64> = Vec.with_capacity(fx.freed_host_slots.len())
-        for pair in fx.freed_host_slots {
-            slots.push(pair.0)
-            gens.push(pair.1)
-        }
-        model.free_host_kv_slots(slots.view_of(), gens.view_of())
-    }
+    if cache.state_pool_ok { free_evicted_slots(model, fx) }
     cache.sync_ledger_gpu_ckpts()
 }
 
@@ -406,22 +401,13 @@ priv fn EngineCache.complete_ckpt_offload_outcome(
     status: core.TransferStatus,
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
-    if !found {
-        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
-        cache.bg_ckpt_offload_dirty = false
-    } else if status == .ReadyHost {
-        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, true)
-        cache.bg_ckpt_offload_dirty = true
-    } else {
-        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
-        cache.bg_ckpt_offload_dirty = false
-        if status == .Failed {
-            if cache.radix.node_checkpoint(item.node_id) is .Some(ck) && ck.ckpt_id == item.ckpt_id {
-                if cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
-                    cache.free_checkpoint_by_id(cid, model)
-                }
-            }
-        }
+    let ready = found && status == .ReadyHost
+    let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, ready)
+    cache.bg_ckpt_offload_dirty = ready
+    if found && status == .Failed &&
+        cache.radix.node_checkpoint(item.node_id) is .Some(ck) && ck.ckpt_id == item.ckpt_id &&
+        cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
+        cache.free_checkpoint_by_id(cid, model)
     }
 }
 
@@ -695,43 +681,18 @@ priv fn EngineCache.alloc_gpu_blocks(
                 }
                 continue
             }
-            if cache.radix.evictable_gpu_leaves() == 0u64 {
-                break
-            }
-            if l2_write_failed {
-                if !cache.drop_one_evictable_gpu_leaf(model) {
-                    break
-                }
-                continue
-            }
-            let deficit = need - cache.radix.free_gpu_count()
-            let batch_n = std.num.max(deficit, 16u64)
-            let pfx = kv.EvictedResources {}
-            let ops = cache.radix.plan_gpu_offloads(batch_n, mut pfx)
-            cache.apply_evictions(pfx, model)
-            if ops.is_empty() {
-                // L2 cannot accept more pages; drop an idle GPU leaf to guarantee forward progress.
-                if !cache.drop_one_evictable_gpu_leaf(model) {
-                    break
-                }
-                continue
-            }
-            if cache.start_kv_offload(move ops, model) {
-                let before = cache.radix.free_gpu_count()
-                let ok = cache.sync_one_kv_offload(model)
-                if !ok || cache.radix.free_gpu_count() <= before {
+            if cache.radix.evictable_gpu_leaves() == 0u64 { break }
+            if !l2_write_failed {
+                let batch_n = std.num.max(need - cache.radix.free_gpu_count(), 16u64)
+                let pfx = kv.EvictedResources {}
+                let ops = cache.radix.plan_gpu_offloads(batch_n, mut pfx)
+                cache.apply_evictions(pfx, model)
+                if !ops.is_empty() {
+                    if cache.start_kv_offload(move ops, model) { continue }
                     l2_write_failed = true
-                    if !cache.drop_one_evictable_gpu_leaf(model) {
-                        break
-                    }
-                }
-            } else {
-                // DeepInfer: L2 write-back failure drops only the L2 offload and falls back to leaf eviction.
-                l2_write_failed = true
-                if !cache.drop_one_evictable_gpu_leaf(model) {
-                    break
                 }
             }
+            if !cache.drop_one_evictable_gpu_leaf(model) { break }
         }
     }
 
@@ -785,10 +746,7 @@ priv fn EngineCache.execute_budget_plan(
                 }
             }
             if need_trim {
-                let freed = model.trim_checkpoint_gpu_pool(0u32)
-                if freed > 0u64 {
-                    cache.ledger.account_gpu_pool_trimmed(freed)
-                }
+                cache.ledger.account_gpu_pool_trimmed(model.trim_checkpoint_gpu_pool(0))
             }
         }
     }
@@ -929,21 +887,8 @@ priv fn cache_close(move cache: EngineCache, model: core.LoadedModel) needs { co
     for img_id in img_cache.drain_all_ids() {
         model.release_image_id(img_id)
     }
-    let deferred = radix.drain_deferred_evictions()
-    if !deferred.freed_host_slots.is_empty() && state_pool_ok {
-        let slots: Vec<u32> = Vec.with_capacity(deferred.freed_host_slots.len())
-        let gens: Vec<u64> = Vec.with_capacity(deferred.freed_host_slots.len())
-        for pair in deferred.freed_host_slots {
-            slots.push(pair.0)
-            gens.push(pair.1)
-        }
-        model.free_host_kv_slots(slots.view_of(), gens.view_of())
-    }
+    if state_pool_ok { free_evicted_slots(model, radix.drain_deferred_evictions()) }
 }
-
-// ============================================================================
-// Sequence State & Backpressured Channel Helpers
-// ============================================================================
 
 priv linear struct SeqState {
     seq_id: u64
@@ -958,9 +903,7 @@ priv linear struct SeqState {
     active_vision_refs: Vec<core.VisionRef> = []
     leases: Vec<core.VisionLease> = Vec.new_linear<core.VisionLease>()
     feature_leases: Vec<kv.ImageFeatureLease> = Vec.new_linear<kv.ImageFeatureLease>()
-    encoding_key: Option<kv.ImageCacheKey> = .None
-    encoding_bytes: u64 = 0u64
-    encoding_reserved: bool = false
+    vision_reservation: Option<(kv.ImageCacheKey, u64)> = .None
     media_pending: bool = false
     pending_error: Option<str> = .None
     num_computed: u32
@@ -1127,26 +1070,18 @@ priv fn trim_blocks_to(mut s: SeqState, keep_tokens: u64, mut cache: EngineCache
     let keep = cache.blocks_for_tokens(keep_tokens)
     let keep_owned = if keep > s.prefix_blocks.len() { keep - s.prefix_blocks.len() } else { 0u64 }
     while s.owned_blocks.len() > keep_owned {
-        let opt: Option<u32> = try { Option<u32>.Some(s.owned_blocks.pop()?) } catch { NotFound => Option<u32>.None }
-        if opt is .Some(blk) {
-            cache.radix.return_free_gpu_block(blk)
-        }
+        let .Ok(blk) = try s.owned_blocks.pop() else { break }
+        cache.radix.return_free_gpu_block(blk)
     }
 }
 
 priv fn release_vision_handles(mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
-    retire_encoding(mut s, mut cache)
+    cancel_encoding(mut s, mut cache)
     let leases = std.mem.replace(mut s.leases, Vec.new_linear<core.VisionLease>())
     model.release_images(move leases)
     let fls = std.mem.replace(mut s.feature_leases, Vec.new_linear<kv.ImageFeatureLease>())
     std.Vec.drain_with(move fls, { move fl => cache.img_cache.release(move fl) })
     s.active_vision_refs.clear()
-    if s.encoding_reserved {
-        cache.ledger.release_vision(s.encoding_bytes)
-        s.encoding_reserved = false
-    }
-    s.encoding_key = .None
-    s.encoding_bytes = 0u64
 }
 
 priv fn maybe_release_consumed_vision(
@@ -1183,7 +1118,6 @@ priv fn seq_release_resources(
     let bs = cache.block_size.to_u64()
     let need_anchor = cache.policy.needs_state_anchor()
 
-    // Commit to RadixStateCache when enabled and new tokens were actually computed.
     if commit_cache && cache.prefix_enabled && committed > 0u64 && s.all_tokens.len() >= committed {
         // Without state_pool (dense mock runner without copy_kv_blocks), commit complete blocks only.
         let commit_len = if cache.state_pool_ok {
@@ -1195,8 +1129,7 @@ priv fn seq_release_resources(
             .Some(l) => l.matched_tokens
             .None => 0u64
         }
-        if commit_len > existing_matched && commit_len > 0u64 {
-            // Trim trailing blocks beyond `commit_len` before committing.
+        if commit_len > existing_matched {
             trim_blocks_to(mut s, commit_len, mut cache)
 
             seq_sync_units(mut s, cache.image_token_id)
@@ -1233,7 +1166,13 @@ priv fn seq_release_resources(
         }
     }
 
-    // Release any remaining uncommitted blocks or prefix lease.
+    release_kv_and_vision(mut s, mut cache, model)
+    s.images.clear()
+    model.release_seq(s.seq_id)
+    s.resources_released = true
+}
+
+priv fn release_kv_and_vision(mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
     if std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) is .Some(lease) {
         cache_release_prefix_lease(mut cache, move lease)
     }
@@ -1244,9 +1183,6 @@ priv fn seq_release_resources(
     }
     cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
     release_vision_handles(mut s, mut cache, model)
-    s.images.clear()
-    model.release_seq(s.seq_id)
-    s.resources_released = true
 }
 
 priv fn seq_drop(
@@ -1289,11 +1225,7 @@ priv fn seq_finish_or_queue(
         } else {
             let (outcome, flushed) = flush_pending_events(mut s)
             sent_any = flushed
-            match outcome {
-                .Full => keep_for_events = true
-                .Closed => s.pending_events.clear()
-                .Sent => ()
-            }
+            keep_for_events = outcome is .Full
         }
     } else {
         if timing_active(s.timing) {
@@ -1308,11 +1240,7 @@ priv fn seq_finish_or_queue(
             .Some(terminal_ev) => {
                 let (outcome, delivered) = enqueue_or_send(mut s, move terminal_ev)
                 sent_any = delivered
-                match outcome {
-                    .Full => keep_for_events = true
-                    .Closed => s.pending_events.clear()
-                    .Sent => ()
-                }
+                keep_for_events = outcome is .Full
             }
             .None => {
                 s.pending_events.clear()
@@ -1553,17 +1481,7 @@ priv fn canonical_first_unit(u: kv.CacheUnit) -> kv.CacheUnit {
 }
 
 priv fn reset_kv(mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
-    if std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) is .Some(lease) {
-        cache_release_prefix_lease(mut cache, move lease)
-    }
-    s.prefix_blocks.clear()
-    let blks = std.mem.replace(mut s.owned_blocks, [])
-    for blk in blks {
-        cache.radix.return_free_gpu_block(blk)
-    }
-    cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
-    // Release vision handles and reset skipped MRoPE state while keeping `s.images` intact for cold re-admission.
-    release_vision_handles(mut s, mut cache, model)
+    release_kv_and_vision(mut s, mut cache, model)
     reset_chunk_start_unit(mut s)
     s.skipped_mrope_delta = 0u32
     s.next_image_idx = 0u64
@@ -1601,10 +1519,6 @@ priv fn alloc_blocks_for_seq(
         .None => false
     }
 }
-
-// ============================================================================
-// Multimodal Prefix Skip & Shared Image Feature Cache (J4)
-// ============================================================================
 
 /// Applies prefix-hit image skipping (preserving MRoPE delta!) and acquires already-cached
 /// shared image features from `ImageFeatureCache` at admission time.
@@ -1660,13 +1574,7 @@ priv fn apply_multimodal_plan(mut s: SeqState, matched_tokens: u64, mut cache: E
 }
 
 priv fn abort_vision_encode(mut s: SeqState, mut cache: EngineCache, msg: str) needs { Notifier } {
-    retire_encoding(mut s, mut cache)
-    if s.encoding_reserved {
-        cache.ledger.release_vision(s.encoding_bytes)
-        s.encoding_reserved = false
-    }
-    s.encoding_key = .None
-    s.encoding_bytes = 0u64
+    cancel_encoding(mut s, mut cache)
     s.record_error(msg)
     if timing_in_vision(s.timing) {
         timing_end_vision(mut s.timing, Notifier.timing_now_ns())
@@ -1705,23 +1613,12 @@ priv fn launch_next_vision(
                 return false
             }
         }
-        let reserved = if cache.vision_cache_enabled && i < s.media_spans.len() {
-            cache.prepare_vram_for_vision(est_bytes, model, workspace)
-        } else {
-            false
-        }
-        if reserved {
-            s.encoding_key = .Some(s.media_spans[i].cache_key())
-            s.encoding_bytes = est_bytes
-            s.encoding_reserved = true
-        } else {
-            // Over-budget or vision cache disabled: encode as a temporary non-cached VisionLease.
-            s.encoding_key = .None
-            s.encoding_bytes = 0u64
-            s.encoding_reserved = false
+        if cache.vision_cache_enabled && i < s.media_spans.len() &&
+            cache.prepare_vram_for_vision(est_bytes, model, workspace) {
+            s.vision_reservation = .Some((s.media_spans[i].cache_key(), est_bytes))
         }
         s.leases.push_linear(model.encode_image(s.images[i])?)
-        if s.encoding_key is .Some(key) { cache.encoding.insert(key) }
+        if s.vision_reservation is .Some((key, _)) { cache.encoding.insert(key) }
         cache.vision_grid += img_tokens
         s.next_image_idx += 1u64
         s.media_pending = true
@@ -1733,10 +1630,6 @@ priv fn launch_next_vision(
         }
     }
 }
-
-// ============================================================================
-// Prefix Admission (Radix Match + L2->L1 Strata Reload + CoW Tail + Restore)
-// ============================================================================
 
 // Explicit prefixes are worth restoring even below the automatic fork threshold.
 priv fn min_reuse_tokens(s: SeqState, cache: EngineCache) -> u64 {
@@ -2112,10 +2005,7 @@ priv fn admit_prefix_cache(
             cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
             // Trim pooled GPU buffers on both transient OOM and checksum failure so any freshly
             // allocated GPU buffer returned to CUDA's free pool does not drift from the ledger.
-            let freed = model.trim_checkpoint_gpu_pool(0u32)
-            if freed > 0u64 {
-                cache.ledger.account_gpu_pool_trimmed(freed)
-            }
+            cache.ledger.account_gpu_pool_trimmed(model.trim_checkpoint_gpu_pool(0))
             return 0u64
         }
         let _ = cache.ledger.reserve_checkpoint()
@@ -2185,10 +2075,6 @@ priv fn admit_prefix_cache(
     s.last_anchor_len = core.align_down_block(matched, bs)
     matched
 }
-
-// ============================================================================
-// Unified Continuous Batching Scheduler
-// ============================================================================
 
 priv fn seq_backpressured(s: SeqState) -> bool {
     !s.pending_events.is_empty()
@@ -2937,19 +2823,11 @@ priv fn seed_admitted_penalties(
     model: core.LoadedModel,
 ) needs { core.ModelRunner } fails { core.EngineError } {
     let has_gen = s.generated_count > 0u32 && s.prompt_len < s.all_tokens.len()
-    if !needs_anchor && matched > 0u64 {
-        let seen = non_media_prefix_tokens(s.all_tokens.view_of(), matched, s.media_spans.view_of())
-        let gen = if has_gen { s.all_tokens[s.prompt_len..s.all_tokens.len()].to_vec() } else { [] }
-        model.seed_penalty_state(s.seq_id, seen.view_of(), gen.view_of(), true)?
-    } else if needs_anchor && matched > 0u64 && has_gen {
-        let empty: Vec<u32> = []
-        let gen = s.all_tokens[s.prompt_len..s.all_tokens.len()].to_vec()
-        model.seed_penalty_state(s.seq_id, empty.view_of(), gen.view_of(), false)?
-    } else if matched == 0u64 && has_gen {
-        let empty: Vec<u32> = []
-        let gen = s.all_tokens[s.prompt_len..s.all_tokens.len()].to_vec()
-        model.seed_penalty_state(s.seq_id, empty.view_of(), gen.view_of(), true)?
-    }
+    let seed_prefix = !needs_anchor && matched > 0u64
+    if !seed_prefix && !has_gen { return }
+    let seen = if seed_prefix { non_media_prefix_tokens(s.all_tokens.view_of(), matched, s.media_spans.view_of()) } else { [] }
+    let start = if has_gen { s.prompt_len } else { s.all_tokens.len() }
+    model.seed_penalty_state(s.seq_id, seen.view_of(), s.all_tokens.view_of()[start..], !needs_anchor || matched == 0)?
 }
 
 // A prefill-only hit needs neither a sampling tail nor a restore into a GPU lane.
@@ -3140,6 +3018,18 @@ priv fn admit_waiting(
     sent
 }
 
+priv const GRAMMAR_DEADLOCK: str = "grammar deadlock: no valid tokens permitted at current state"
+
+priv fn fill_sample_mask(mut s: SeqState, mut mask: [u32], vocab_size: u32) -> bool {
+    let g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
+    let .Some(m) = move g else { return false }
+    let words = mask.len()
+    let written = m.draft_masks([], mut mask, words)
+    let old = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
+    if move old is .Some(extra) { grammar.Matcher.close(move extra) }
+    written == 1u32 && mask_has_allowed_token(mask, vocab_size)
+}
+
 priv fn mask_has_allowed_token(mask: [u32], vocab_size: u32) -> bool {
     let full_words = (vocab_size >> 5u32).to_u64()
     let tail_bits = vocab_size & 31u32
@@ -3273,8 +3163,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
     } else {
         0u32
     }
-    let scratch_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
-    for _ in 0u64..mask_words.to_u64() { scratch_mask.push(0u32) }
+    let scratch_mask = Vec.filled(mask_words.to_u64(), 0u32)
 
     batch.vocab_mask_words = mask_words
     batch.max_blocks_per_seq = max_blocks.to_u32()
@@ -3287,20 +3176,11 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
         let end = start + s.step_tokens.to_u64()
         let will_sample = should_sample(s, end)
 
-        let seq_has_mask = false
-        if will_sample && mask_words > 0u32 && s.grammar.is_some() {
-            let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
-            if move gopt is .Some(m) {
-                m.fill_mask(mut scratch_mask.items.slice_mut(0u64, mask_words.to_u64()))
-                let prev_g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
-                if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
-                if !mask_has_allowed_token(scratch_mask.view_of(), eff_vocab) {
-                    s.step_tokens = 0u32
-                    s.record_error("grammar deadlock: no valid tokens permitted at current state")
-                    continue
-                }
-                seq_has_mask = true
-            }
+        let seq_has_mask = will_sample && mask_words > 0u32 && s.grammar.is_some()
+        if seq_has_mask && !fill_sample_mask(mut s, mut scratch_mask.items.slice_mut(0, mask_words.to_u64()), eff_vocab) {
+            s.step_tokens = 0u32
+            s.record_error(GRAMMAR_DEADLOCK)
+            continue
         }
 
         if start == 0u64 { sync_chunk_start_rows(mut s, s.step_tokens) }
@@ -3392,6 +3272,20 @@ priv fn collect_and_observe(
     }
 }
 
+priv fn discard_staged(
+    move ckpt: Option<core.CheckpointLease>,
+    partial_block: Option<u32>,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    if partial_block is .Some(blk) { cache.radix.return_free_gpu_block(blk) }
+    if move ckpt is .Some(lease) {
+        model.free_checkpoint(move lease)
+        if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
+        cache.ledger.release_checkpoint()
+    }
+}
+
 priv fn drop_staged_publishes(
     move staged: Vec<StagedPublish>,
     mut cache: EngineCache,
@@ -3399,14 +3293,7 @@ priv fn drop_staged_publishes(
 ) needs { core.ModelRunner } {
     std.Vec.drain_with(move staged, { move sp =>
         let StagedPublish { ckpt, partial_block, .. } = move sp
-        if partial_block is .Some(pblk) {
-            cache.radix.return_free_gpu_block(pblk)
-        }
-        if move ckpt is .Some(lease) {
-            model.free_checkpoint(move lease)
-            if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
-            cache.ledger.release_checkpoint()
-        }
+        discard_staged(move ckpt, partial_block, mut cache, model)
     })
     cache.sync_ledger_gpu_ckpts()
 }
@@ -3745,12 +3632,9 @@ priv fn stage_pending_publishes(
             if cloned_opt is .Some(frozen_blk) {
                 partial_block = .Some(frozen_blk)
             } else {
-                if move staged_ckpt is .Some(lease) {
-                    model.free_checkpoint(move lease)
-                    if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
-                    cache.ledger.release_checkpoint()
-                    cache.sync_ledger_gpu_ckpts()
-                }
+                let reserved = staged_ckpt.is_some()
+                discard_staged(move staged_ckpt, .None, mut cache, model)
+                if reserved { cache.sync_ledger_gpu_ckpts() }
                 continue
             }
         }
@@ -3801,14 +3685,7 @@ priv fn commit_staged_publishes(
                 waiter,
             )
         } else {
-            if partial_block is .Some(pblk) {
-                cache.radix.return_free_gpu_block(pblk)
-            }
-            if move ckpt is .Some(lease) {
-                model.free_checkpoint(move lease)
-                if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
-                cache.ledger.release_checkpoint()
-            }
+            discard_staged(move ckpt, partial_block, mut cache, model)
         }
     })
     cache.sync_ledger_gpu_ckpts()
@@ -4118,10 +3995,6 @@ priv fn drain_pending_step(
     (retired, false)
 }
 
-// ============================================================================
-// General Speculative Decoding Framework (Milestone K: B >= 1, T >= 0, Vision)
-// ============================================================================
-
 /// Computes draft width for a single eligible decoding sequence, capping draft width
 /// near periodic decode anchors so speculative steps deterministically land on aligned anchors.
 priv fn seq_spec_draft_width(
@@ -4156,9 +4029,6 @@ priv fn seq_spec_draft_width(
     // History matches use an exact width. Check the anchor budget before selecting one.
     if anchor_target is .Some(target) {
         available = std.num.min(available, target - pos)
-    }
-    if available < 2u64 {
-        return 0u32
     }
     let ceiling = std.num.min(cfg.draft_steps, spec.max_drafts)
     if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
@@ -4291,9 +4161,6 @@ priv fn plan_speculative_widths(
             return []
         }
         let pos = s.num_computed.to_u64()
-        if pos + 1u64 != s.all_tokens.len() {
-            return []
-        }
         let held = s.effective_block_count()
         let min_blks = cache.blocks_for_tokens(pos + 2u64)
         if min_blks > held {
@@ -4420,7 +4287,7 @@ priv fn build_verification_masks(
         if running[idx].grammar.is_some() {
             let g = std.mem.replace(mut running[idx].grammar, Option<grammar.Matcher>.None)
             if move g is .Some(m) {
-                let written = m.draft_masks(proposals[offset..offset + w], mut masks.items.slice_mut(row, end)).to_u64()
+                let written = m.draft_masks(proposals[offset..offset + w], mut masks.items.slice_mut(row, end), words, true).to_u64()
                 let tail = row + written * words
                 if tail < end {
                     std.slice.fill(mut masks.items.slice_mut(tail, end), 0u32)
@@ -4459,6 +4326,32 @@ priv fn run_speculative_round(
     }
     spec_batch.clear()
 
+    let query_starts: Vec<u64> = Vec.with_capacity(b)
+    let total_rows = 0u64
+    let masked = false
+    for i in 0u64..b {
+        query_starts.push(total_rows)
+        total_rows += widths[i].to_u64() + 1u64
+        if running[members[i]].grammar.is_some() { masked = true }
+    }
+    let vocab = model.meta.config.vocab_size
+    let words = (vocab.to_u64() + 31u64) / 32u64
+    let mask_len = if masked { total_rows * words } else { 0u64 }
+    // An empty first row would leave a retryable native round with no ticket to retry it.
+    if masked {
+        if spec_batch.verification_masks.len() < mask_len {
+            spec_batch.verification_masks = Vec.filled(mask_len, std.u32.MAX)
+        }
+        for i in 0u64..b {
+            let idx = members[i]
+            if running[idx].grammar.is_none() { continue }
+            let row = query_starts[i] * words
+            if !fill_sample_mask(mut running[idx], mut spec_batch.verification_masks.items.slice_mut(row, row + words), vocab) {
+                return fail_running(mut running, GRAMMAR_DEADLOCK, mut cache, model, [idx])
+            }
+        }
+    }
+
     // Allocate speculative KV blocks only for submitted members; rollback cleanly on shortage.
     for i in 0u64..b {
         let idx = members[i]
@@ -4488,9 +4381,7 @@ priv fn run_speculative_round(
         }
     }
     let proposer = if spec_batch.external_draft_tokens.is_empty() { core.SpecProposerKind.Auto } else { core.SpecProposerKind.Block }
-    let query_starts: Vec<u64> = Vec.with_capacity(b)
     let start_positions: Vec<u64> = Vec.with_capacity(b)
-    let total_rows = 0u64
     for i in 0u64..b {
         let s = running[members[i]]
         let pos = s.num_computed.to_u64()
@@ -4519,14 +4410,9 @@ priv fn run_speculative_round(
             proposal_offset: 0u32,
             sampling: s.sampling,
         })
-        query_starts.push(total_rows)
         start_positions.push(pos)
-        total_rows += w.to_u64() + 1u64
     }
 
-    let masked = for i in 0u64..b {
-        if running[members[i]].grammar.is_some() { break true }
-    } else { false }
     let proposal_count = if masked { total_rows - b } else { 0u64 }
     out_tokens.clear()
     for _ in 0u64..total_rows { out_tokens.push(0u32) }
@@ -4541,12 +4427,7 @@ priv fn run_speculative_round(
         }
     }
 
-    let words = (model.meta.config.vocab_size.to_u64() + 31u64) / 32u64
-    let mask_len = if masked { total_rows * words } else { 0u64 }
     if masked {
-        if spec_batch.verification_masks.len() < mask_len {
-            spec_batch.verification_masks = Vec.filled(mask_len, std.u32.MAX)
-        }
         build_verification_masks(mut running, members, out_tokens.view_of(), widths, words, mut spec_batch.verification_masks)
     }
     out_counts.clear()
@@ -4728,10 +4609,6 @@ priv fn run_speculative_round(
     sent
 }
 
-// ============================================================================
-// Single Unified Step Driver & Engine Actor
-// ============================================================================
-
 @derive(Copy)
 priv struct WaiterAdmission {
     first: Option<u64>
@@ -4834,22 +4711,10 @@ priv fn try_run_grouped_prefill(
 
     let seq_id = running[0].seq_id
     let sampling = running[0].sampling
-    let res: Result<Option<u32>, core.EngineError> = try {
-        Result<Option<u32>, core.EngineError>.Ok(model.try_grouped_prefill(
-            seq_id,
-            running[0].all_tokens.view_of()[start..grouped_end],
-            start.to_u32(),
-            slot_mapping.view_of(),
-            block_table.view_of(),
-            cfg.max_num_batched_tokens,
-            do_sample,
-            sampling,
-        )?)
-    } catch {
-        e => Result<Option<u32>, core.EngineError>.Err(e)
-    }
-
-    match res {
+    match (try model.try_grouped_prefill(
+        seq_id, running[0].all_tokens.view_of()[start..grouped_end], start.to_u32(),
+        slot_mapping.view_of(), block_table.view_of(), cfg.max_num_batched_tokens, do_sample, sampling,
+    )) {
         .Err(e) => {
             running[0].step_tokens = 0u32
             let sent = fail_running(mut running, "$e", mut cache, model, [])
@@ -4888,11 +4753,6 @@ priv fn try_run_grouped_prefill(
     }
 }
 
-/// Single unified step driver:
-/// - Non-blockingly polls in-flight L1->L2 KV & checkpoint offloads.
-/// - Runs general speculative rounds (`B >= 1`, `T >= 0`, post-vision decode) after draining any
-///   in-flight ordinary ticket whenever all active sequences are speculative-eligible.
-/// - Preserves 1-step CPU/GPU overlap on all ordinary prefill/decode/mixed/constrained steps.
 priv fn step_once(
     model: core.LoadedModel,
     mut cache: EngineCache,
@@ -5033,10 +4893,7 @@ priv fn step_once(
             let need_vision_trim = (winfo.telemetry_state == 1u32 && winfo.free_vram_bytes < VISION_PREFER_FREE_VRAM_BYTES) ||
                 winfo.telemetry_state == 2u32
             if need_vision_trim {
-                let freed_ckpt = model.trim_checkpoint_gpu_pool(0u32)
-                if freed_ckpt > 0u64 {
-                    cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
-                }
+                cache.ledger.account_gpu_pool_trimmed(model.trim_checkpoint_gpu_pool(0))
                 if winfo.pool_capacity > 1u32 {
                     let _ = (try model.trim_working_pool(1u32)).ok()
                 }
@@ -5133,7 +4990,6 @@ priv fn step_once(
     if submit_error.is_none() && pending.is_some() {
         stage_pending_publishes(mut running, mut cache, model)
     }
-    // Start proactive background offloads only AFTER scheduling/admission and when no waiting requests are queued.
     if allow_bg_offload && !work.speech && waiting.is_empty() {
         cache.maybe_background_offload(model)
     }
@@ -5153,13 +5009,13 @@ pub fn PreparedEngine.prepare(
     config: Config,
 ) -> PreparedEngine needs { core.ModelRunner } fails { core.EngineError } {
     errdefer core.LoadedModel.close(move model)
-    if config.max_concurrent == 0u32 || config.max_num_batched_tokens == 0u32 {
+    let cfg = config
+    cfg.max_concurrent = std.num.min(cfg.max_concurrent, model.meta.arch_spec().max_concurrent)
+    if cfg.max_concurrent == 0u32 || cfg.max_num_batched_tokens == 0u32 {
         fail core.EngineError.InvalidConfig {
             msg: "max_concurrent and max_num_batched_tokens must be positive"
         }
     }
-    let cfg = config
-    cfg.max_concurrent = std.num.min(cfg.max_concurrent, model.meta.arch_spec().max_concurrent)
     let cache = cache_init(model, cfg)?
     PreparedEngine { model, cache, cfg }
 }
@@ -5251,10 +5107,7 @@ pub fn PreparedEngine.run(
                         }
                         .Err(.Closed) => cmd_closed = true
                         .Err(.Timeout) => {
-                            let freed_ckpt = model.trim_checkpoint_gpu_pool(0u32)
-                            if freed_ckpt > 0u64 {
-                                cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
-                            }
+                            cache.ledger.account_gpu_pool_trimmed(model.trim_checkpoint_gpu_pool(0))
                             if (try model.trim_working_pool(IDLE_KEEP_SLOTS)).is_err() {
                                 let now_healthy = model.is_healthy() && pooling_healthy(pool_model)
                                 if now_healthy != last_healthy {

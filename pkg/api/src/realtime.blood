@@ -181,6 +181,8 @@ priv fn live_result(mut s: LiveSession, reply: LiveResult) {
 
 priv fn live_try_preview(mut s: LiveSession, previews: std.sync.Channel<LiveJob>) {
     if !s.config.preview || s.preview_pending { return }
+    // live_run is the sole sender. Leave frames buffered while disconnected peers still occupy the queue.
+    if previews.len() >= LIVE_MAX_PEERS { return }
     if s.audio.preview(s.preview_mode) is .Some(snapshot) {
         s.preview_pending = true
         let id = s.item_id()

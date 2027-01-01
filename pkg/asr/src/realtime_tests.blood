@@ -136,8 +136,9 @@ test "incremental previews follow the encoder clock across 100 ms network packet
     let seen = 0u64
     for tick in 1u64..11u64 {
         live.append(pcm.view_of())
-        if live.preview(zipformer_preview()) is .Some(delta) {
-            assert tick == 3 || tick == 5 || tick == 7 || tick == 8 || tick == 10
+        let preview = live.preview(zipformer_preview())
+        assert preview.is_some() == (tick == 3 || tick == 5 || tick == 7 || tick == 8 || tick == 10)
+        if preview is .Some(delta) {
             seen += delta.len()
             assert seen == tick * 3200
         }

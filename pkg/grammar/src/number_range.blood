@@ -33,13 +33,11 @@ priv fn decimal_bound(d: CanonicalDecimal, open: bool) -> DecimalBound fails { E
 
 priv fn magnitude_less(a: DecimalBound, b: DecimalBound) -> bool {
     if a.whole.len() != b.whole.len() { return a.whole.len() < b.whole.len() }
-    for i in 0u64..a.whole.len() {
-        if a.whole[i] != b.whole[i] { return a.whole[i] < b.whole[i] }
+    match std.bytes.cmp(a.whole, b.whole) {
+        .Less => true
+        .Greater => false
+        .Equal => std.bytes.cmp(a.frac, b.frac) is .Less
     }
-    for i in 0u64..std.num.min(a.frac.len(), b.frac.len()) {
-        if a.frac[i] != b.frac[i] { return a.frac[i] < b.frac[i] }
-    }
-    a.frac.len() < b.frac.len()
 }
 
 priv fn shift_whole(mut digits: Vec<u8>, up: bool) {

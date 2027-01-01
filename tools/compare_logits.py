@@ -42,7 +42,7 @@ def read_distribution(stream, position, vocab, dtype):
     if sampled >= vocab or logits[sampled] != peak:
         raise ValueError(f"Greedy sample disagrees with logits at position {position}")
     log_z = math.log(math.fsum(math.exp(x - peak) for x in logits))
-    return logits.index(peak), [x - peak - log_z for x in logits]
+    return sampled, [x - peak - log_z for x in logits]
 
 
 def compare(reference, candidate):

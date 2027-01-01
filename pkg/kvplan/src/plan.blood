@@ -80,12 +80,15 @@ priv fn align_up_bs(tokens: u64, bs: u64, flag: str) -> u64 fails { Invalid } {
 /// Resolve the total page budget and the provisional context limit.
 priv fn Budget.capacity(req: Budget) -> (u64, u32) fails { Invalid } {
     let bs = req.block_size.to_u64()
-    let native = if req.max_position_embeddings > 0 {
-        std.num.min(req.max_position_embeddings.to_u64(), req.max_blocks.to_u64() * bs)
-    } else { 262144u64 }
+    let capacity = req.max_blocks.to_u64() * bs
+    let native = std.num.min(capacity, if req.max_position_embeddings > 0 { req.max_position_embeddings.to_u64() } else { 262144u64 })
+    if req.max_seq_len.to_u64() > capacity {
+        fail Invalid { msg: "--context exceeds maximum KV capacity ($capacity)" }
+    }
     if req.kv_cache_tokens == 0 {
         let limit = if req.max_seq_len == 0 { std.num.min(4096u64, native).to_u32() } else { req.max_seq_len }
-        return (std.num.max(8192u64, align_up_bs(limit.to_u64(), bs, "--context")?), limit)
+        let total = align_up_bs(std.num.max(8192u64, limit.to_u64()), bs, "--context")?
+        return (std.num.min(total, capacity), limit)
     }
     let total = align_up_bs(req.kv_cache_tokens, bs, "--kv-cache-tokens")?
     if total > std.u32.MAX.to_u64() * bs {
@@ -101,19 +104,20 @@ priv fn Budget.capacity(req: Budget) -> (u64, u32) fails { Invalid } {
 /// Only an automatic context limit can shrink to fit a resident GPU pool.
 priv fn Storage.gpu_budget(s: Storage, req: Budget, total: u64, limit: u32) -> (u64, u32) fails { Invalid } {
     let bs = req.block_size.to_u64()
+    let capacity = req.max_blocks.to_u64() * bs
     let gpu = if req.gpu_kv_tokens > 0 {
         let n = align_up_bs(req.gpu_kv_tokens, bs, "--gpu-kv-tokens")?
         if n > total {
             fail Invalid { msg: "--gpu-kv-tokens ($n) exceeds --kv-cache-tokens ($total)" }
         }
-        if n > req.max_blocks.to_u64() * bs {
+        if n > capacity {
             fail Invalid { msg: "--gpu-kv-tokens ($n) exceeds maximum GPU KV capacity" }
         }
         n
     } else if total <= TIERED_KV_AUTO_TRIGGER_BLOCKS.to_u64() * bs {
-        total
+        std.num.min(total, capacity)
     } else {
-        let hot = TIERED_KV_AUTO_GPU_BLOCKS.to_u64() * bs
+        let hot = std.num.min(TIERED_KV_AUTO_GPU_BLOCKS.to_u64() * bs, capacity)
         if s == .Resident && req.max_seq_len > 0 {
             std.num.max(hot, align_up_bs(limit.to_u64(), bs, "--context")?)
         } else { hot }
@@ -127,7 +131,7 @@ priv fn Storage.gpu_budget(s: Storage, req: Budget, total: u64, limit: u32) -> (
 
 priv fn Storage.active_budget(s: Storage, req: Budget, total: u64, gpu: u64, limit: u32) -> u64 fails { Invalid } {
     let bs = req.block_size.to_u64()
-    let max_tiered = MAX_TIERED_ACTIVE_BLOCKS.to_u64() * bs
+    let max_tiered = std.num.min(req.max_blocks, MAX_TIERED_ACTIVE_BLOCKS).to_u64() * bs
     if req.active_kv_tokens == 0 {
         let required = std.num.max(gpu, align_up_bs(limit.to_u64(), bs, "--context")?)
         // Without prefix reuse, spare host pages can extend the active pool instead.
@@ -161,6 +165,8 @@ priv fn Storage.active_budget(s: Storage, req: Budget, total: u64, gpu: u64, lim
 pub fn Storage.plan(s: Storage, req: Budget) -> Placement fails { Invalid }
 requires req.block_size > 0 && req.max_blocks > 0
 ensures { p => p.max_seq_len > 0 && p.max_seq_len.to_u64() <= p.active_tokens &&
+    p.active_tokens <= req.max_blocks.to_u64() * req.block_size.to_u64() &&
+    p.active_tokens % req.block_size.to_u64() == 0 && p.gpu_tokens % req.block_size.to_u64() == 0 &&
     p.gpu_tokens <= p.active_tokens && (p.gpu_tokens == p.active_tokens || s == .Tiered) &&
     (p.host_tokens == 0 || req.reuse_prefix) } {
     let (total, limit) = req.capacity()?

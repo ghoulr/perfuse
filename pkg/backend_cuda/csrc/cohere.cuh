@@ -1,5 +1,18 @@
 #pragma once
 
+namespace cohere {
+
+__device__ __forceinline__ float silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__global__ void swiglu_kernel(float* __restrict__ gate, const float* __restrict__ up, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) gate[idx] = silu(gate[idx]) * up[idx];
+}
+
+} // namespace cohere
+
 #include "cohere_mel.cuh"
 #include "cohere_encoder.cuh"
 #include "cohere_decoder.cuh"
@@ -77,7 +90,7 @@ inline void prepare_kernels() {
     prepare(enc_detail::enc_pre_conv5_kernel);
     prepare(enc_detail::enc_pw_conv1x1_silu_kernel<true>);
     prepare(enc_detail::enc_rms_norm_kernel);
-    prepare(enc_detail::enc_swiglu_kernel);
+    prepare(swiglu_kernel);
     prepare(enc_detail::enc_scaled_add_kernel);
     prepare(enc_detail::enc_qk_norm_rope_kernel);
     prepare(enc_detail::enc_flash_attn_kernel);
@@ -86,7 +99,6 @@ inline void prepare_kernels() {
 
     prepare(dec_detail::dec_head_rmsnorm_kernel);
     prepare(dec_detail::dec_rmsnorm_kernel);
-    prepare(dec_detail::dec_swiglu_kernel);
     prepare(dec_detail::dec_argmax_stage1_kernel);
 #if CUDART_VERSION >= 12040
     prepare(publish_tokens);
@@ -217,7 +229,7 @@ struct Engine {
         const int stop = std::min(checked + batch, limit);
         for (int i = checked; i < stop; ++i) {
             const int pos = prompt_len - 1 + i;
-            decoder.step(stream, seq + pos, pos, seq + pos + 1, workspace());
+            decoder.step(stream, seq + pos, pos, seq + pos + 1);
         }
         check_cuda(cudaMemcpyAsync(download.as<int32_t>() + checked, seq + prompt_len + checked,
                                    (stop - checked) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
@@ -255,7 +267,7 @@ struct Engine {
         check_cuda(cudaGetLastError(), "publish ASR tokens");
 #else
         for (int pos = 0; pos < prompt_len - 1; ++pos) {
-            decoder.step(stream, ids.as<int32_t>() + pos, pos, nullptr, workspace());
+            decoder.step(stream, ids.as<int32_t>() + pos, pos, nullptr);
         }
         decode_batch();
 #endif

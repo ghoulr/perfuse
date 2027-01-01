@@ -2,7 +2,6 @@ namespace grammar
 
 priv const MAX_STACK_DEPTH: u16 = 64u16
 priv const MAX_CACHE_ENTRIES: u64 = 48u64
-priv const MAX_EPS_VISITED: u64 = 4096u64
 
 @derive(Copy)
 priv struct DfsFrame {
@@ -83,40 +82,6 @@ priv fn push_frame(
     .Some(id)
 }
 
-priv fn thread_less(a: PdaThread, b: PdaThread) -> bool {
-    if a.node != b.node { a.node < b.node } else { a.stack < b.stack }
-}
-
-priv fn sort_and_dedup_threads(mut v: Vec<PdaThread>) {
-    let n = v.len()
-    if n <= 1u64 { return }
-    // Insertion sort is fastest for typical active thread counts (1..16).
-    for i in 1u64..n {
-        let key = v[i]
-        let j = i
-        while j > 0u64 && thread_less(key, v[j - 1u64]) {
-            v[j] = v[j - 1u64]
-            j -= 1u64
-        }
-        v[j] = key
-    }
-    let w = 1u64
-    for i in 1u64..n {
-        if v[i] != v[w - 1u64] {
-            v[w] = v[i]
-            w += 1u64
-        }
-    }
-    v.truncate(w)
-}
-
-priv fn contains_thread(v: [PdaThread], t: PdaThread) -> bool {
-    for x in v {
-        if x == t { return true }
-    }
-    false
-}
-
 priv fn node_has_consuming_edge(g: CompiledGrammar, node: u32) -> bool {
     let nd = g.nodes[node.to_u64()]
     if !(nd.fast_kind is .None) { return true }
@@ -134,19 +99,20 @@ priv fn node_has_consuming_edge(g: CompiledGrammar, node: u32) -> bool {
 priv fn eps_enqueue(
     mut work: Vec<PdaThread>,
     mut visited_set: Set<u64>,
-    mut use_set: bool,
     t: PdaThread,
-) {
-    let key = pack_frame_key(t.node, t.stack)
-    let seen = if use_set { visited_set.contains(key) } else { contains_thread(work.view_of(), t) }
-    if !seen {
+) fails { Error } {
+    if visited_set.is_empty() {
+        if work.contains(t) { return }
         work.push(t)
-        if use_set {
-            let _ = visited_set.insert(key)
-        } else if work.len() > 24u64 {
-            use_set = true
-            for x in work { let _ = visited_set.insert(pack_frame_key(x.node, x.stack)) }
+        if work.len() <= 24u64 { return }
+        for x in work { let _ = visited_set.insert(pack_frame_key(x.node, x.stack)) }
+    } else if visited_set.insert(pack_frame_key(t.node, t.stack)) {
+        // A flat union can visit every compiled node, including returns.
+        // Count distinct stacks too, and reject overflow before truncating any branch.
+        if work.len() == MAX_GRAMMAR_NODES {
+            fail Error.UnsupportedSchema { msg: "epsilon closure exceeds the grammar state limit ($MAX_GRAMMAR_NODES)" }
         }
+        work.push(t)
     }
 }
 
@@ -159,32 +125,27 @@ priv fn eps_close_into(
     seeds: [PdaThread],
     mut work: Vec<PdaThread>,
     mut out_consuming: Vec<PdaThread>,
-) -> bool {
+) -> bool fails { Error } {
     work.clear()
-    out_consuming.clear()
     let visited_set: Set<u64> = Set.new()
-    let use_set = false
 
     for s in seeds {
-        eps_enqueue(mut work, mut visited_set, mut use_set, s)
+        eps_enqueue(mut work, mut visited_set, s)?
     }
 
     let can_accept = false
     let wi = 0u64
-    while wi < work.len() && work.len() < MAX_EPS_VISITED {
+    while wi < work.len() {
         let cur = work[wi]
         wi += 1u64
         let nd = g.nodes[cur.node.to_u64()]
 
-        if node_has_consuming_edge(g, cur.node) {
-            out_consuming.push(cur)
-        }
         if nd.is_accept {
             if cur.stack == 0u32 {
                 can_accept = true
             } else {
                 let frame = arena[cur.stack.to_u64()]
-                eps_enqueue(mut work, mut visited_set, mut use_set, PdaThread { node: frame.ret_node, stack: frame.parent })
+                eps_enqueue(mut work, mut visited_set, PdaThread { node: frame.ret_node, stack: frame.parent })?
             }
         }
 
@@ -193,12 +154,12 @@ priv fn eps_close_into(
         for ei in start..end {
             match g.edges[ei] {
                 .Eps { next } => {
-                    eps_enqueue(mut work, mut visited_set, mut use_set, PdaThread { node: next, stack: cur.stack })
+                    eps_enqueue(mut work, mut visited_set, PdaThread { node: next, stack: cur.stack })?
                 }
                 .Call { rule_id, ret_node } => {
                     if push_frame(mut arena, mut intern, cur.stack, ret_node) is .Some(new_stack) {
                         let target = g.rules[rule_id.to_u64()].start
-                        eps_enqueue(mut work, mut visited_set, mut use_set, PdaThread { node: target, stack: new_stack })
+                        eps_enqueue(mut work, mut visited_set, PdaThread { node: target, stack: new_stack })?
                     }
                 }
                 _ => ()
@@ -206,7 +167,16 @@ priv fn eps_close_into(
         }
     }
 
-    sort_and_dedup_threads(mut out_consuming)
+    // Keep the previous state intact if expansion failed.
+    out_consuming.clear()
+    for t in work {
+        if node_has_consuming_edge(g, t.node) { out_consuming.push(t) }
+    }
+    if out_consuming.len() > 1 {
+        out_consuming.sort_by { a, b =>
+            if a.node == b.node { a.stack.cmp(b.stack) } else { a.node.cmp(b.node) }
+        }
+    }
     can_accept
 }
 
@@ -238,7 +208,7 @@ priv fn step_byte_into(
     mut raw_buf: Vec<PdaThread>,
     mut work_buf: Vec<PdaThread>,
     mut dst: Vec<PdaThread>,
-) -> (bool, bool) {
+) -> (bool, bool) fails { Error } {
     raw_buf.clear()
     for t in src {
         let nd = g.nodes[t.node.to_u64()]
@@ -264,24 +234,17 @@ priv fn step_byte_into(
         dst.clear()
         return (false, false)
     }
-    let can_acc = eps_close_into(g, mut arena, mut intern, raw_buf.view_of(), mut work_buf, mut dst)
+    let can_acc = eps_close_into(g, mut arena, mut intern, raw_buf.view_of(), mut work_buf, mut dst)?
     (true, can_acc)
-}
-
-priv fn mark_trie_node_tokens(trie: ByteTrie, node: u32, mut out: [u32]) {
-    let tid = trie.node_tok[node.to_u64()]
-    while tid >= 0i32 {
-        mask_set_bit(mut out, tid.to_u32())
-        tid = trie.next_same[tid.to_u64()]
-    }
 }
 
 // Cache syntactic transitions only. Equal PDA states may have different JSON
 // prefixes, so a token that finishes a document must be checked on every hit.
-priv fn collect_terminals(trie: ByteTrie, node: u32, mut terminals: Vec<u32>) {
+priv fn mark_trie_node_tokens(trie: ByteTrie, node: u32, mut out: [u32], mut terminals: Vec<u32>, terminal: bool) {
     let tid = trie.node_tok[node.to_u64()]
     while tid >= 0i32 {
-        terminals.push(tid.to_u32())
+        mask_set_bit(mut out, tid.to_u32())
+        if terminal { terminals.push(tid.to_u32()) }
         tid = trie.next_same[tid.to_u64()]
     }
 }
@@ -327,93 +290,51 @@ priv fn dfs_trie_root(
     let root_allowed = allowed_bytes_for_threads(g, start_threads)
     if root_allowed.is_empty() { return }
 
-    // Iterate only the set bits of the 256-bit allowed byte set using root_child[256] direct lookup.
+    dfs_frames.clear()
     for wi in 0u64..4u64 {
         let word = root_allowed.word(wi)
-        if word == 0u64 { continue }
-        let base_b = wi * 64u64
-        for bit in 0u64..64u64 {
-            if ((word >> bit) & 1u64) == 0u64 { continue }
-            let b_idx = base_b + bit
-            let child_i = trie.root_child[b_idx]
-            if child_i < 0i32 { continue }
-            let child = child_i.to_u32()
-            mark_trie_node_tokens(trie, child, mut out)
-
-            let c_start = trie.edge_off[child.to_u64()].to_u64()
-            let c_end = trie.edge_off[child.to_u64() + 1u64].to_u64()
-            if c_start >= c_end && g.schema.is_none() { continue }
-
-            let buf0 = std.mem.take(mut dfs_bufs[0u64])
-            let (matched, accepting) = step_byte_into(
-                g, mut arena, mut intern,
-                start_threads, b_idx.to_u8(),
-                mut dfs_raw, mut dfs_work, mut buf0,
-            )
-            if accepting && buf0.is_empty() && g.schema.is_some() {
-                collect_terminals(trie, child, mut terminals)
-            }
-            let child_allowed = if matched && !buf0.is_empty() {
-                allowed_bytes_for_threads(g, buf0.view_of())
+        while word != 0 || !dfs_frames.is_empty() {
+            let depth = dfs_frames.len()
+            let (byte, child) = if depth == 0 {
+                // The root has a direct index; deeper nodes use sparse edge ranges.
+                let index = wi * 64 + word.trailing_zeros()
+                word = word & (word - 1)
+                let id = trie.root_child[index]
+                if id < 0 { continue }
+                (index.to_u8(), id.to_u32())
             } else {
-                ByteSet.empty()
-            }
-            dfs_bufs[0u64] = move buf0
-            if child_allowed.is_empty() { continue }
-
-            dfs_frames.clear()
-            dfs_frames.push(DfsFrame { ei: c_start, e_end: c_end, allowed: child_allowed })
-
-            while !dfs_frames.is_empty() {
-                let depth = dfs_frames.len() - 1u64
-                let ei = dfs_frames[depth].ei
-                let e_end = dfs_frames[depth].e_end
-                if ei >= e_end {
-                    dfs_frames.truncate(depth)
+                let frame = dfs_frames[depth - 1]
+                if frame.ei >= frame.e_end {
+                    dfs_frames.truncate(depth - 1)
                     continue
                 }
-                dfs_frames[depth].ei = ei + 1u64
-
-                let b = trie.edge_byte[ei]
-                if !dfs_frames[depth].allowed.contains(b) { continue }
-                let next_node = trie.edge_child[ei]
-                mark_trie_node_tokens(trie, next_node, mut out)
-
-                let n_start = trie.edge_off[next_node.to_u64()].to_u64()
-                let n_end = trie.edge_off[next_node.to_u64() + 1u64].to_u64()
-                if n_start >= n_end && g.schema.is_none() { continue }
-
-                let next_depth = depth + 1u64
-                if next_depth >= dfs_bufs.len() { dfs_bufs.push([]) }
-                let next_buf = std.mem.take(mut dfs_bufs[next_depth])
-                let (m2, accepting_next) = step_byte_into(
-                    g, mut arena, mut intern,
-                    dfs_bufs[depth].view_of(), b,
-                    mut dfs_raw, mut dfs_work, mut next_buf,
-                )
-                if accepting_next && next_buf.is_empty() && g.schema.is_some() {
-                    collect_terminals(trie, next_node, mut terminals)
-                }
-                let next_allowed = if m2 && !next_buf.is_empty() {
-                    allowed_bytes_for_threads(g, next_buf.view_of())
-                } else {
-                    ByteSet.empty()
-                }
-                dfs_bufs[next_depth] = move next_buf
-                if !next_allowed.is_empty() {
-                    dfs_frames.push(DfsFrame { ei: n_start, e_end: n_end, allowed: next_allowed })
-                }
+                dfs_frames[depth - 1].ei += 1
+                let b = trie.edge_byte[frame.ei]
+                if !frame.allowed.contains(b) { continue }
+                (b, trie.edge_child[frame.ei])
+            }
+            let ei = trie.edge_off[child.to_u64()].to_u64()
+            let e_end = trie.edge_off[child.to_u64() + 1].to_u64()
+            if ei == e_end && g.schema.is_none() {
+                mark_trie_node_tokens(trie, child, mut out, mut terminals, false)
+                continue
+            }
+            if depth == dfs_bufs.len() { dfs_bufs.push([]) }
+            let next = std.mem.take(mut dfs_bufs[depth])
+            defer dfs_bufs[depth] = move next
+            let src = if depth == 0 { start_threads } else { dfs_bufs[depth - 1].view_of() }
+            let (matched, accepting) = step_byte_into(
+                g, mut arena, mut intern, src, byte, mut dfs_raw, mut dfs_work, mut next,
+            ) ?? (false, false)
+            if !matched { continue }
+            let terminal = accepting && next.is_empty() && g.schema.is_some()
+            mark_trie_node_tokens(trie, child, mut out, mut terminals, terminal)
+            let allowed = allowed_bytes_for_threads(g, next)
+            if ei < e_end && !allowed.is_empty() {
+                dfs_frames.push(DfsFrame { ei, e_end, allowed })
             }
         }
     }
-}
-
-priv fn threads_equal(a: [PdaThread], b: [PdaThread]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
 }
 
 pub fn Matcher.new(move vocab: std.sync.Shared<VocabIndex>, move grammar: CompiledGrammar) -> Matcher {
@@ -427,7 +348,7 @@ pub fn Matcher.new(move vocab: std.sync.Shared<VocabIndex>, move grammar: Compil
     if !in_thinking {
         let root_start = grammar.rules[grammar.root_rule.to_u64()].start
         let seeds: Vec<PdaThread> = [PdaThread { node: root_start, stack: 0u32 }]
-        can_accept = eps_close_into(grammar, mut arena, mut intern, seeds.view_of(), mut dfs_work, mut threads)
+        can_accept = eps_close_into(grammar, mut arena, mut intern, seeds.view_of(), mut dfs_work, mut threads) ?? false
     }
 
     Matcher {
@@ -504,7 +425,7 @@ priv fn mark_eos(m: Matcher, mut out: [u32]) {
 
 priv fn find_cache_entry(m: Matcher) -> Option<u64> {
     for i in 0u64..m.cache.len() {
-        if m.cache[i].can_accept == m.can_accept && threads_equal(m.cache[i].threads.view_of(), m.threads.view_of()) {
+        if m.cache[i].can_accept == m.can_accept && m.cache[i].threads == m.threads {
             return .Some(i)
         }
     }
@@ -538,14 +459,8 @@ priv fn unique_allowed_token(mask: [u32], vocab_size: u32, extra_tok: Option<u32
         if found || (w & (w - 1u32)) != 0u32 {
             return .None
         }
-        let bit = 0u32
-        let tmp = w
-        while (tmp & 1u32) == 0u32 {
-            tmp = tmp >> 1u32
-            bit += 1u32
-        }
         found = true
-        found_id = base.to_u32() + bit
+        found_id = base.to_u32() + w.trailing_zeros()
     }
     if found { .Some(found_id) } else { .None }
 }
@@ -553,6 +468,7 @@ priv fn unique_allowed_token(mask: [u32], vocab_size: u32, extra_tok: Option<u32
 pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
     let words = m.mask_words().to_u64()
     let fill_n = std.num.min(out.len(), words)
+    if out.len() > words { std.slice.fill(mut out[words..], 0u32) }
     if fill_n == 0u64 { return }
 
     if m.finished {
@@ -611,49 +527,28 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
         let vref = m.vocab.share()
         defer std.sync.Shared.release(move vref)
         std.sync.Shared.with<VocabIndex, ()>(vref, { v =>
-            if fast_json {
-                for w in 0u64..fill_n {
-                    out[w] = out[w] | v.json_str_safe_mask[w]
-                }
-                dfs_trie_root(
-                    m.grammar, v.json_str_boundary_trie,
-                    mut m.stack_arena, mut m.frame_intern,
-                    m.threads.view_of(),
-                    mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
-                    mut terminals, mut out,
-                )
-            } else if fast_xml {
-                for w in 0u64..fill_n {
-                    out[w] = out[w] | v.xml_param_safe_mask[w]
-                }
-                dfs_trie_root(
-                    m.grammar, v.xml_param_boundary_trie,
-                    mut m.stack_arena, mut m.frame_intern,
-                    m.threads.view_of(),
-                    mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
-                    mut terminals, mut out,
-                )
-            } else {
-                dfs_trie_root(
-                    m.grammar, v.main_trie,
-                    mut m.stack_arena, mut m.frame_intern,
-                    m.threads.view_of(),
-                    mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
-                    mut terminals, mut out,
-                )
+            if fast_json || fast_xml {
+                let safe = if fast_json { v.json_str_safe_mask.view_of() } else { v.xml_param_safe_mask.view_of() }
+                for w in 0u64..fill_n { out[w] = out[w] | safe[w] }
             }
+            let trie: view ByteTrie = if fast_json { v.json_str_boundary_trie }
+                else if fast_xml { v.xml_param_boundary_trie }
+                else { v.main_trie }
+            dfs_trie_root(
+                m.grammar, trie, mut m.stack_arena, mut m.frame_intern, m.threads.view_of(),
+                mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
+                mut terminals, mut out,
+            )
         })
     }
 
     // Cache only complete bitmasks so partial-buffer calls never pollute the cache.
     if fill_n == words {
         if m.cache.len() < MAX_CACHE_ENTRIES {
-            let saved: Vec<u32> = Vec.with_capacity(words)
-            for w in 0u64..words { saved.push(out[w]) }
             m.cache.push(CacheEntry {
                 can_accept: m.can_accept,
                 threads: m.threads.clone(),
-                mask: move saved,
+                mask: out[0..words].to_vec(),
                 terminals: terminals.clone(),
             })
         } else {
@@ -662,7 +557,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
             m.cache[slot].terminals = terminals.clone()
             m.cache[slot].can_accept = m.can_accept
             m.cache[slot].threads.clear()
-            for t in m.threads { m.cache[slot].threads.push(t) }
+            m.cache[slot].threads.append_copy(m.threads)
             for w in 0u64..words { m.cache[slot].mask[w] = out[w] }
         }
     }
@@ -672,15 +567,19 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
 /// Fills up to `drafts.len() + 1` contiguous bitmask rows into `masks` for speculative
 /// verification, advancing along `drafts` only while each draft is a valid prefix and
 /// stopping at the first invalid or terminating token. Always restores matcher state.
-pub fn Matcher.draft_masks(mut m: Matcher, drafts: [u32], mut masks: [u32]) -> u32 {
+/// A model may expose fewer logits than the tokenizer has entries.
+/// Set `first_ready` only if the first row was filled for this state before submission.
+pub fn Matcher.draft_masks(
+    mut m: Matcher, drafts: [u32], mut masks: [u32], row_words: u64 = 0, first_ready: bool = false,
+) -> u32 {
     if m.finished { return 0u32 }
-    let words = m.mask_words().to_u64()
+    let words = if row_words == 0 { m.mask_words().to_u64() } else { row_words }
     if words == 0u64 || masks.len() < words { return 0u32 }
 
     let vocab_size = m.vocab_size()
     let max_rows = std.num.min(drafts.len() + 1u64, masks.len() / words)
 
-    m.fill_mask(mut masks[0u64..words])
+    if !first_ready { m.fill_mask(mut masks[0u64..words]) }
     let written = 1u64
     if max_rows <= 1u64 { return 1u32 }
 
@@ -774,12 +673,12 @@ priv fn advance_token(mut m: Matcher, v: VocabIndex, token_id: u32) -> bool fail
             let w = (token_id >> 5u32).to_u64()
             return ((v.non_special_mask[w] >> (token_id & 31u32)) & 1u32) != 0u32
         }
-        m.in_thinking = false
         let root_start = m.grammar.rules[m.grammar.root_rule.to_u64()].start
         m.can_accept = eps_close_into(
             m.grammar, mut m.stack_arena, mut m.frame_intern,
             [PdaThread { node: root_start, stack: 0u32 }], mut m.dfs_work, mut m.threads,
-        )
+        )?
+        m.in_thinking = false
         return true
     }
     if v.eos_ids.contains(token_id) {
@@ -793,10 +692,10 @@ priv fn advance_token(mut m: Matcher, v: VocabIndex, token_id: u32) -> bool fail
     {
         return true
     }
-    advance_special(mut m, token_id)
+    advance_special(mut m, token_id)?
 }
 
-priv fn advance_special(mut m: Matcher, token_id: u32) -> bool {
+priv fn advance_special(mut m: Matcher, token_id: u32) -> bool fails { Error } {
     m.dfs_raw.clear()
     for t in m.threads {
         let nd = m.grammar.nodes[t.node.to_u64()]
@@ -812,7 +711,7 @@ priv fn advance_special(mut m: Matcher, token_id: u32) -> bool {
     m.can_accept = eps_close_into(
         m.grammar, mut m.stack_arena, mut m.frame_intern,
         m.dfs_raw.view_of(), mut m.dfs_work, mut m.threads,
-    )
+    )?
     true
 }
 
@@ -829,7 +728,7 @@ priv fn advance_bytes(mut m: Matcher, bytes: [u8], token_id: u32) -> bool fails 
         let (matched, accepts) = step_byte_into(
             m.grammar, mut m.stack_arena, mut m.frame_intern,
             src, bytes[i], mut m.dfs_raw, mut m.dfs_work, mut next,
-        )
+        )?
         if !matched { return false }
         can_accept = accepts
         std.mem.swap(mut cur, mut next)

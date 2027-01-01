@@ -27,7 +27,8 @@ pub fn Vocabulary.from_pieces(
     let special = Vec.filled(pieces.len(), false)
     for token in added {
         let i = token.id.to_u64()
-        if i >= pieces.len() || pieces[i] != std.bytes.of_str(token.content) {
+        let content: [u8] = token.content
+        if i >= pieces.len() || pieces[i].view_of() != content {
             fail core.EngineError.InvalidConfig { msg: "added token ${token.id} does not match its vocabulary piece" }
         }
         special[i] = token.special
@@ -127,9 +128,7 @@ priv fn split_regex_contains(node: std.json.Cursor, needle: str) -> bool fails {
     if kind == "Sequence" {
         if node.get_field("pretokenizers")? is .Some(arr_cur) && arr_cur.kind()? is .Array {
             let cur = arr_cur
-            while true {
-                let opt = cur.next_elem()?
-                let .Some(item) = opt else { break }
+            while cur.next_elem()? is .Some(item) {
                 if split_regex_contains(item, needle)? {
                     return true
                 }
@@ -156,15 +155,16 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
     try {
         if root.get_field("added_tokens")? is .Some(arr_cur) {
             let cur = arr_cur
-            while true {
-                let opt = cur.next_elem()?
-                let .Some(item) = opt else { break }
+            let ids: Set<u32> = Set.new()
+            let contents: Set<str> = Set.new()
+            while cur.next_elem()? is .Some(item) {
                 let id = read_token_id(item.field("id")?)?
                 let content = item.field("content")?.as_str()?
                 let special = item.bool_or("special", false)?
-                if id > max_id {
-                    max_id = id
+                if content.is_empty() || !ids.insert(id) || !contents.insert(content.clone()) {
+                    fail core.EngineError.InvalidConfig { msg: "empty or duplicate added token $id in tokenizer.json" }
                 }
+                max_id = std.num.max(max_id, id)
                 added_tokens.push(AddedToken { id, content, special })
             }
         }
@@ -189,15 +189,14 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
 
     try {
         let vocab_cur = model_cur.field("vocab")?
-        while true {
-            let opt = vocab_cur.next_field()?
-            let .Some(field) = opt else { break }
+        while vocab_cur.next_field()? is .Some(field) {
             let token_str = field.key_str()?
             let id = read_token_id(field.value)?
-            if id > max_id {
-                max_id = id
-            }
+            max_id = std.num.max(max_id, id)
             let raw_bytes = decode_byte_level_token(token_str)?
+            if raw_bytes.is_empty() {
+                fail core.EngineError.InvalidConfig { msg: "empty vocabulary piece for token $id" }
+            }
             if raw_bytes.len() == 1u64 {
                 let b_idx = raw_bytes[0].to_u64()
                 byte_to_id[b_idx] = id
@@ -217,23 +216,26 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         }
     }
 
-    // Build direct O(1) id -> bytes and id -> is_special tables.
+    // Allow reserved IDs but bound dense allocation even for a tiny, sparse input.
     let table_len = max_id.to_u64() + 1
-    let id_to_bytes: Vec<Vec<u8>> = Vec.with_capacity(table_len)
-    let is_special: Vec<bool> = Vec.with_capacity(table_len)
-    for _ in 0u64..table_len {
-        id_to_bytes.push([])
-        is_special.push(false)
+    if table_len > std.num.max(1048576u64, 2 * (vocab_entries.len() + added_tokens.len())) {
+        fail core.EngineError.InvalidConfig { msg: "sparse tokenizer.json vocabulary with maximum token ID $max_id" }
     }
+    let id_to_bytes: Vec<Vec<u8>> = Vec.filled(table_len, [])
     for entry in move vocab_entries {
         let (id, bs) = move entry
+        if !id_to_bytes[id.to_u64()].is_empty() {
+            fail core.EngineError.InvalidConfig { msg: "duplicate token ID $id in model.vocab" }
+        }
         id_to_bytes[id.to_u64()] = move bs
     }
     for tok in added_tokens {
         let idx = tok.id.to_u64()
-        id_to_bytes[idx] = std.bytes.of_str(tok.content)
-        is_special[idx] = tok.special
+        if id_to_bytes[idx].is_empty() {
+            id_to_bytes[idx] = std.bytes.of_str(tok.content)
+        }
     }
+    let vocab = Vocabulary.from_pieces(move id_to_bytes, move added_tokens)?
 
     // Parse model.merges (supports both ["a", "b"] and "a b" formats).
     let merges: Map<u64, MergeRule> = Map.new()
@@ -241,9 +243,7 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         let merges_cur = model_cur.field("merges")?
         let rank = 0u32
         let scratch: Vec<u8> = []
-        while true {
-            let opt = merges_cur.next_elem()?
-            let .Some(elem) = opt else { break }
+        while merges_cur.next_elem()? is .Some(elem) {
             let kind = elem.kind()?
             let left_str = ""
             let right_str = ""
@@ -297,7 +297,6 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
     }
     let whole_pieces = if ignore_merges { move bytes_to_id } else { Map.new<Vec<u8>, u32>() }
     let vocab_fingerprint = fnv1a_bytes(raw)
-    let vocab = Vocabulary { id_to_bytes, is_special, added_tokens }
     Tokenizer { vocab, byte_to_id, merges, tiktoken_ranks: Map.new(), vocab_fingerprint, pretokenize_marks, group_digits, whole_pieces }
 }
 
@@ -351,13 +350,13 @@ priv const BPE_DELETED: u32 = 0xFFFFFFFEu32
 priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>)
     requires piece.len() > 0 && piece.len() <= BPE_DELETED.to_u64()
 {
-    if !t.tiktoken_ranks.is_empty() {
-        bpe_encode_tiktoken_piece(t, piece, mut out)
-        return
-    }
     let n = piece.len()
     if n == 1u64 {
         out.push(t.byte_to_id[piece[0].to_u64()])
+        return
+    }
+    if !t.tiktoken_ranks.is_empty() {
+        bpe_encode_tiktoken_piece(t, piece, mut out)
         return
     }
     // HF ignore_merges prefers an exact vocabulary hit, then runs the normal pair rules.

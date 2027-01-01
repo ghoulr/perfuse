@@ -305,15 +305,11 @@ priv fn schema_uri(base: str, name: str) -> str fails { Error } {
     "${prefix}${normalized_path(path)}${ref[r.query..end]}"
 }
 
-priv fn SchemaScope.at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
+priv fn scope_at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
     let next = s.registry.at_resource(id, s.path, s.assert_formats)
     next.collect_annotations = s.collect_annotations
     next.legacy_dependencies = s.legacy_dependencies
     next
-}
-
-priv fn scope_at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
-    s.at(id)
 }
 
 priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { Error }
@@ -326,13 +322,13 @@ priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { Error 
 }
 
 pub fn SchemaScope.enter(s: SchemaScope, schema: std.json.Cursor) -> SchemaScope from { s } fails { std.json.Bad, Error } {
-    if schema.kind()? != .Object { return s.at(s.current) }
-    let .Some(name) = schema.opt_str("$$id")? else { return s.at(s.current) }
+    if schema.kind()? != .Object { return scope_at(s, s.current) }
+    let .Some(name) = schema.opt_str("$$id")? else { return scope_at(s, s.current) }
     let current = s.registry.resources[s.current]
     // A reference can land on a resource root already in scope. Do not resolve
     // its relative identifier against itself a second time.
-    if std.bytes.eq(schema.raw()?, current.schema.view_of()) { return s.at(s.current) }
-    s.at(s.registry.lookup(schema_uri(current.uri, name)?)?)
+    if std.bytes.eq(schema.raw()?, current.schema.view_of()) { return scope_at(s, s.current) }
+    scope_at(s, s.registry.lookup(schema_uri(current.uri, name)?)?)
 }
 
 priv fn pointer_step(cursor: std.json.Cursor, move token: str) -> std.json.Cursor from { cursor } fails { std.json.Bad, Error } {
@@ -388,12 +384,12 @@ pub fn SchemaScope.resolve(s: SchemaScope, reference: str, dynamic: bool) -> Res
     let (uri, fragment) = resolve_parts(s.registry.resources[s.current].uri, reference)?
     let id = s.registry.lookup(uri)?
     if fragment == "" {
-        return ResolvedSchema { scope: s.at(id), location: s.registry.resources[id].location.clone(), schema: std.json.Cursor.new(s.registry.resources[id].schema) }
+        return ResolvedSchema { scope: scope_at(s, id), location: s.registry.resources[id].location.clone(), schema: std.json.Cursor.new(s.registry.resources[id].schema) }
     }
     if fragment.starts_with("/") {
         let parts = std.text.split(fragment, "/")
         let (current, start, end, location) = s.pointer(id, parts[1..parts.len()])?
-        return ResolvedSchema { scope: s.at(current), location: move location, schema: std.json.Cursor.new(s.registry.resources[id].schema[start..end]) }
+        return ResolvedSchema { scope: scope_at(s, current), location: move location, schema: std.json.Cursor.new(s.registry.resources[id].schema[start..end]) }
     }
     let .Some(target) = s.registry.resources[id].anchors.get_view_str(fragment) else {
         fail .InvalidSchema { msg: "unresolved schema anchor '$uri#$fragment'" }
@@ -405,14 +401,14 @@ pub fn SchemaScope.resolve(s: SchemaScope, reference: str, dynamic: bool) -> Res
             if s.registry.resources[parent].anchors.get_view_str(fragment) is .Some(candidate) {
                 if candidate.dynamic {
                     return ResolvedSchema {
-                        scope: s.at(parent), location: candidate.location.clone(),
+                        scope: scope_at(s, parent), location: candidate.location.clone(),
                         schema: std.json.Cursor.new(candidate.schema),
                     }
                 }
             }
         }
     }
-    ResolvedSchema { scope: s.at(id), location: target.location.clone(), schema: std.json.Cursor.new(target.schema) }
+    ResolvedSchema { scope: scope_at(s, id), location: target.location.clone(), schema: std.json.Cursor.new(target.schema) }
 }
 
 test "schema resource URIs follow RFC 3986 section 5.4" {

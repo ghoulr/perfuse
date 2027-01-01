@@ -86,7 +86,8 @@ priv fn run_inference(
         api.serve_embeddings(move signals, cfg.server.host_any, cfg.server.port, move endpoint)?
         return
     }
-    let loaded = try {
+    let (model, tok, engine_cfg, defaults, embedding) = {
+        errdefer { std.sys.Signals.close(move signals) ?? () }
         let probe = inspect(runner, g.fp8)?
         let vision = runner.vision ?? probe.vision.is_some()
         let arch = probe.resolve_arch_spec()?
@@ -165,13 +166,7 @@ priv fn run_inference(
         }
         std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${g.dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${g.fp8}, prefill=${g.prefill}, offload_mib=$offload_label, lora=${model.meta.lora_modules.len()})")
         (move model, tok, engine_cfg, defaults, move embedding)
-    } catch {
-        e => {
-            std.sys.Signals.close(move signals) ?? ()
-            fail e
-        }
     }
-    let (model, tok, engine_cfg, defaults, embedding) = move loaded
     let model_id = runner.id.clone()
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
         host_any: cfg.server.host_any,
@@ -219,15 +214,11 @@ pub fn main() -> u8 {
                     if !cfg.workload.speech() {
                         provide { asr.Disabled, backend_cuda.Live } { run_inference(cfg, move signals)? }
                     } else {
-                        let native = try {
+                        let native = {
+                            errdefer { std.sys.Signals.close(move signals) ?? () }
                             backend_cuda.NativeAsr.load(
                                 cfg.workload.file.path, cfg.workload.live.path, cfg.workload.file.device, cfg.workload.live.device,
                             )?
-                        } catch {
-                            e => {
-                                std.sys.Signals.close(move signals) ?? ()
-                                fail e
-                            }
                         }
                         defer backend_cuda.NativeAsr.close(move native)
                         let routes = asr.Routes {

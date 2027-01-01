@@ -20,9 +20,8 @@ namespace fbank_detail {
 
 constexpr int kSampleRate = 16000;
 constexpr int kNumMelBins = 80;
-constexpr int kNFft = 512;
-constexpr int kLog2NFft = 9;
-constexpr int kHalfFft = kNFft / 2;
+using asr_fft::kNFft;
+using asr_fft::kHalfFft;
 constexpr int kFrameShift = 160;
 constexpr int kFrameLength = 400;
 constexpr int kStartOffset = kFrameShift / 2 - kFrameLength / 2;  // -120 (snip_edges=false)
@@ -33,15 +32,6 @@ constexpr float kLowFreq = 20.0f;
 constexpr float kHighFreq = 0.5f * static_cast<float>(kSampleRate) - 400.0f;  // 7600 Hz
 constexpr float kFftBinWidth = static_cast<float>(kSampleRate) / static_cast<float>(kNFft);
 constexpr float kLogEps = 0x1p-23f;  // FLT_EPSILON
-constexpr double kTwoPi = 6.283185307179586476925286766559;
-
-__device__ __forceinline__ float warp_reduce_sum_f32(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
 
 __device__ __forceinline__ float mel_scale(float freq) {
     return 1127.0f * logf(1.0f + freq / 700.0f);
@@ -61,7 +51,7 @@ __device__ __forceinline__ float load_pcm_sample(
 }
 
 __device__ __forceinline__ float povey_window(int j) {
-    const double a = (kTwoPi / static_cast<double>(kFrameLength - 1)) * static_cast<double>(j);
+    const double a = (asr_fft::kTwoPi / static_cast<double>(kFrameLength - 1)) * static_cast<double>(j);
     const double base = 0.5 - 0.5 * cos(a);
     return static_cast<float>(pow(base > 0.0 ? base : 0.0, 0.85));
 }
@@ -81,25 +71,17 @@ static __global__ void kaldi_fbank_kernel(
     __shared__ float s_wave[kFrameLength];
     __shared__ float s_re[kNFft];
     __shared__ float s_im[kNFft];
-    __shared__ float s_tw_re[kHalfFft];
-    __shared__ float s_tw_im[kHalfFft];
     __shared__ float s_warp[8];
     __shared__ float s_mean;
 
     // 1. Load 400 samples with leading reflection and zero padding past `samples`.
     const int64_t frame_start = static_cast<int64_t>(t) * kFrameShift + kStartOffset + offset;
     const float x0 = load_pcm_sample(pcm, samples, frame_start + tid);
-    s_wave[tid] = x0;
-
-    float x1 = 0.0f;
     const int j1 = tid + kHalfFft;
-    if (j1 < kFrameLength) {
-        x1 = load_pcm_sample(pcm, samples, frame_start + j1);
-        s_wave[j1] = x1;
-    }
+    const float x1 = j1 < kFrameLength ? load_pcm_sample(pcm, samples, frame_start + j1) : 0.0f;
 
     // 2. Remove per-frame DC offset.
-    float sum = warp_reduce_sum_f32(x0 + x1);
+    const float sum = warp_reduce_sum(x0 + x1);
     if (lane == 0) {
         s_warp[warp] = sum;
     }
@@ -121,15 +103,9 @@ static __global__ void kaldi_fbank_kernel(
         s_wave[j1] = x1 - mean;
     }
 
-    // Exact FP64-rounded half-circle twiddle table for 512-point DIT FFT.
-    double si = 0.0;
-    double ci = 0.0;
-    sincos((-kTwoPi / static_cast<double>(kNFft)) * static_cast<double>(tid), &si, &ci);
-    s_tw_re[tid] = static_cast<float>(ci);
-    s_tw_im[tid] = static_cast<float>(si);
     __syncthreads();
 
-    // 3. In-frame pre-emphasis, Povey window, right zero-padding, and bit-reversal.
+    // 3. In-frame pre-emphasis, Povey window and right zero-padding.
     const float prev0 = (tid > 0) ? s_wave[tid - 1] : s_wave[0];
     const float val0 = (s_wave[tid] - kPreemph * prev0) * povey_window(tid);
 
@@ -138,53 +114,12 @@ static __global__ void kaldi_fbank_kernel(
         val1 = (s_wave[j1] - kPreemph * s_wave[j1 - 1]) * povey_window(j1);
     }
 
-    const int r0 = static_cast<int>(__brev(static_cast<unsigned int>(tid)) >> (32 - kLog2NFft));
-    const int r1 = static_cast<int>(__brev(static_cast<unsigned int>(j1)) >> (32 - kLog2NFft));
-    s_re[r0] = val0;
-    s_im[r0] = 0.0f;
-    s_re[r1] = val1;
-    s_im[r1] = 0.0f;
-    __syncthreads();
-
-    // 4. 512-point radix-2 DIT FFT.
-    #pragma unroll
-    for (int stage = 0; stage < kLog2NFft; ++stage) {
-        const int half = 1 << stage;
-        const int k = tid & (half - 1);
-        const int group = tid >> stage;
-        const int i0 = (group << (stage + 1)) + k;
-        const int i1 = i0 + half;
-
-        const float ur = s_re[i0];
-        const float ui = s_im[i0];
-        const float br = s_re[i1];
-        const float bi = s_im[i1];
-
-        float vr = br;
-        float vi = bi;
-        if (stage > 0) {
-            const int tw_idx = k << (kLog2NFft - 1 - stage);
-            const float wr = s_tw_re[tw_idx];
-            const float wi = s_tw_im[tw_idx];
-            vr = br * wr - bi * wi;
-            vi = br * wi + bi * wr;
-        }
-
-        s_re[i0] = ur + vr;
-        s_im[i0] = ui + vi;
-        s_re[i1] = ur - vr;
-        s_im[i1] = ui - vi;
-        __syncthreads();
-    }
-
-    // 5. Power spectrum for bins [0..255] in s_re and their mel frequencies in s_im.
-    const float re = s_re[tid];
-    const float im = s_im[tid];
-    s_re[tid] = re * re + im * im;
+    // 4. Power spectrum for bins [0..255] in s_re and their mel frequencies in s_im.
+    asr_fft::power_spectrum(val0, val1, s_re, s_im);
     s_im[tid] = mel_scale(kFftBinWidth * static_cast<float>(tid));
     __syncthreads();
 
-    // 6. Kaldi 80-bin triangular mel filterbank projection and log floor.
+    // 5. Kaldi 80-bin triangular mel filterbank projection and log floor.
     if (tid < kNumMelBins) {
         const float mel_low = mel_scale(kLowFreq);
         const float mel_high = mel_scale(kHighFreq);

@@ -1323,7 +1323,7 @@ inline void launch_gdn_ba_gate_conv1d(
     if (write_state && use_prefill_conv) {
         check_cuda(gdn_prefill::launch_conv1d_silu(
             stream, qkv_in, conv_w, qkv_out, conv_state, query_starts, seq_slots, seq_resets,
-            T, num_seqs, CH, ksize), "gdn_prefill::launch_conv1d_silu");
+            T, num_seqs, CH), "gdn_prefill::launch_conv1d_silu");
         return;
     }
     if (num_seqs > 0 && CH > 0) {
@@ -1740,52 +1740,13 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
     int wid = tid >> 5;
     int lane = tid & 31;
 
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    int q_end = static_cast<int>(query_starts[s + 1]);
-    int ctx_len = static_cast<int>(context_lens[s]);
-    int attend_len = ctx_len - (q_end - 1 - t);
+    const auto plan = qwen4_kv::split_k_plan<Sparse>(t, num_seqs, partitions, query_starts, context_lens, sel_counts);
+    if (part >= max(1, plan.count)) return;
+    const auto range = plan.range(part, t, cr, block_topk, sel_blocks);
 
     int head = grp * 8 + wid;
     int gqa_ratio = num_heads / num_kv_heads;
     int kv_head = (grp * 8) / gqa_ratio;
-
-    bool use_sparse = false;
-    int start = 0;
-    int b_start = 0;
-    int tok_count = 0;
-    int tail_start = 0;
-    int total_part_toks = 0;
-
-    if (attend_len <= 0) {
-        if (part > 0) return;
-    } else if constexpr (Sparse) {
-        int n_sel = sel_counts[t];
-        if (n_sel < 0) {
-            int chunk = qwen4_kv::dense_chunk_size(attend_len, partitions);
-            int active_parts = (attend_len + chunk - 1) / chunk;
-            if (part >= active_parts) return;
-            start = part * chunk;
-            total_part_toks = min(chunk, attend_len - start);
-        } else {
-            use_sparse = true;
-            int blk_chunk = qwen4_kv::sparse_block_chunk(n_sel, partitions);
-            int active_parts = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
-            if (part >= active_parts) return;
-            b_start = part * blk_chunk;
-            int b_end = min(b_start + blk_chunk, n_sel);
-            tok_count = (b_end > b_start) ? ((b_end - b_start) * cr) : 0;
-            tail_start = (attend_len / cr) * cr;
-            int tail_len = (part == active_parts - 1) ? (attend_len - tail_start) : 0;
-            total_part_toks = tok_count + tail_len;
-        }
-    } else {
-        int chunk = qwen4_kv::dense_chunk_size(attend_len, partitions);
-        int active_parts = (attend_len + chunk - 1) / chunk;
-        if (part >= active_parts) return;
-        start = part * chunk;
-        total_part_toks = min(chunk, attend_len - start);
-    }
 
     constexpr float scale = 0.0625f; // exact 1 / sqrt(256)
     const Pack8<fp16>* q_vec = reinterpret_cast<const Pack8<fp16>*>(
@@ -1803,37 +1764,25 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
     float m_max = -INFINITY;
     float l_sum = 0.0f;
 
-    const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-    const int32_t* sb = use_sparse ? (sel_blocks + static_cast<size_t>(t) * block_topk) : nullptr;
+    const int32_t* seq_blocks = block_tables + static_cast<size_t>(plan.seq) * max_blocks_per_seq;
 
     __shared__ Pack8<fp16> smem_k[2][8][32];
     __shared__ Pack8<fp16> smem_v[2][8][32];
 
     auto load_tile = [&](int tile_idx, int buf) {
         int local_i = tile_idx * 8 + wid;
-        if (local_i < total_part_toks) {
-            int kv_pos;
-            if (use_sparse) {
-                if (local_i < tok_count) {
-                    int b = (cr == 4) ? (b_start + (local_i >> 2)) : (b_start + local_i / cr);
-                    int off = (cr == 4) ? (local_i & 3) : (local_i % cr);
-                    kv_pos = sb[b] * cr + off;
-                } else {
-                    kv_pos = tail_start + (local_i - tok_count);
-                }
-            } else {
-                kv_pos = start + local_i;
-            }
+        if (local_i < range.tokens) {
+            const int kv_pos = range.position(local_i, cr);
             int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
             int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
             size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off) * 256;
-            attention::cp_async_cg(&smem_k[buf][wid][lane], k_cache + kv_base + lane * 8);
-            attention::cp_async_cg(&smem_v[buf][wid][lane], v_cache + kv_base + lane * 8);
+            cp_async_cg_16(&smem_k[buf][wid][lane], k_cache + kv_base + lane * 8);
+            cp_async_cg_16(&smem_v[buf][wid][lane], v_cache + kv_base + lane * 8);
         }
-        attention::cp_async_commit();
+        cp_async_commit();
     };
 
-    const int num_tiles = (total_part_toks + 7) >> 3;
+    const int num_tiles = (range.tokens + 7) >> 3;
     if (num_tiles > 0) {
         load_tile(0, 0);
     }
@@ -1848,7 +1797,7 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
         }
         __syncthreads();
 
-        int valid = min(8, total_part_toks - tile * 8);
+        int valid = min(8, range.tokens - tile * 8);
         auto attend_smem = [&](int i) {
             Pack8<fp16> k_pack = smem_k[cur][i][lane];
             float dot = 0.0f;
@@ -1885,13 +1834,7 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
 
     if constexpr (Split) {
         Partial256& dst = partials[(static_cast<size_t>(t) * num_heads + head) * partitions + part];
-        float4* dst4 = reinterpret_cast<float4*>(dst.values + lane * 8);
-        dst4[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-        dst4[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
-        if (lane == 0) {
-            dst.maximum = m_max;
-            dst.sum = l_sum;
-        }
+        dst.store(lane, acc, m_max, l_sum);
         return;
     }
 
@@ -2351,7 +2294,6 @@ __global__ void moe_exl3_transform_kernel(
     for (int j = 0; j < 4; ++j) yr[j] = __float2half(v[j]);
 }
 
-template<int Rate, int Book>
 __global__ void moe_exl3_product_kernel(
     const fp16* __restrict__ x_rot,            // [chunk_M, inputs]
     const int32_t* __restrict__ topk_idx,      // [total_M]
@@ -2364,8 +2306,8 @@ __global__ void moe_exl3_product_kernel(
     const int lane = threadIdx.x;
     const int local_m = blockIdx.y;
     const int e = topk_idx[m_offset + local_m];
-    const int rate = Rate > 0 ? Rate : rates[e];
-    const int book = Book >= 0 ? Book : books[e];
+    const int rate = rates[e];
+    const int book = books[e];
     const int step = 4 * rate;
     const int cols = outputs / 16;
     const int col = (lane & 3) * 2;
@@ -2378,7 +2320,7 @@ __global__ void moe_exl3_product_kernel(
     for (int k = first; k < last; ++k) {
         const uint32_t* tile = trellis + (static_cast<size_t>(k) * cols + blockIdx.x) * step;
         uint32_t b[4];
-        exl3::fragment<Rate, Book>(tile, lane, rate, book, b);
+        exl3::fragment<0, -1>(tile, lane, rate, book, b);
         const uint32_t* a = reinterpret_cast<const uint32_t*>(xr + k * 16 + col);
         const uint32_t frag[4] = {a[0], a[0], a[4], a[4]};
         mma_m16n8k16<fp16>(sum[0], frag, b[0], b[1]);
@@ -3005,7 +2947,7 @@ struct Engine {
     // Persistent across layers / sublayer boundaries within a forward step.
     DeviceBuf streams_buf;      // [T, HC, H] fp32 (reused by MTP after target export)
     DeviceBuf sample_streams;   // [NS, HC, H] fp32
-    DeviceBuf hc_tmp_f32;       // [SUFFIX_ROWS, rank] fp32
+    DeviceBuf hc_tmp_f32;       // [hc_tmp_rows, rank] fp32
     DeviceBuf hc_post;          // [T, HC] fp32
     DeviceBuf hc_inv_rms;       // [max(T, NS), HC] fp32
     DeviceBuf sublayer_in;      // [T, H] fp16
@@ -3081,7 +3023,6 @@ struct Engine {
         moe_prefetch::detail::DevBuf dyn_resident_mask[2];
         moe_prefetch::detail::DevBuf layer0_bonus_mask;
         moe_prefetch::StagingPrefetchSink fallback;
-        size_t total_vram_bytes = 0;
 
         void configure(const std::vector<Qwen4Layer>& layers,
                        const std::vector<moe_prefetch::LayerExpertSpec>& specs,
@@ -3121,18 +3062,11 @@ struct Engine {
                 cache_views[layer_idx].valid();
         }
 
-        size_t fallback_vram_bytes() const {
-            return need_fallback ? fallback.total_vram_bytes : 0u;
-        }
-
         void reset() {
-            cache_scratch[0].reset();
-            cache_scratch[1].reset();
-            dyn_resident_mask[0].reset();
-            dyn_resident_mask[1].reset();
+            for (auto& scratch : cache_scratch) scratch.reset();
+            for (auto& mask : dyn_resident_mask) mask.reset();
             layer0_bonus_mask.reset();
             fallback.reset();
-            total_vram_bytes = 0;
         }
 
         void init(int E, int slots, size_t max_gate_bytes, size_t max_up_bytes, size_t max_down_bytes) {
@@ -3141,12 +3075,10 @@ struct Engine {
                 for (int b = 0; b < 2; ++b) {
                     cache_scratch[b].ensure(qwen4_moe_cache::MAX_EXPERTS);
                     dyn_resident_mask[b].ensure(static_cast<size_t>(E) * sizeof(uint8_t));
-                    total_vram_bytes += dyn_resident_mask[b].bytes;
                 }
             }
             if (need_fallback) {
                 fallback.init(E, slots, max_gate_bytes, max_up_bytes, max_down_bytes);
-                total_vram_bytes += fallback.total_vram_bytes;
             }
         }
 
@@ -3172,20 +3104,27 @@ struct Engine {
             }
         }
 
-        moe_prefetch::EffectiveExpertView effective_view(int layer_idx, int buf_idx) const {
+        struct ExpertView : moe_prefetch::EffectiveExpertView {
+            const qwen4_moe_cache::ExpertPromoteDesc* promotions;
+
+            __device__ bool prefetched(int e) const {
+                if (!promotions) return EffectiveExpertView::prefetched(e);
+                // A cache hit may predate this prefetch. Count only this plan's promotions.
+                for (uint32_t i = 0; i < *staged_count; ++i) {
+                    if (promotions[i].expert_id == e) return true;
+                }
+                return false;
+            }
+        };
+
+        ExpertView effective_view(int layer_idx, int buf_idx) const {
             if (layer_uses_cache(layer_idx)) {
                 const auto& v = cache_views[layer_idx];
-                return moe_prefetch::EffectiveExpertView{
-                    v.ptr_gate, v.ptr_up, v.ptr_down, dyn_resident_mask[buf_idx].as<uint8_t>()
-                };
+                const auto& plan = cache_scratch[buf_idx];
+                return {{v.ptr_gate, v.ptr_up, v.ptr_down, dyn_resident_mask[buf_idx].as<uint8_t>(),
+                         plan.d_count}, plan.d_list};
             }
-            return fallback.effective_view(layer_idx, buf_idx);
-        }
-
-        const uint32_t* staged_count_ptr(int buf_idx) const {
-            if (has_any_cache && !need_fallback) return cache_scratch[buf_idx].d_count;
-            if (!has_any_cache && need_fallback) return fallback.staged_count_ptr(buf_idx);
-            return nullptr;
+            return {fallback.effective_view(layer_idx, buf_idx), nullptr};
         }
     };
 
@@ -3958,6 +3897,11 @@ struct Engine {
         if (cfg.linear_key_head_dim != 128 || cfg.linear_value_head_dim != 128) {
             throw std::runtime_error("Qwen4 GDN requires 128-dim linear attention heads");
         }
+        const int64_t NK = cfg.linear_num_key_heads;
+        const int64_t NV = cfg.linear_num_value_heads;
+        if (NK == 0 || NV == 0 || NV % NK != 0 || NV > 65535) {
+            throw std::runtime_error("Qwen4 GDN requires 1..65535 value heads divisible by a positive key head count");
+        }
         if (cfg.linear_conv_kernel_dim == 0 || cfg.linear_conv_kernel_dim > 8) {
             throw std::runtime_error("Qwen4 GDN linear_conv_kernel_dim must be in 1..8");
         }
@@ -3972,20 +3916,6 @@ struct Engine {
             cfg.num_experts_per_tok > cfg.num_experts) {
             throw std::runtime_error("unsupported Qwen4 MoE expert counts");
         }
-        if (cfg.rotary_dim == 0 || (cfg.rotary_dim & 1U) != 0 || cfg.rotary_dim > model_cfg.head_dim) {
-            throw std::runtime_error("unsupported Qwen4 rotary_dim");
-        }
-
-        // Fast-fail host pinned RAM check before uploading weights or allocating any tiered layer.
-        if (tiered_kv_active()) {
-            size_t planned_full = 0;
-            for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
-                if ((cfg.layer_is_full_mask >> l) & 1ULL) ++planned_full;
-            }
-            const size_t total_layers = planned_full + (has_mtp ? 1u : 0u);
-            const size_t total_host_bytes = total_layers * 2u * kv_layer_bytes(num_kv_blocks, block_size);
-            tiered_cache::check_host_pinned_budget(total_host_bytes);
-        }
 
         const int64_t V = model_cfg.vocab_size;
         const int64_t H = model_cfg.hidden_size;
@@ -3995,10 +3925,18 @@ struct Engine {
         const int64_t NH = model_cfg.num_attention_heads;
         const int64_t NKV = model_cfg.num_key_value_heads;
         const int64_t D = model_cfg.head_dim;
-        const int64_t NK = cfg.linear_num_key_heads;
-        const int64_t NV = cfg.linear_num_value_heads;
         const int64_t DK = cfg.linear_key_head_dim;
         const int64_t DV = cfg.linear_value_head_dim;
+
+        topology = sparse_index::LayerTopologyDesc::from_mask(
+            cfg.layer_is_full_mask,
+            static_cast<int>(model_cfg.num_hidden_layers),
+            static_cast<uint32_t>(HC_H * sizeof(float)));
+        num_full_layers = topology.num_kv_layers;
+        if (tiered_kv_active()) {
+            const size_t total_layers = num_full_layers + (has_mtp ? 1u : 0u);
+            tiered_cache::check_host_pinned_budget(total_layers * 2u * kv_layer_bytes(num_kv_blocks, block_size));
+        }
 
         fdim_qkv = static_cast<int>(2 * NK * DK + NV * DV);
         v_dim = static_cast<int>(NV * DV);
@@ -4038,23 +3976,18 @@ struct Engine {
             throw std::runtime_error("FITQ ngram table files registered for model without PLE layer");
         }
 
-        num_full_layers = 0;
         num_gdn_layers = 0;
-        topology = sparse_index::LayerTopologyDesc::from_mask(
-            cfg.layer_is_full_mask,
-            static_cast<int>(model_cfg.num_hidden_layers),
-            static_cast<uint32_t>(HC_H * sizeof(float)));
         moe_int8_supported = model_cfg.int8_prefill && moe_grouped_int8_device_supported();
         layers.resize(model_cfg.num_hidden_layers);
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
             std::string p = "model.layers." + std::to_string(l) + ".";
             Qwen4Layer& ly = layers[l];
-            ly.is_full = ((cfg.layer_is_full_mask >> l) & 1ULL) != 0;
+            ly.is_full = topology.needs_kv[l];
 
             const auto* stage = st.qwen4_offload && !st.qwen4_offload->layers.empty()
                 ? &st.qwen4_offload->layers[l] : nullptr;
             if (ly.is_full) {
-                ly.full_idx = num_full_layers++;
+                ly.full_idx = topology.kv_layer_of[l];
                 load_full_layer_weights(st, p, ly, has_qsa, stage, true, static_cast<int>(l));
                 continue;
             }
@@ -4298,31 +4231,26 @@ struct Engine {
             const int MOE_I_i = static_cast<int>(cfg.moe_intermediate_size);
             const int K_i = static_cast<int>(cfg.num_experts_per_tok);
             if (moe_int8_supported && !has_expert_offload && H_i == 2048 && MOE_I_i == 512 && K_i == 8) {
-                size_t moe_need = 0;
-                for (auto& ly : layers) {
-                    if (moe_int8_compatible(ly.direct.gate) &&
-                        moe_int8_compatible(ly.direct.up) &&
-                        moe_int8_compatible(ly.direct.down) &&
-                        ly.direct.gate.uniform_rate2 == ly.direct.up.uniform_rate2 &&
-                        ly.direct.gate.suh_rms.ptr && ly.direct.up.suh_rms.ptr) {
-                        moe_need += moe_int8_prepack_bytes(ly.direct.gate, E_i, H_i, MOE_I_i);
-                        moe_need += moe_int8_prepack_bytes(ly.direct.up, E_i, H_i, MOE_I_i);
-                        moe_need += moe_int8_prepack_bytes(ly.direct.down, E_i, MOE_I_i, H_i);
+                auto for_each_moe = [&](auto&& fn) {
+                    for (auto& ly : layers) {
+                        auto& d = ly.direct;
+                        if (!moe_int8_compatible(d.gate) || !moe_int8_compatible(d.up) ||
+                            !moe_int8_compatible(d.down) || d.gate.uniform_rate2 != d.up.uniform_rate2 ||
+                            !d.gate.suh_rms.ptr || !d.up.suh_rms.ptr) continue;
+                        fn(d.gate, H_i, MOE_I_i);
+                        fn(d.up, H_i, MOE_I_i);
+                        fn(d.down, MOE_I_i, H_i);
                     }
-                }
+                };
+                size_t moe_need = 0;
+                for_each_moe([&](ExpertPtrTable& table, int in, int out) {
+                    moe_need += moe_int8_prepack_bytes(table, E_i, in, out);
+                });
                 constexpr size_t kMoeHeadroom = 8ULL << 30;
                 if (moe_need > 0 && free_b >= moe_need + kMoeHeadroom) {
-                    for (auto& ly : layers) {
-                        if (moe_int8_compatible(ly.direct.gate) &&
-                            moe_int8_compatible(ly.direct.up) &&
-                            moe_int8_compatible(ly.direct.down) &&
-                            ly.direct.gate.uniform_rate2 == ly.direct.up.uniform_rate2 &&
-                            ly.direct.gate.suh_rms.ptr && ly.direct.up.suh_rms.ptr) {
-                            prepack_moe_int8_table(st.stream, ly.direct.gate, E_i, H_i, MOE_I_i);
-                            prepack_moe_int8_table(st.stream, ly.direct.up, E_i, H_i, MOE_I_i);
-                            prepack_moe_int8_table(st.stream, ly.direct.down, E_i, MOE_I_i, H_i);
-                        }
-                    }
+                    for_each_moe([&](ExpertPtrTable& table, int in, int out) {
+                        prepack_moe_int8_table(st.stream, table, E_i, in, out);
+                    });
                     check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(post-MoE INT8)");
                 }
             }
@@ -4359,35 +4287,30 @@ struct Engine {
             // k_proj, v_proj), gated on zero-offload, full-model shape, and 8 GiB headroom.
             if (!has_offload && H_i == 2048 && SH_I_i == 512) {
                 const bool kv_weff_shape_ok = KV_out > 0 && KV_out <= 512 && (KV_out & 127) == 0;
-                size_t weff_need = 0;
-                for (auto& ly : layers) {
-                    if (int8_prefill::weff_supported(ly.sh_down_proj, SH_I_i) &&
-                        ly.sh_down_proj.outputs == H_i) {
-                        weff_need += int8_prefill::weff_bytes(ly.sh_down_proj, SH_I_i);
-                    }
-                    if (ly.is_full && kv_weff_shape_ok &&
-                        int8_prefill::weff_supported(ly.k_proj, H_i) &&
-                        int8_prefill::weff_supported(ly.v_proj, H_i) &&
-                        ly.k_proj.outputs == KV_out && ly.v_proj.outputs == KV_out) {
-                        weff_need += int8_prefill::weff_bytes(ly.k_proj, H_i);
-                        weff_need += int8_prefill::weff_bytes(ly.v_proj, H_i);
-                    }
-                }
-                constexpr size_t kWeffHeadroom = 8ULL << 30;
-                if (weff_need > 0 && free_b >= weff_need + kWeffHeadroom) {
+                auto for_each_weff = [&](auto&& fn) {
                     for (auto& ly : layers) {
                         if (int8_prefill::weff_supported(ly.sh_down_proj, SH_I_i) &&
                             ly.sh_down_proj.outputs == H_i) {
-                            int8_prefill::prepack_weff_matrix(st.stream, ly.sh_down_proj, SH_I_i);
+                            fn(ly.sh_down_proj, SH_I_i);
                         }
                         if (ly.is_full && kv_weff_shape_ok &&
                             int8_prefill::weff_supported(ly.k_proj, H_i) &&
                             int8_prefill::weff_supported(ly.v_proj, H_i) &&
                             ly.k_proj.outputs == KV_out && ly.v_proj.outputs == KV_out) {
-                            int8_prefill::prepack_weff_matrix(st.stream, ly.k_proj, H_i);
-                            int8_prefill::prepack_weff_matrix(st.stream, ly.v_proj, H_i);
+                            fn(ly.k_proj, H_i);
+                            fn(ly.v_proj, H_i);
                         }
                     }
+                };
+                size_t weff_need = 0;
+                for_each_weff([&](exl3::Matrix& m, int in_dim) {
+                    weff_need += int8_prefill::weff_bytes(m, in_dim);
+                });
+                constexpr size_t kWeffHeadroom = 8ULL << 30;
+                if (weff_need > 0 && free_b >= weff_need + kWeffHeadroom) {
+                    for_each_weff([&](exl3::Matrix& m, int in_dim) {
+                        int8_prefill::prepack_weff_matrix(st.stream, m, in_dim);
+                    });
                 }
             }
         }
@@ -4430,10 +4353,11 @@ struct Engine {
         moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
         moved |= sample_streams.ensure(NS_pad * HC_H * sizeof(float));
         const bool decode_math = verify || T == num_seqs;
-        const size_t hc_tmp_rows = decode_math ? std::max<size_t>(SUFFIX_ROWS, T) : static_cast<size_t>(SUFFIX_ROWS);
+        const size_t hc_rows = std::max(T_pad, NS_pad);
+        const size_t hc_tmp_rows = decode_math ? std::max<size_t>(SUFFIX_ROWS, hc_rows) : SUFFIX_ROWS;
         moved |= hc_tmp_f32.ensure(hc_tmp_rows * RANK * sizeof(float));
         moved |= hc_post.ensure(T_pad * HC * sizeof(float));
-        moved |= hc_inv_rms.ensure(std::max(T_pad, NS_pad) * HC * sizeof(float));
+        moved |= hc_inv_rms.ensure(hc_rows * HC * sizeof(float));
         moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
         moved |= sublayer_out.ensure(T_pad * H * sizeof(float));
 
@@ -4462,7 +4386,6 @@ struct Engine {
         }
 
         // Compute watermark across mutually exclusive single-stream stages.
-        const size_t hc_rows = std::max(T_pad, NS_pad);
         size_t stage_need = std::max(
             hc_view(hc_rows, nullptr, decode_math).bytes,
             hc_view(static_cast<size_t>(SUFFIX_ROWS), nullptr, verify != nullptr).bytes);
@@ -4858,7 +4781,7 @@ struct Engine {
                             const int32_t* topk_idx, float* partial, int chunk_m, int inputs,
                             int outputs, int splits, int m_offset) {
         dim3 grid(outputs / 16, chunk_m, splits);
-        moe_exl3_product_kernel<0, -1><<<grid, 32, 0, stream>>>(
+        moe_exl3_product_kernel<<<grid, 32, 0, stream>>>(
             x_rot, topk_idx, tab.trellis.as<const uint32_t*>(), tab.rate2.as<int32_t>(),
             tab.book.as<int32_t>(), partial, chunk_m, inputs, outputs, m_offset);
         check_cuda(cudaGetLastError(), "moe_exl3_product_kernel");
@@ -4917,32 +4840,17 @@ struct Engine {
             auto* v_fp16 = static_cast<fp16*>(layer_v_cache);
             // Round up to a whole warp count so every lane participates in warp_reduce_sum.
             const int threads = (D + 31) & ~31;
+            auto kernel = qwen4_qk_norm_rope_cache_kernel<false>;
+            dim3 grid(T, NH + NKV);
 #if defined(__HIP_PLATFORM_AMD__)
             // Head-fast grid keeps adjacent blocks within the same 16 KiB token row
             // of qg_buf and shares cos/sin/position cache lines across heads (bit-exact).
             if (T <= 65535) {
-                qwen4_qk_norm_rope_cache_kernel<true><<<dim3(NH + NKV, T), threads, 0, st.stream>>>(
-                    fa.qg, fa.k, fa.v,
-                    fa.q_buf, fa.gate,
-                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
-                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                    meta.positions, meta.slots,
-                    k_fp16, v_fp16,
-                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
-                    image_grid, cfg.mrope_h, cfg.mrope_w);
-            } else {
-                qwen4_qk_norm_rope_cache_kernel<false><<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
-                    fa.qg, fa.k, fa.v,
-                    fa.q_buf, fa.gate,
-                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
-                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                    meta.positions, meta.slots,
-                    k_fp16, v_fp16,
-                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
-                    image_grid, cfg.mrope_h, cfg.mrope_w);
+                kernel = qwen4_qk_norm_rope_cache_kernel<true>;
+                grid = dim3(NH + NKV, T);
             }
-#else
-            qwen4_qk_norm_rope_cache_kernel<false><<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
+#endif
+            kernel<<<grid, threads, 0, st.stream>>>(
                 fa.qg, fa.k, fa.v,
                 fa.q_buf, fa.gate,
                 ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
@@ -4951,7 +4859,6 @@ struct Engine {
                 k_fp16, v_fp16,
                 NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
                 image_grid, cfg.mrope_h, cfg.mrope_w);
-#endif
             check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
         }
     }
@@ -5906,8 +5813,7 @@ struct Engine {
             convolve();
             // Image features amplify rounding in the FP16 chunk factors.
             // Use the FP32 recurrence while a batch contains image rows.
-            if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE &&
-                NK > 0 && (NV % NK) == 0) {
+            if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE) {
                 check_cuda(gdn_prefill::launch_chunk_scan_d128(
                     st.stream, gdn.prefill,
                     qkv_conv_dst, beta_dst, g_dst,
@@ -5925,7 +5831,7 @@ struct Engine {
             project_z();
         }
 
-        if (T >= 32 && DV == 128) {
+        if (T >= 32) {
             const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
             const unsigned int blocks = static_cast<unsigned int>((total_heads + 3) / 4);
             gdn_gated_rmsnorm_warp_d128_kernel<<<blocks, 128, 0, st.stream>>>(
@@ -5992,9 +5898,6 @@ struct Engine {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
-        const int NK = static_cast<int>(cfg.linear_num_key_heads);
-        const int NV = static_cast<int>(cfg.linear_num_value_heads);
-        const int DV = static_cast<int>(cfg.linear_value_head_dim);
         const float eps = model_cfg.rms_norm_eps;
 
         const bool int8 = model_cfg.int8_prefill && T >= 256 && max_q_len > 1 && !verify && !media;
@@ -6094,20 +5997,13 @@ struct Engine {
                     HC, H, eps, 1.0f / std::sqrt(static_cast<float>(H)));
                 check_cuda(cudaGetLastError(), "ple_norm_gate_kernel");
 
-                if (verify) {
-                    ple_dilated_conv_add_kernel<false><<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
-                        streams_buf.as<float>(), ple.gate_scalar, ple.val, ple_conv_dst,
-                        ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
-                        meta.starts, seq_slots_dev, seq_resets_dev,
-                        HC, H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
-                } else {
-                    const unsigned tiles = std::min(128u, (max_q_len + PLE_MAX_HISTORY - 1) / PLE_MAX_HISTORY);
-                    ple_dilated_conv_add_kernel<true><<<dim3(num_seqs, (HC_H + 255) / 256, tiles), 256, 0, st.stream>>>(
-                        streams_buf.as<float>(), ple.gate_scalar, ple.val, ple_conv_dst,
-                        ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
-                        meta.starts, seq_slots_dev, seq_resets_dev,
-                        HC, H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
-                }
+                const unsigned tiles = verify ? 1u : std::min(128u, (max_q_len + PLE_MAX_HISTORY - 1) / PLE_MAX_HISTORY);
+                auto conv = verify ? ple_dilated_conv_add_kernel<false> : ple_dilated_conv_add_kernel<true>;
+                conv<<<dim3(num_seqs, (HC_H + 255) / 256, tiles), 256, 0, st.stream>>>(
+                    streams_buf.as<float>(), ple.gate_scalar, ple.val, ple_conv_dst,
+                    ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
+                    meta.starts, seq_slots_dev, seq_resets_dev,
+                    HC, H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
                 check_cuda(cudaGetLastError(), "ple_dilated_conv_add_kernel");
             }
 

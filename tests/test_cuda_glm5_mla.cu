@@ -7,16 +7,7 @@
 
 namespace {
 using namespace perfuse_test;
-struct DeviceBuf : DevBuf {
-    DeviceBuf() = default;
-    DeviceBuf(DeviceBuf&& b) { *this = std::move(b); }
-    DeviceBuf& operator=(DeviceBuf&& b) {
-        std::swap(ptr, b.ptr);
-        std::swap(bytes, b.bytes);
-        return *this;
-    }
-    void ensure(size_t n) { if (bytes < n) alloc(n); }
-};
+using DeviceBuf = DevBuf;
 struct Linear { int in, out; };
 
 #include "glm5_mla.cuh"

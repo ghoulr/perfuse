@@ -6,9 +6,7 @@
 
 namespace {
 using namespace perfuse_test;
-struct DeviceBuf : DevBuf {
-    void ensure(size_t n) { if (n > bytes) alloc(n); }
-};
+using DeviceBuf = DevBuf;
 struct Linear {};
 __device__ float warp_reduce_sum(float x) {
     for (int i = 16; i; i >>= 1) x += __shfl_xor_sync(0xffffffffu, x, i);
@@ -42,6 +40,8 @@ struct Fixture {
         if (outputs != D) copy(dst, w + start * outputs, n * outputs);
     }
     void run(int offset, int n, int slot, bool reset = false) {
+        check_cuda(cudaMemsetAsync(result.as<__half>() + offset * W, 0xff, n * W * sizeof(__half), stream),
+                   "poison KDA output");
         kda.forward(*this, input.as<__half>() + offset * H, result.as<__half>() + offset * H,
                     n, slot, reset ? 0 : offset);
     }
@@ -111,6 +111,8 @@ void test(const char* shard) {
 
     f.run(0, T, 0);
     auto actual = f.result.download<__half>(T * W, f.stream);
+    require(std::all_of(actual.begin(), actual.end(), [](__half v) { return std::isfinite(float(v)); }),
+            "non-finite KDA output");
     float max_error = 0, max_ref = 0;
     for (int h = 0; h < N; ++h) {
         float s[D][D] = {};

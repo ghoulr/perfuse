@@ -223,6 +223,7 @@ int32_t perfuse_cuda_load_weight(
     size_t data_len
 );
 
+// Once finalized, a model's KV geometry is fixed.
 int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t block_size);
 int32_t perfuse_cuda_is_healthy(uint64_t handle);
 
@@ -251,6 +252,8 @@ typedef struct PerfuseCudaWorkingPoolInfo {
 int32_t perfuse_cuda_working_pool_budget(uint64_t handle, PerfuseCudaWorkingPoolInfo* out);
 int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uint64_t* out_freed_bytes);
 
+// submit_step, submit_batch and execute_step accept at most one sample per
+// sample_seq_id in a batch. Sample token indices may repeat.
 int32_t perfuse_cuda_submit_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr,
@@ -362,13 +365,13 @@ int32_t perfuse_cuda_execute_step(
 );
 
 /*
- * Model-Agnostic Adaptive Layer-Grouped Prefill fast path for ultra-long single-sequence
- * pure-text tiered-KV prefill (eliminating PCIe cold KV readbacks when context exceeds
- * single-layer GPU hot KV capacity).
+ * Layer-grouped prefill for a single text sequence with tiered KV. When the
+ * staging budget requires FP16 residuals, rounding can change subsequent KV,
+ * recurrent states, logits and sampled tokens relative to chunked prefill.
  *
  * Returns:
- *   0  on success (sampled token written to *out_sampled_token; all KV/QSA/GDN/PLE/penalty/
- *      speculative history states updated identically to standard chunked prefill),
+ *   0  on success (state advanced through the full input; if do_sample is set,
+ *      the sampled token is written to *out_sampled_token),
  *   1  if not eligible (caller cleanly falls back to standard chunked prefill with zero
  *      mutated backend state),
  *  -1  on fatal validation or CUDA error (message available via perfuse_cuda_last_error).

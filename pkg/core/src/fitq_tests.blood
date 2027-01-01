@@ -156,21 +156,10 @@ priv fn sign_manifest_json(unsigned_json: str) -> str fails { EngineError } {
     }
 }
 
-priv struct FitqRecordEvent {
-    name: str
-    sign: str
-    inputs: u32
-    outputs: u32
-    words: u32
-    rot_in: u32
-    rot_out: u32
-    unit: f32
-}
-
 priv struct FitqMockState {
     supports_vision: bool = false
     events: Vec<str> = []
-    matrices: Vec<FitqRecordEvent> = []
+    matrices: Vec<FitqMatrixDesc> = []
     tables: Vec<str> = []
     loaded_weights: Vec<str> = []
 }
@@ -201,7 +190,7 @@ priv layer FitqMockRunner(st: std.sync.Shared<std.sync.Mutex<FitqMockState>>): W
         let sg = (try std.text.from_utf8_slice(sign)).ok() ?? ""
         std.sync.Shared.with_mutex(st, { mut s =>
             if s.matrices.is_empty() { s.events.push("fitq_matrix") }
-            s.matrices.push(FitqRecordEvent { name: nm, sign: sg, inputs, outputs, words, rot_in, rot_out, unit })
+            s.matrices.push(FitqMatrixDesc { name: nm, sign: sg, inputs, outputs, words, rot_in, rot_out, unit })
         })
     }
     fn fitq_table(_handle: u64, path: [u8]) fails { EngineError } {
@@ -228,7 +217,8 @@ priv fn build_synthetic_fitq_dir(
     dir: str,
     snapshot: str = "2.0",
     corrupt_pad_byte: bool = false,
-) needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    mixed_table: bool = false,
+) needs { std.sys.Fs } fails { std.sys.IoError, EngineError, NotFound } {
     let qcfg_json = "{\"quant_method\":\"fitq\",\"version\":\"$snapshot\",\"tile_order\":\"input_major\",\"manifest\":\"fitq_manifest.json\"}"
     let cfg_path = std.path.join(dir, "config.json")
     std.sys.write_text(cfg_path, test_fitq_qwen4_config_json(qcfg_json))?
@@ -261,6 +251,7 @@ priv fn build_synthetic_fitq_dir(
         FitqTestPart { name: "VISION.in.proj.signs", dtype: "U32", shape: [2u64], bytes: 8u64 },
         FitqTestPart { name: "model.visual.blocks.0.attn.proj.bias", dtype: "BF16", shape: [4u64], bytes: 8u64 },
     ]
+    if mixed_table { s1_parts.push(s0_parts.remove(0u64)?) }
     let sh0_name = "model-00001-of-00003.safetensors"
     let sh1_name = "model-00002-of-00003.safetensors"
     let sh2_name = "model-00003-of-00003.safetensors"
@@ -285,6 +276,10 @@ priv fn build_synthetic_fitq_dir(
     let tsha_json = """
     {"L0.in.q":"$h1","MTP.in.fc":"$h1","VISION.in.proj":"$h1","lm_head.weight":"$h1","model.language_model.embed_tokens.weight":"$h1","model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight":"$h1","model.language_model.layers.0.mlp.experts.0.down":"$h1","model.language_model.layers.0.ple.ple_embedding.layer_multipliers":"$h1","model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":"$h1","model.language_model.layers.0.self_attn.q_proj.weight":"$h1","model.visual.blocks.0.attn.proj.bias":"$h1","mtp.fc_embedding.weight":"$h1"}
     """
+    if mixed_table {
+        tensors_json = tensors_json.replace(r#""role":"signs","shape":[128],"shard":0},"MTP.in.fc""#,
+            r#""role":"signs","shape":[128],"shard":1},"MTP.in.fc""#)
+    }
     let tmp_cur = std.json.Cursor.new(tensors_json)
     let tmp_tensors: Map<str, FitqRecord> = Map.new()
     let tmp_tsha: Map<str, str> = Map.new()
@@ -372,6 +367,50 @@ test "FITQ2 config parsing, normative weights_sha256 vector, and Qwen4 capabilit
     }
 }
 
+priv fn expect_bad_fitq_shard(dir: str, shard: str, vision: bool = false) needs { ModelRunner } {
+    match try LoadedModel.from_dir(dir, 64u32, 4u32, 16u32, ModelOptions { enable_vision: vision }, "", .Int4) {
+        .Ok(m) => { LoadedModel.close(move m); assert false }
+        .Err(.InvalidWeights { msg }) => assert msg == "FITQ shard $shard sha256 mismatch"
+        .Err(_) => assert false
+    }
+}
+
+test "FITQ2 verifies PLE data before registering both table-only and mixed shards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "model-00002-of-00003.safetensors"
+        let path = dir.join(file)?
+        for mixed in [false, true] {
+            build_synthetic_fitq_dir(dir.path(), "2.0", false, mixed)?
+            let qcfg = FitqQuantConfig { version: "2.0", tile_order: "input_major", manifest: "fitq_manifest.json" }
+            let plan = load_fitq_plan(dir.path(), qcfg, "qwen4_moe")?
+            assert plan.table_shards == [path.clone()] && !plan.upload_sha256.contains(file)
+            assert plan.upload_sha256.contains("model-00001-of-00003.safetensors")
+            let st = std.sync.Shared.new_mutex(FitqMockState {})
+            defer std.sync.Shared.release_mutex(move st)
+            if mixed {
+                provide { FakeRunner, FitqMockRunner(st) } {
+                    let m = LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32)?
+                    LoadedModel.close(move m)
+                }
+                std.sync.Shared.with_mutex(st, { mut s =>
+                    assert s.tables.len() == 1u64 && s.loaded_weights.contains("L0.in.q.signs")
+                    s = FitqMockState {}
+                })
+            }
+            let bytes = std.sys.Fs.read(path)?
+            let data_offset = 8u64 + std.bytes.load_u64_le(bytes.view_of(), 0u64)
+            bytes[data_offset + 256u64] = 1u8
+            std.sys.Fs.write(path, bytes)?
+            provide { FakeRunner, FitqMockRunner(st) } {
+                expect_bad_fitq_shard(dir.path(), file)
+            }
+            assert std.sync.Shared.with_mutex(st, { s => s.events.is_empty() })
+        }
+    }
+}
+
 test "FITQ2 LoadedModel registers matrices/tables, filters uploads, and keeps EXL3-only gates" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -421,8 +460,7 @@ test "FITQ2 LoadedModel registers matrices/tables, filters uploads, and keeps EX
             }
         })
 
-        // Pure vision shard payload is skipped (not hashed/opened) when vision is disabled,
-        // and rejected by shard SHA-256 when vision is enabled.
+        // Header validation always runs. Only enabled vision uploads require a payload hash.
         let sh2_path = dir.join("model-00003-of-00003.safetensors")?
         let orig_sh2 = std.sys.Fs.read(sh2_path)?
         let sh2_doff = 8u64 + std.bytes.load_u64_le(orig_sh2.view_of(), 0u64)
@@ -434,8 +472,7 @@ test "FITQ2 LoadedModel registers matrices/tables, filters uploads, and keeps EX
         provide { FakeRunner, FitqMockRunner(st_novis) } {
             let m = LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Int4)?
             defer LoadedModel.close(move m)
-            let r_vis = try LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions { enable_vision: true }, "", .Int4)
-            if move r_vis is .Ok(mv) { LoadedModel.close(move mv); assert false }
+            expect_bad_fitq_shard(dir.path(), "model-00003-of-00003.safetensors", true)
         }
         std.sys.Fs.write(sh2_path, orig_sh2)?
 
@@ -453,11 +490,8 @@ test "FITQ2 LoadedModel registers matrices/tables, filters uploads, and keeps EX
         })
 
         // Positive offload and --int8-prefill remain EXL3-only.
-        provide { FakeRunnerWeights, FakeRunner } {
-            let r_off = try LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Int4, .Fixed(512u32))
-            if move r_off is .Ok(m) { LoadedModel.close(move m); assert false }
-            let r_i8 = try LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Int4, .Fixed(0u32), MtpConfig {}, 0u32, .Int8)
-            if move r_i8 is .Ok(m) { LoadedModel.close(move m); assert false }
+        provide { FakeRunner, FitqMockRunner(st) } {
+            assert_qwen4_features_rejected(dir.path())
         }
 
         // Optional real FITQ2 snapshot validation when PERFUSE_FITQ_MODEL is set.
@@ -486,25 +520,29 @@ test "FITQ2 validation rejects malformed manifest, integrity, index, padding, pa
 
         // Tampered signature, bad weights_sha256, partial, trim, required_features, forbidden stats,
         // non-128 a8_block_size, legacy t4 code, unsupported packedrow.
-        let bad_manifests: Vec<str> = [
-            valid_manifest.replace(r#""effort":"1x""#, r#""effort":"2x""#),
-            sign_manifest_json(valid_manifest.replace(r#""effort":"1x""#, r#""effort":"2x""#))?,
-            sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":{"layers":[0]}"#))?,
-            sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":null,"trim":{"layers":1}"#))?,
-            sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":null,"required_features":["v3"]"#))?,
-            sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":null,"stats":{}"#))?,
-            sign_manifest_json(valid_manifest.replace(r#""a8_block_size":128"#, r#""a8_block_size":64"#))?,
-            sign_manifest_json(valid_manifest.replace(r#""code":"fq3""#, r#""code":"t4""#))?,
-            sign_manifest_json(valid_manifest.replace(r#""kind":"int8row""#, r#""kind":"packedrow""#))?,
+        let tampered = valid_manifest.replace(r#""effort":"1x""#, r#""effort":"2x""#)
+        let bad_manifests: Vec<(str, str)> = [
+            (tampered.clone(), "meta.signature mismatch"),
+            (sign_manifest_json(tampered)?, "meta.weights_sha256 mismatch"),
+            (sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":{"layers":[0]}"#))?, "partial FITQ"),
+            (sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":null,"trim":{"layers":1}"#))?, "trimmed FITQ"),
+            (sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":null,"required_features":["v3"]"#))?, "required feature: v3"),
+            (sign_manifest_json(valid_manifest.replace(r#""partial":null"#, r#""partial":null,"stats":{}"#))?, "forbidden key meta.stats"),
+            (sign_manifest_json(valid_manifest.replace(r#""a8_block_size":128"#, r#""a8_block_size":64"#))?, "requires meta.a8_block_size == 128"),
+            (sign_manifest_json(valid_manifest.replace(r#""code":"fq3""#, r#""code":"t4""#))?, "legacy FITQ 1.0 code"),
+            (sign_manifest_json(valid_manifest.replace(r#""kind":"int8row""#, r#""kind":"packedrow""#))?, "tensor kind packedrow"),
         ]
         // Pairing must fail before the stale weights digest could mask the missing reference.
         let unpaired = sign_manifest_json(valid_manifest.replace(r#""sign_in":"MTP.in.fc""#, r#""sign_in":"L0.missing""#))?
         std.sys.write_text(dir.join("fitq_manifest.json")?, unpaired)?
         assert (try load_fitq_plan(dir.path(), qcfg, "qwen4_moe")) is .Err(.InvalidWeights { msg }) &&
             msg.contains("references missing sign_in L0.missing")
-        for bad in bad_manifests {
+        for (bad, expected) in bad_manifests {
             std.sys.write_text(dir.join("fitq_manifest.json")?, bad)?
-            assert (try load_fitq_plan(dir.path(), qcfg, "qwen4_moe")).is_err()
+            match try load_fitq_plan(dir.path(), qcfg, "qwen4_moe") {
+                .Err(.InvalidWeights { msg }) | .Err(.InvalidConfig { msg }) => assert msg.contains(expected)
+                _ => assert false
+            }
         }
         std.sys.write_text(dir.join("fitq_manifest.json")?, valid_manifest)?
 
@@ -525,7 +563,7 @@ test "FITQ2 validation rejects malformed manifest, integrity, index, padding, pa
         }
         std.sys.write_text(dir.join("fitq_manifest.json")?, valid_manifest)?
 
-        // Swapped data_offsets of same-shape tensors in a shard: header-only load_fitq_plan
+        // Swapped data_offsets of same-shape tensors in an upload-only shard: load_fitq_plan
         // succeeds, while actual LoadedModel load rejects the shard SHA-256 before uploading.
         let sh0_path = dir.join("model-00001-of-00003.safetensors")?
         let orig_sh0 = std.sys.Fs.read(sh0_path)?
@@ -545,8 +583,7 @@ test "FITQ2 validation rejects malformed manifest, integrity, index, padding, pa
         let st_bad = std.sync.Shared.new_mutex(FitqMockState {})
         defer std.sync.Shared.release_mutex(move st_bad)
         provide { FakeRunner, FitqMockRunner(st_bad) } {
-            let r_swap = try LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Int4)
-            if move r_swap is .Ok(m) { LoadedModel.close(move m); assert false }
+            expect_bad_fitq_shard(dir.path(), "model-00001-of-00003.safetensors")
         }
         std.sync.Shared.with_mutex(st_bad, { s => assert s.loaded_weights.is_empty() })
         std.sys.Fs.write(sh0_path, orig_sh0)?

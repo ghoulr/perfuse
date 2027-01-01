@@ -16,6 +16,8 @@ priv fn pretokenize_pieces(s: str, include_marks: bool = false) -> Vec<str> {
 test "pretokenize splits contractions digits spaces and cjk" {
     let pieces = pretokenize_pieces("It's 2026!  你好世界\n\n")
     assert pieces == ["It", "'s", " ", "2", "0", "2", "6", "!", " ", " 你好世界", "\n\n"]
+    assert pretokenize_pieces("'ſx'REy'Llz'Vex") == ["'ſ", "x", "'RE", "y", "'Ll", "z", "'Ve", "x"]
+    assert pretokenize_pieces("'ßx !?\r\n  !a..") == ["'ßx", " !?\r\n", " ", " !", "a", ".."]
 }
 
 test "pretokenize matches Unicode letter, number, and mark rules across Thai and multilingual text" {
@@ -57,19 +59,14 @@ test "stream decoder buffers partial scalars and immediately emits invalid prefi
     assert d.flush() == ""
     assert d.push(tok, 0xF0) == ""
     assert d.flush() == tok.decode([0xF0], false)
-}
-
-priv fn push_utf8_cp_test(mut out: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
+    assert d.push(tok, 0xE4) == ""
+    assert d.flush() == "\u{FFFD}"
+    assert d.push(tok, 0xB8) == "\u{FFFD}" && d.push(tok, 0xAD) == "\u{FFFD}"
+    assert d.flush() == ""
 }
 
 priv fn encode_byte_level_bytes_test(bs: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    let out = std.text.Builder.with_capacity(bs.len() * 2u64)
     for b in bs {
         let cp: u32 = if (b >= 33u8 && b <= 126u8)
             || (b >= 161u8 && b <= 172u8)
@@ -83,9 +80,9 @@ priv fn encode_byte_level_bytes_test(bs: [u8]) -> str {
         } else {
             323u32
         }
-        push_utf8_cp_test(mut out, cp)
+        out.push_char(std.text.Char(cp))
     }
-    (try out.to_str()).ok() ?? ""
+    out.finish()
 }
 
 priv fn make_test_tokenizer(
@@ -95,6 +92,17 @@ priv fn make_test_tokenizer(
     pre_tokenizer_regex: Option<str> = .None,
     ignore_merges: bool = false,
 ) -> Tokenizer fails { core.EngineError } {
+    let raw = test_tokenizer_json(specials, extra_vocab, merges, pre_tokenizer_regex, ignore_merges)
+    Tokenizer.from_json_bytes(raw)?
+}
+
+priv fn test_tokenizer_json(
+    specials: [(u64, str)],
+    extra_vocab: [(str, u64)] = [],
+    merges: [str] = [],
+    pre_tokenizer_regex: Option<str> = .None,
+    ignore_merges: bool = false,
+) -> str {
     let w = std.json.Writer.with_capacity(8192u64)
     w.begin_object()
     w.key("added_tokens")
@@ -130,22 +138,8 @@ priv fn make_test_tokenizer(
     w.field_bool("ignore_merges", ignore_merges)
     w.key("vocab")
     w.begin_object()
-    let extra_cp = 256u32
     for b in 0u64..256u64 {
-        let cp: u32 = if (b >= 33u64 && b <= 126u64)
-            || (b >= 161u64 && b <= 172u64)
-            || (b >= 174u64 && b <= 255u64)
-        {
-            b.to_u32()
-        } else {
-            let c = extra_cp
-            extra_cp += 1u32
-            c
-        }
-        let kb = std.bytes.Bytes.new()
-        push_utf8_cp_test(mut kb, cp)
-        let k = (try kb.to_str()).ok() ?? ""
-        w.field_u64(k, b)
+        w.field_u64(encode_byte_level_bytes_test([b.to_u8()]), b)
     }
     for entry in extra_vocab {
         w.field_u64(entry.0, entry.1)
@@ -159,14 +153,25 @@ priv fn make_test_tokenizer(
     w.end_array()
     w.end_object()
     w.end_object()
-    let raw = w.finish()
-    let rb: [u8] = raw
-    Tokenizer.from_json_bytes(rb)?
+    w.finish()
 }
 
-test "token IDs outside u32 are rejected before building dense tables" {
-    assert (try make_test_tokenizer([(4294967296, "<special>")], [], [])).is_err()
-    assert (try make_test_tokenizer([], [("ab", 4294967296)], [])).is_err()
+test "sparse and out-of-range token IDs are rejected before building dense tables" {
+    for id in [4294967295u64, 4294967296] {
+        assert (try make_test_tokenizer([(id, "<special>")], [], [])).is_err()
+        assert (try make_test_tokenizer([], [("ab", id)], [])).is_err()
+    }
+}
+
+test "added tokens can mark existing pieces but cannot overwrite vocabulary bytes" {
+    assert (try make_test_tokenizer([(97, "<special>")], [], [])).is_err()
+    assert (try make_test_tokenizer([], [("ab", 97)], [])).is_err()
+    assert (try make_test_tokenizer([(300, "<a>"), (300, "<b>")], [], [])).is_err()
+    assert (try make_test_tokenizer([(300, "<a>"), (301, "<a>")], [], [])).is_err()
+    let tok = make_test_tokenizer([(97, "a"), (300, "<a>")], [], [])?
+    assert tok.encode("ab<a>") == [97u32, 98, 300]
+    assert tok.decode([97, 98, 300], false) == "ab<a>"
+    assert tok.decode([97, 98, 300], true) == "b"
 }
 
 priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
@@ -192,9 +197,6 @@ priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
         ("hell", 265u64),
         ("hello", 266u64),
     ]
-    // Rank 0: a + a -> aa; Rank 1: a + b -> ab; Rank 2: b + a -> ba;
-    // Rank 3: aa + aa -> aaaa; Rank 4: aa + b -> aab; Rank 5: ab + ab -> abab;
-    // Rank 6..10: h+e -> he, l+l -> ll, he+l -> hel, he+ll -> hell, hell+o -> hello
     let merges: Vec<str> = [
         "a a", "a b", "b a", "aa aa", "aa b", "ab ab",
         "h e", "l l", "he l", "he ll", "hell o",

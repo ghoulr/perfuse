@@ -43,8 +43,6 @@ def cases(args):
                     "top_k": 20, "top_p": 0.95, **PENALTIES},
         "json": {"color": "red"},
     }
-    # Require the same strict echo from each model, including when tool_choice
-    # disables the tool preamble on the second turn.
     tool = builtins["tools"]
     tool["request"]["messages"].insert(0, {
         "role": "system",
@@ -100,12 +98,17 @@ def counters(args):
     health = request(args, "/health")
     require(health["status"] == "ok", "Unhealthy server")
     if "mtp_stats" not in health:
-        return (0, 0, 0)
+        return (0, 0, 0), 0
     stats = health["mtp_stats"]
     if not isinstance(stats, dict):
         return None
     values = stats.get("rounds"), stats.get("drafted_tokens"), stats.get("accepted_tokens")
-    return values if all(type(n) is int and n >= 0 for n in values) else None
+    peak = stats.get("max_drafts_seen")
+    if not all(type(n) is int and 0 <= n < 2**64 for n in values):
+        return None
+    if "max_drafts_seen" in stats and not (type(peak) is int and 0 <= peak < 2**32):
+        return None
+    return values, peak
 
 
 def check_speculation(args, before, result):
@@ -114,9 +117,16 @@ def check_speculation(args, before, result):
     if before is None or after is None:
         result["error"] = "Invalid /health mtp_stats"
         return
-    rounds, drafted, accepted = (b - a for a, b in zip(before, after))
+    initial, old_peak = before
+    final, peak = after
+    rounds, drafted, accepted = (b - a for a, b in zip(initial, final))
     result.update(rounds=rounds, drafted=drafted, accepted=accepted)
-    if not (0 <= rounds <= drafted and 0 <= accepted <= drafted):
+    # Inline chains can exceed the one-step proposal limit.
+    limit = peak if peak is not None else 2**32 - 1
+    valid = 0 <= rounds <= drafted <= rounds * limit and 0 <= accepted <= drafted
+    if peak is not None and old_peak is not None and peak != old_peak:
+        valid = valid and rounds > 0 and old_peak < peak <= drafted - rounds + 1
+    if not valid:
         result["error"] = "Inconsistent speculation counters"
     elif args.speculation == "on" and not rounds:
         result["error"] = "No speculative rounds"

@@ -17,8 +17,7 @@ priv fn ewma_clamped(cur: u64, sample: u64) -> u64 {
     if cur == 0u64 {
         return sample
     }
-    let cap = if cur > std.u64.MAX / 4u64 { std.u64.MAX } else { cur * 4u64 }
-    let bounded = std.num.min(sample, cap)
+    let bounded = std.num.min(sample, std.u64.saturating_mul(cur, 4u64))
     (cur * 3u64 + bounded + 2u64) / 4u64
 }
 
@@ -104,25 +103,15 @@ pub fn StepTimeModel.estimate_decode_us(m: StepTimeModel, decode_tokens: u64) ->
     if decode_tokens == 0u64 {
         return 0u64
     }
-    if m.decode_us > 0u64 {
-        if m.decode_ref_seqs > 0u64 && decode_tokens > m.decode_ref_seqs && m.prefill_ns_per_tok > 0u64 {
-            let extra = decode_tokens - m.decode_ref_seqs
-            let extra_us = (extra * m.prefill_ns_per_tok + 999u64) / 1000u64
-            return std.u64.saturating_add(m.decode_us, extra_us)
-        }
-        return m.decode_us
+    if m.decode_us == 0u64 { return m.estimate_prefill_us(decode_tokens) }
+    if m.decode_ref_seqs > 0u64 && decode_tokens > m.decode_ref_seqs {
+        return std.u64.saturating_add(m.decode_us, m.estimate_prefill_us(decode_tokens - m.decode_ref_seqs))
     }
-    if m.prefill_ns_per_tok > 0u64 {
-        return (decode_tokens * m.prefill_ns_per_tok + 999u64) / 1000u64
-    }
-    0u64
+    m.decode_us
 }
 
 /// Estimates the marginal GPU cost (in microseconds) of `prefill_tokens` prefill tokens.
 pub fn StepTimeModel.estimate_prefill_us(m: StepTimeModel, prefill_tokens: u64) -> u64 {
-    if prefill_tokens == 0u64 || m.prefill_ns_per_tok == 0u64 {
-        return 0u64
-    }
     (prefill_tokens * m.prefill_ns_per_tok + 999u64) / 1000u64
 }
 
@@ -204,14 +193,11 @@ pub fn StepTimeModel.adaptive_step_budget(
     if m.prefill_ns_per_tok == 0u64 {
         return active_decodes + min_prefill
     }
-    let slack_us = if m.decode_us > 0u64 {
-        let dec_us = m.estimate_decode_us(active_decodes)
-        let target_us = std.num.clamp(dec_us * 2u64, MIN_MIXED_STEP_TARGET_US, MAX_MIXED_STEP_TARGET_US)
-        if target_us > dec_us { target_us - dec_us } else { 0u64 }
-    } else {
-        let dec_est = m.estimate_decode_us(active_decodes)
-        if DEFAULT_MIXED_STEP_TARGET_US > dec_est { DEFAULT_MIXED_STEP_TARGET_US - dec_est } else { 0u64 }
-    }
+    let dec_us = m.estimate_decode_us(active_decodes)
+    let target_us = if m.decode_us > 0u64 {
+        std.num.clamp(std.u64.saturating_mul(dec_us, 2u64), MIN_MIXED_STEP_TARGET_US, MAX_MIXED_STEP_TARGET_US)
+    } else { DEFAULT_MIXED_STEP_TARGET_US }
+    let slack_us = std.u64.saturating_sub(target_us, dec_us)
     let raw_prefill = (slack_us * 1000u64) / m.prefill_ns_per_tok
     let prefill_tokens = std.num.clamp(raw_prefill, min_prefill, max_prefill)
     active_decodes + prefill_tokens

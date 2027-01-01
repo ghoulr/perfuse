@@ -1,0 +1,21 @@
+namespace kvplan
+
+test "automatic KV budgets honor custom page geometry and preserve explicit host capacity" {
+    let req = Budget {
+        block_size: 16, max_blocks: 128, max_position_embeddings: 0, reuse_prefix: true,
+        max_seq_len: 2048, kv_cache_tokens: 0, gpu_kv_tokens: 0, active_kv_tokens: 0,
+    }
+    let storage = Storage.Resident
+    let resident = storage.plan(req)?
+    assert resident.active_tokens == 2048 && resident.gpu_tokens == 2048
+    req.max_seq_len = 2049
+    assert (try storage.plan(req)).is_err()
+    req.max_seq_len = 0
+    req.kv_cache_tokens = 4096
+    let cached = storage.plan(req)?
+    assert cached.max_seq_len == 2048 && cached.host_tokens == 2048
+    req.block_size = 24
+    req.max_blocks = 512
+    req.kv_cache_tokens = 0
+    assert storage.plan(req)?.gpu_tokens == 8208
+}

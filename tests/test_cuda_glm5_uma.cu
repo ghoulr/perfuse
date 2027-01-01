@@ -6,6 +6,51 @@
 
 using perfuse_test::require;
 
+// Exercise validation before any forward pass, without loading the model.
+void check_sequence_limits() {
+    Qwen3CudaState state{};
+    const auto handle = reinterpret_cast<uint64_t>(&state);
+    state.use_exl3 = state.use_glm5 = state.finalized = true;
+    state.cfg.vocab_size = glm5::vocab;
+    state.cfg.max_seq_len = state.total_kv_slots = state.block_size = 16;
+    state.num_kv_blocks = 1;
+    state.glm.layers.resize(glm5::layer_count);
+    auto& pool = state.penalty_state;
+    pool.finalize(glm5::vocab, glm5::max_sequences, state.stream, glm5::max_sequences);
+    auto seed = [&](uint64_t id) {
+        return perfuse_cuda_seed_penalty_state(handle, id, nullptr, 0, nullptr, 0, 1);
+    };
+    for (uint64_t id = 1; id <= 4; ++id) perfuse_test::require_api(seed(id), "seed GLM slot");
+    const auto active = pool.standalone_seq_map;
+    require(seed(5) == -1 && perfuse_test::last_api_error().find("slot limit") != std::string::npos,
+            "fifth GLM seed was not rejected");
+    require(pool.standalone_seq_map == active && !pool.seq_seeded.count(5), "failed GLM seed retained a slot");
+
+    std::vector<uint32_t> mask(glm5::vocab / 32);
+    auto reject = [&](uint64_t id, uint64_t sample_id, const char* error) {
+        const uint32_t token = 1, pos = 0, starts[] = {0, 1}, ctx = 1;
+        const int32_t zero = 0;
+        const PerfuseCudaSamplingParams greedy{0.f, 1.f, 0, 0, 0.f, 0.f, 1.f};
+        uint32_t ticket;
+        const auto rc = perfuse_cuda_submit_batch(
+            handle, &token, 1, nullptr, 0, &pos, 1, &zero, 1, starts, 2, &ctx, 1, &id, 1, &zero, 1, 1,
+            &pos, 1, &sample_id, 1, &greedy, 1, nullptr, 0, mask.data(), mask.size(), mask.size(),
+            &zero, 1, 0, nullptr, 0, 0, &ticket);
+        require(rc == -1 && perfuse_test::last_api_error().find(error) != std::string::npos,
+                std::string("expected GLM rejection: ") + error);
+        require(pool.standalone_seq_map == active, "rejected GLM batch changed active slots");
+    };
+    mask.back() = 1u << (glm5::token_count % 32);
+    reject(5, 5, "zero allowed tokens");
+    mask.back() >>= 1; // Last valid token passes mask validation and reaches the slot limit.
+    reject(5, 5, "GLM sequence slot limit");
+    reject(1, 5, "GLM sequence slot limit");
+    perfuse_cuda_release_seq(handle, 5);
+    perfuse_cuda_release_seq(handle, 2);
+    perfuse_test::require_api(seed(5), "reuse released GLM slot");
+    require(pool.standalone_seq_map.at(5) == active.at(2), "GLM slot was not reused");
+}
+
 __global__ void check_trellis(const uint8_t* data, size_t bytes, uint8_t value, unsigned* errors) {
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += gridDim.x * blockDim.x) {
         if (data[i] != value) atomicAdd(errors, 1u);
@@ -13,6 +58,7 @@ __global__ void check_trellis(const uint8_t* data, size_t bytes, uint8_t value, 
 }
 
 int main() {
+    check_sequence_limits();
     Qwen3CudaState state{};
     state.use_exl3 = state.use_glm5 = true;
     const auto handle = reinterpret_cast<uint64_t>(&state);

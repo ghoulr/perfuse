@@ -9,16 +9,7 @@
 namespace {
 using namespace perfuse_test;
 
-struct DeviceBuf : DevBuf {
-    DeviceBuf() = default;
-    DeviceBuf(DeviceBuf&& other) noexcept { *this = std::move(other); }
-    DeviceBuf& operator=(DeviceBuf&& other) {
-        std::swap(ptr, other.ptr);
-        std::swap(bytes, other.bytes);
-        return *this;
-    }
-    void ensure(size_t n) { if (n > bytes) alloc(n); }
-};
+using DeviceBuf = DevBuf;
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     for (int i = 16; i; i >>= 1) v += __shfl_xor_sync(0xffffffff, v, i);

@@ -154,7 +154,7 @@ __global__ void add_position(bf16* x, const bf16* table, int side, int width, in
 __device__ __forceinline__ float reduce(float x) {
     __shared__ float sums[8];
     int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    unsigned lane = threadIdx.x & 31;
     x = warp_reduce_sum(x);
     if (lane == 0) sums[warp] = x;
     __syncthreads();
@@ -278,18 +278,12 @@ __global__ void axial_rope(bf16* __restrict__ data, int cols,
     }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
-__device__ __forceinline__ uint32_t smem_addr(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-#endif
-
 __device__ __forceinline__ void cp_async_16(void* dst_smem, const void* src_gmem, bool valid) {
     if (valid) {
 #if defined(__HIP_PLATFORM_AMD__)
         *reinterpret_cast<uint4*>(dst_smem) = *reinterpret_cast<const uint4*>(src_gmem);
 #else
-        uint32_t addr = smem_addr(dst_smem);
+        uint32_t addr = cuda_mma::smem_u32(dst_smem);
         asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(addr), "l"(src_gmem));
 #endif
     } else {
@@ -308,7 +302,7 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const vo
     r0 = reinterpret_cast<const uint32_t*>(src0)[col_pair];
     r1 = reinterpret_cast<const uint32_t*>(src1)[col_pair];
 #else
-    uint32_t addr = smem_addr(ptr);
+    uint32_t addr = cuda_mma::smem_u32(ptr);
     asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1) : "r"(addr));
 #endif
@@ -320,7 +314,7 @@ __device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, co
     r0 = attention::transpose(r0);
     r1 = attention::transpose(r1);
 #else
-    uint32_t addr = smem_addr(ptr);
+    uint32_t addr = cuda_mma::smem_u32(ptr);
     asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1) : "r"(addr));
 #endif
@@ -389,7 +383,7 @@ __global__ void attention(const bf16* __restrict__ q_ptr, const bf16* __restrict
                 cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n - 1)) * q_stride + c, gr < n);
             }
         }
-        attention::cp_async_commit();
+        cuda_mma::cp_async_commit();
     };
 
     attention::OnlineSoftmax<bf16, D> state;
@@ -464,7 +458,7 @@ struct Affine {
     int in = 0, out = 0;
     const void* host_weight = nullptr;
     size_t weight_bytes = 0;
-    std::unordered_map<uint32_t, DeviceBuf> loras;
+    std::unordered_map<uint32_t, DeviceBuf> loras{};
 };
 struct Block { Affine norm1, qkv, proj, norm2, up, down; };
 struct Merger { Affine norm, up, down; };
@@ -579,7 +573,7 @@ struct Encoder {
         if (cfg.patch_size != 16 || cfg.merge_size != 2 || !cfg.num_heads ||
             uint64_t(cfg.num_heads) * head_dim != cfg.hidden_size ||
             (head_dim != 64 && head_dim != 72) ||
-            side * side != cfg.num_position_embeddings || !cfg.depth ||
+            uint64_t(side) * side != cfg.num_position_embeddings || !cfg.depth ||
             cfg.deepstack_count != expected_deepstack ||
             (cfg.deepstack_count == 3 &&
              (model.cfg.num_hidden_layers < 3 || cfg.deepstack[0] >= cfg.deepstack[1] ||
@@ -660,7 +654,6 @@ struct Encoder {
 
     template<class Merge>
     void install_lora(uint32_t id, const std::string& name, Merge merge) {
-        if (id == 0) throw std::runtime_error("vision LoRA adapter id must be non-zero");
         auto it = lora_targets.find(name);
         if (it == lora_targets.end()) {
             throw std::runtime_error("unsupported vision LoRA module: " + name);
@@ -669,18 +662,8 @@ struct Encoder {
         if (op.host_weight != nullptr) {
             throw std::runtime_error("cannot install vision LoRA on offloaded weight: " + name);
         }
-        if (op.loras.count(id)) {
-            throw std::runtime_error("duplicate vision LoRA weight for adapter " +
-                                     std::to_string(id) + ": " + name);
-        }
-        const size_t expected_bytes = size_t(op.out) * size_t(op.in) * sizeof(bf16);
-        DeviceBuf merged = merge(op.weight, op.out, op.in);
-        if (!merged.ptr || merged.bytes != expected_bytes) {
-            throw std::runtime_error("invalid merged vision LoRA weight buffer: " + name);
-        }
-        op.loras.emplace(id, std::move(merged));
+        op.loras.emplace(id, merge(op.weight, op.out, op.in));
         lora_adapters.insert(id);
-        graphs.clear();
     }
 
     // Loading a vision kernel during the first image can stall unrelated CUDA streams.

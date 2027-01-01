@@ -387,18 +387,6 @@ __global__ void dec_cross_attention_state_kernel(
 }
 #endif
 
-// In-place SwiGLU: gate[i] = silu(gate[i]) * up[i]. Launch: <<<kFfnDim / 256, 256>>>.
-__global__ void dec_swiglu_kernel(
-    float* __restrict__ gate,
-    const float* __restrict__ up,
-    int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float g = gate[i];
-        gate[i] = (g / (1.0f + expf(-g))) * up[i];
-    }
-}
-
 __device__ __forceinline__ void dec_argmax_merge(float& best_val, int32_t& best_idx, float val, int32_t idx) {
     if (val > best_val || (val == best_val && idx < best_idx)) {
         best_val = val;
@@ -805,7 +793,7 @@ struct Decoder {
     // Runs one asynchronous greedy decode step on `stream` without allocations.
     // Callers must advance `pos` sequentially from 0 up to kMaxSeq - 1 after
     // each prepare(), with `*token` in [0, kVocab).
-    void step(cudaStream_t stream, const int32_t* token, int pos, int32_t* next, q5_k::WorkspaceView workspace) {
+    void step(cudaStream_t stream, const int32_t* token, int pos, int32_t* next) {
         if (!loaded) {
             throw std::runtime_error("cohere decoder step called before load");
         }
@@ -831,11 +819,8 @@ struct Decoder {
         int32_t* part_idxs = reinterpret_cast<int32_t*>(base + kScratchArgmaxIdxOff);
 
         q5_k::ProjectionOptions opts{};
-        opts.workspace = workspace;
-
         q5_k::ProjectionOptions opts_res{};
         opts_res.add_residual = true;
-        opts_res.workspace = workspace;
 
         dec_detail::dec_embed_q5k_kernel<<<1, 128, 0, stream>>>(emb.blocks, token, x);
         check_cuda(cudaGetLastError(), "cohere decoder embed");
@@ -895,7 +880,7 @@ struct Decoder {
 
             check_cuda(q5_k::project(stream, L.ffn_gate, 1, h, gate, opts), "cohere decoder ffn_gate");
             check_cuda(q5_k::project(stream, L.ffn_up, 1, h, up, opts), "cohere decoder ffn_up");
-            dec_detail::dec_swiglu_kernel<<<dec_detail::kFfnDim / 256, 256, 0, stream>>>(
+            swiglu_kernel<<<dec_detail::kFfnDim / 256, 256, 0, stream>>>(
                 gate, up, dec_detail::kFfnDim);
             check_cuda(cudaGetLastError(), "cohere decoder swiglu");
 
@@ -1020,7 +1005,7 @@ struct Decoder {
             check_cuda(cudaEventRecord(aux.ev_join1, aux.s1), "cohere decoder graph up join");
             check_cuda(cudaStreamWaitEvent(stream, aux.ev_join1, 0), "cohere decoder graph join up");
 
-            dec_detail::dec_swiglu_kernel<<<dec_detail::kFfnDim / 256, 256, 0, stream>>>(
+            swiglu_kernel<<<dec_detail::kFfnDim / 256, 256, 0, stream>>>(
                 gate, up, dec_detail::kFfnDim);
             check_cuda(cudaGetLastError(), "cohere decoder graph swiglu");
 

@@ -4,19 +4,6 @@
 // while the first warps quantize the input. Included inside fitq::proj_detail.
 namespace small_detail {
 
-__device__ __forceinline__ float2 quantize_a8_warp(
-    const __half* __restrict__ x_row,
-    const uint32_t* __restrict__ in_signs,
-    int b, int lane, uint32_t* s_a_row
-) {
-    const int col = b * 128 + lane * 4;
-    float v[4];
-    load_half4_f32(x_row + col, v);
-    float2 meta;
-    quantize_block128(v, in_signs, col, lane, s_a_row[lane], meta);
-    return meta;
-}
-
 // Warp-register tile container for V=4 trellis codes (W in {16,20,24,28,32,36,40,44,48}).
 // W <= 32 loads all W words into u0; W > 32 splits coarse into u0 (<=20 words)
 // and fine into u1 (<=32 words) so every shuffle reads a single register.
@@ -73,18 +60,8 @@ __device__ __forceinline__ uint32_t eval_coarse_v4(uint32_t state, uint32_t k0, 
 template<int W>
 __device__ __forceinline__ uint32_t combine_cf(uint32_t cw, uint32_t fw) {
     constexpr codec_detail::CodeSpec sp = codec_detail::code_spec(W);
-    uint32_t q;
-    if constexpr (sp.f_bits == 0) {
-        q = cw;
-    } else if constexpr (sp.sc == 1) {
-        q = cw + static_cast<uint32_t>(sp.delta) * fw;
-    } else {
-        q = static_cast<uint32_t>(sp.sc) * cw + static_cast<uint32_t>(sp.delta) * fw;
-    }
-    if constexpr (W >= 40) {
-        q ^= 0x80808080u;
-    }
-    return q;
+    const uint32_t q = sp.sc * cw + sp.delta * fw;
+    return W >= 40 ? q ^ 0x80808080u : q;
 }
 
 // Decode two consecutive V=4 steps (t0 = 2*lane, t1 = 2*lane + 1) for DP4A.

@@ -26,7 +26,12 @@ pub fn ImageLimit.from_pixels(pixels: u64, minimum: u64 = 65536u64) -> ImageLimi
     if minimum < 1024u64 || minimum > maximum {
         fail EngineError.InvalidConfig { msg: "--image-min-pixels must be at least 1024 and no larger than the image limit" }
     }
-    ImageLimit { min_tokens: ((minimum + 1023u64) / 1024u64).to_u32(), tokens: (maximum / 1024u64).to_u32() }
+    let min_tokens = ((minimum + 1023u64) / 1024u64).to_u32()
+    let tokens = (maximum / 1024u64).to_u32()
+    if min_tokens > tokens {
+        fail EngineError.InvalidConfig { msg: "image pixel limits must allow a whole number of 32x32 tokens" }
+    }
+    ImageLimit { min_tokens, tokens }
 }
 
 pub fn image_placeholder() -> str {
@@ -167,6 +172,27 @@ priv fn image_size(data: [u8]) -> (u32, u32) fails { EngineError } {
     fail EngineError.InvalidConfig { msg: "expected a JPEG, PNG, or WebP image" }
 }
 
+// When rounding crosses both limits, search the feasible short sides (at most
+// 128) for a grid close to the original aspect ratio. One row always fits.
+priv fn constrained_grid(h: f64, w: f64, limit: ImageLimit) -> (u32, u32) {
+    let ratio = std.num.max(h, w) / std.num.min(h, w)
+    let best = 0.0
+    let grid = (1u32, limit.tokens)
+    for short in 1u32..=limit.tokens.to_f64().sqrt().to_u32() {
+        let lo = std.num.max(short, (limit.min_tokens + short - 1u32) / short)
+        let hi = limit.tokens / short
+        if lo > hi { continue }
+        let ideal = short.to_f64() * ratio
+        let long = std.num.clamp(ideal.round_ties_even().to_u32(), lo, hi)
+        let score = std.num.min(ideal, long.to_f64()) / std.num.max(ideal, long.to_f64())
+        if score > best {
+            best = score
+            grid = if h <= w { (short, long) } else { (long, short) }
+        }
+    }
+    grid
+}
+
 priv fn image_grid(height: u32, width: u32, limit: ImageLimit = ImageLimit {}) -> (u32, u32) fails { EngineError } {
     let pixels = height.to_u64() * width.to_u64()
     if pixels == 0u64 || pixels > 67108864u64 ||
@@ -187,6 +213,7 @@ priv fn image_grid(height: u32, width: u32, limit: ImageLimit = ImageLimit {}) -
         // Very narrow images still need at least one token on each axis.
         rows = std.num.max(1u32, std.num.min(limit.tokens, (h / scale).floor().to_u32()))
         cols = std.num.max(1u32, std.num.min(limit.tokens / rows, (w / scale).floor().to_u32()))
+        if rows * cols < limit.min_tokens { return constrained_grid(h, w, limit) }
     }
     (rows, cols)
 }

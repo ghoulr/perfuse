@@ -1,5 +1,139 @@
 namespace grammar
 
+test "wide anyOf drains the initial and accepting closures across the old 4096-state boundary" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    for n in [4094u64, 4095u64, 4096u64] {
+        let branches = std.text.repeat("{\"const\":0},", n - 1)
+        let last = if n == 4096 { "1" } else { "0" }
+        let g = compile_json_schema("{\"anyOf\":[${branches}{\"const\":$last}]}")?
+        assert g.schema.is_none()
+        let m = Matcher.new(vocab.share(), move g)
+        defer Matcher.close(move m)
+        let forced: Vec<u32> = []
+        m.forced_prefix(2, mut forced)
+        if n == 4096 {
+            assert forced.is_empty()
+            assert verify_sequence(mut m, [49u32], eos, true)
+        } else {
+            assert forced == [48u32]
+            assert verify_sequence(mut m, [48u32], eos, true)
+        }
+    }
+
+    // Standalone schemas can fall back to validation; embedded tools must report the budget error.
+    let many = std.text.repeat("{\"const\":0},", 5500)
+    let schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[${many}false]}}}"
+    let fallback = compile_json_schema(schema)?
+    assert fallback.schema.is_some()
+    for digit in ["0", "1"] {
+        let m = Matcher.new(vocab.share(), fallback.clone())
+        defer Matcher.close(move m)
+        assert verify_sequence(mut m, bytes_to_single_byte_tokens("{\"x\":$digit}"), eos, true) == (digit == "0")
+    }
+    let tools: Vec<ToolDef> = [ToolDef { name: "f", parameters_json: schema }]
+    assert (try compile_json_tool_call(tools, 304, 305, false)) is .Err(.UnsupportedSchema { msg })
+        && msg.contains("safe grammar node limit")
+}
+
+test "an exact closure fits and a stack expansion over budget leaves the previous state intact" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    for width in [128u64, 129u64] {
+        let b = Builder.new()
+        let (root, start, end) = b.new_rule()
+        let fork_node = b.add_node()
+        b.add_byte(start, '"', fork_node)
+        b.add_byte(start, '!', end)
+        let (child, branch, done) = b.new_rule()
+        // One fork plus 127 distinct stacks with 1 + 128 nodes each = 16384.
+        for _ in 0..127 { b.add_call(fork_node, child, b.add_node(true)) }
+        for _ in 0..width {
+            let leaf = b.add_node()
+            b.add_eps(branch, leaf)
+            b.add_byte(leaf, 'a', done)
+        }
+        let m = Matcher.new(vocab.share(), b.finalize(root))
+        defer Matcher.close(move m)
+        if width == 128 {
+            assert verify_sequence(mut m, [34u32, 97u32], eos, true)
+        } else {
+            let mask = alloc_mask(m)
+            m.fill_mask(mut mask.slice_mut(0, mask.len()))
+            assert !bit_allowed(mask, 34)
+            assert (try m.advance(34)) is .Err(.UnsupportedSchema { msg }) && msg.contains("epsilon closure")
+            assert verify_sequence(mut m, [33u32], eos, true)
+        }
+    }
+}
+
+test "boolean alternatives preserve outer type restrictions" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let values: Vec<str> = ["{}", "[]", "null", "42", "\"x\""]
+    for kind in ["\"object\"", "\"array\"", "[\"object\",\"array\",\"string\"]"] {
+        check_compiled_vs_registry(vocab, eos, "{\"type\":$kind,\"anyOf\":[true]}", values, true)?
+    }
+}
+
+test "forced XML tools reject dynamic references on the parameter root" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let params = r##"{"type":"object","$defs":{"d":false},"$dynamicRef":"#/$defs/d"}"##
+    assert !validate_json_schema(params, "{}")?
+    let tools: Vec<ToolDef> = [ToolDef { name: "f", parameters_json: params }]
+    assert (try compile_qwen4_tool_call(tools, .Some("f"), ctrl)) is .Err(.UnsupportedSchema { msg })
+        && msg.contains("$$dynamicRef")
+}
+
+test "ECMAScript classes agree at validation and byte transitions for JSON and XML" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let spaces: Vec<str> = ["\t", "\u{000B}", "\u{000C}", " ", "\u{00A0}", "\u{1680}", "\u{2000}", "\u{200A}", "\u{202F}", "\u{205F}", "\u{3000}", "\u{FEFF}"]
+    let lines: Vec<str> = ["\n", "\r", "\u{2028}", "\u{2029}"]
+    let others: Vec<str> = ["A", "\u{0085}", "\u{200B}", "\u{202A}", "\u{2060}", "中", "🌊"]
+    let groups = [(spaces, true, false), (lines, true, true), (others, false, false)]
+    for pattern in [r"^[^]$", r"^\s$", r"^\S$", r"^[^\S]$", r"^[\s\S]$", r"^.$"] {
+        let schema = "{\"type\":\"string\",\"pattern\":${std.json.encode(pattern)}}"
+        let registry = SchemaRegistry.parse(schema)?
+        let g = compile_json_schema(schema)?
+        // A final semantic check must not hide an overly broad byte transition.
+        g.schema = .None
+        let params = "{\"type\":\"object\",\"properties\":{\"x\":$schema},\"required\":[\"x\"],\"additionalProperties\":false}"
+        let tools: Vec<ToolDef> = [ToolDef { name: "f", parameters_json: params }]
+        let xml = compile_qwen4_tool_call(tools, .Some("f"), ctrl)?
+        for (group, space, line) in groups {
+            for value in group {
+                let expected = match pattern {
+                    r"^\s$" | r"^[^\S]$" => space
+                    r"^\S$" => !space
+                    r"^.$" => !line
+                    _ => true
+                }
+                let encoded = std.json.encode(value)
+                assert registry.validate(encoded)? == expected
+                let m = Matcher.new(vocab.share(), g.clone())
+                defer Matcher.close(move m)
+                assert verify_sequence(mut m, bytes_to_single_byte_tokens(encoded), eos, true) == expected
+                if value == "\n" || value == "\u{000B}" || value == "\u{000C}" { continue }
+                let raw = Matcher.new(vocab.share(), xml.clone())
+                defer Matcher.close(move raw)
+                raw.advance(ctrl.tool_call_open)?
+                let body = "\n<function=f>\n<parameter=x>\n$value\n</parameter>\n</function>\n"
+                let tokens = bytes_to_single_byte_tokens(body)
+                tokens.push(ctrl.tool_call_close)
+                assert verify_sequence(mut raw, tokens, eos, true) == expected
+            }
+        }
+    }
+}
+
 test "semantic masks recheck closing tokens across cached states, drafts and rollback" {
     let tok = make_test_tokenizer()?
     let eos = 301u32
@@ -18,8 +152,7 @@ test "semantic masks recheck closing tokens across cached states, drafts and rol
     assert !bit_allowed(mask, close)
     assert_mask_advance_parity(mut m, mask, 320u32)
     assert (try m.advance(close)).is_err()
-    let rows: Vec<u32> = []
-    for _ in 0u64..(3u64 * words) { rows.push(0u32) }
+    let rows = Vec.filled(3u64 * words, 0u32)
     assert m.draft_masks([50u32, close], mut rows.items.slice_mut(0u64, 3u64 * words)) == 3u32
     assert bit_allowed(rows.view_of()[words..(2u64 * words)], close)
     assert !m.can_stop()

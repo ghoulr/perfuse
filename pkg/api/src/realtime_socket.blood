@@ -17,13 +17,7 @@ priv fn live_header_has(req: http.Request, name: str, token: str) -> bool {
 }
 
 priv fn live_transcription_query(query: [u8]) -> bool {
-    let raw = std.text.from_utf8_slice(query) ?? return false
-    let found = false
-    for field in raw.split("&") {
-        if field == "intent=transcription" && !found { found = true }
-        else { return false }
-    }
-    found
+    query == b"intent=transcription"
 }
 
 priv fn live_upgrade(req: http.Request) -> http.Outcome fails { http.InvalidHeader } {

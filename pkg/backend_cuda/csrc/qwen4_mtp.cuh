@@ -4,12 +4,6 @@
 
 namespace qwen4_mtp {
 
-using fp16 = __half;
-
-// ============================================================================
-// Qwen4 Single-Layer MTP Input / Export Kernels
-// ============================================================================
-
 __device__ __forceinline__ float mtp_finish_inv_rms(float sq, int dim, float eps) {
     sq = warp_reduce_sum(sq);
     __shared__ float sums[8];
@@ -273,10 +267,6 @@ __global__ void mtp_build_step_src_kernel(
     const int s = blockIdx.x;
     const uint32_t qs = query_starts[s];
     const uint32_t qe = query_starts[s + 1];
-    if (qe <= qs) {
-        if (threadIdx.x == 0) carry_src[s] = -1;
-        return;
-    }
     const uint32_t q_len = qe - qs;
     if (threadIdx.x == 0) {
         const uint32_t start_kv_pos = context_lens[s] - q_len;
@@ -307,36 +297,8 @@ __global__ void mtp_copy_carry_kernel(
     }
 }
 
-// ============================================================================
-// Single-Layer Qwen4 MTP Draft Engine
-// ============================================================================
-//
-// Reuses the target model's shared embed_tokens, lm_head, partial RoPE cos/sin
-// cache, and qwen4::Engine full-attention/MoE/HC helpers and scratchpads.
-//
-// Draft KV Rollback Contract (for target batch verification):
-//   - MTP has a single full_attention layer with no GDN/PLE recurrent state.
-//   - Its KV cache (and optional QSA pooled-K plane) mirrors the target's paged
-//     layout (num_kv_blocks * block_size) using the same block_tables and slots,
-//     while QSA raw-K tails are kept in a per-sequence position-indexed ring buffer.
-//   - After target verification of [anchor, d_0, ..., d_{W-1}] accepts A tokens
-//     (1 <= A <= W + 1) for sequence s whose target batch starts at row
-//     base = target_query_starts[s]:
-//       1) Logical rollback of rejected draft positions [L + A .. L + W - 1]
-//          requires zero GPU work: callers simply reset context_len to L + A.
-//          Subsequent writes overwrite those slots directly, and QSA pooled-K
-//          blocks are recomputed automatically when a 4-token pool completes.
-//       2) Call sync_from_target() BEFORE the next target submit_step:
-//          - If A > 1: refill accepted draft positions [L + 1 .. L + A - 1]
-//            with tokens [d_0 .. d_{A-2}] and hidden_indices
-//            [base .. base + A - 2] from the latest trunk forward's exported
-//            mtp_target_hidden.
-//          - Always: update sequence s's carry_hidden from
-//            next_carry_indices[s] = base + A - 1 (even when T == 0 for A == 1).
-//   - Lifetime: mtp_target_hidden and target out_tokens_dev (used by
-//     initial_prev_slots) hold only the most recently submitted target step;
-//     callers must issue mtp_sync / mtp_draft before submitting the next target step.
-
+// Draft KV mirrors the target pages. Resetting the context length discards rejected
+// rows; later writes recompute pooled K from the per-sequence raw-K ring.
 struct Engine {
     DeviceBuf pre_fc_norm_hidden;    // [HC * H] fp16
     DeviceBuf pre_fc_norm_embedding; // [H] fp16
@@ -379,7 +341,12 @@ struct Engine {
             }
         }
         void arm() { active = true; }
-        void finish_recorded() { active = false; }
+        void record() {
+            if (!active) return;
+            check_cuda(cudaEventRecord(eng.h2d_done, stream), "record mtp staging H2D");
+            eng.h2d_pending = true;
+            active = false;
+        }
     };
 
     // MTP-local scratchpads (input projections and streams_buf reuse qwen4::Engine's
@@ -413,11 +380,6 @@ struct Engine {
             check_cuda(cudaEventSynchronize(h2d_done), "wait mtp staging H2D");
             h2d_pending = false;
         }
-    }
-
-    void record_staging(cudaStream_t stream) {
-        check_cuda(cudaEventRecord(h2d_done, stream), "record mtp staging H2D");
-        h2d_pending = true;
     }
 
     void invalidate_seq(int slot) {
@@ -770,42 +732,11 @@ struct Engine {
             sample_count, V, sample_ws), "launch_sample_logits(mtp)");
     }
 
-    template <typename State>
-    void run_layer_forward(
-        State& st,
-        qwen4::Engine& q4,
-        const StepMetadata& meta,
-        const int32_t* seq_slots_dev,
-        int T,
-        int num_seqs,
-        int max_blocks_stride,
-        uint32_t max_ctx_len,
-        uint32_t max_q_len,
-        const uint32_t* prev_tokens_dev,
-        const int32_t* hidden_src_dev,
-        const fp16* direct_hidden_dev,
-        fp16* out_hidden_dev,
-        int sample_count,
-        uint32_t* sample_out_tokens_dev
-    ) {
-        bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
-        run_layer_forward_explicit(
-            st, q4, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
-            prev_tokens_dev, hidden_src_dev, direct_hidden_dev, out_hidden_dev,
-            sample_count, sample_out_tokens_dev);
+    static bool use_sparse(const qwen4::Engine& q4, uint64_t max_ctx_len) {
+        return q4.qsa_active && max_ctx_len > static_cast<uint64_t>(q4.qsa_sparse_threshold);
     }
 
-    // Syncs MTP KV cache from trunk hidden states (prefill, chunked prefill, or post-verify refill)
-    // and updates each sequence's carry_hidden for the next draft round.
-    //
-    // hidden_indices[i] for i in [0, T):
-    //   -2   : zero hidden (for pos == 0)
-    //   -1   : sequence's existing carry_hidden
-    //   >= 0 : row index into q4.mtp_target_hidden from the last trunk forward
-    //
-    // next_carry_indices[s] for s in [0, num_seqs):
-    //   < 0  : leave sequence carry_hidden unchanged
-    //   >= 0 : row index into q4.mtp_target_hidden to copy into carry_hidden[seq_slot]
+    // Refill and copy carry before the next target step overwrites mtp_target_hidden.
     template <typename State>
     void sync_from_target(
         State& st,
@@ -919,7 +850,6 @@ struct Engine {
         ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
         wait_staging();
         StagingGuard staging_guard{*this, st.stream};
-        bool staged_h2d = false;
 
         bool any_carry = false;
         for (size_t s = 0; s < num_seqs; ++s) {
@@ -932,7 +862,6 @@ struct Engine {
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_carry_dst.ptr, num_seqs * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, st.stream), "upload mtp seq slots");
-            staged_h2d = true;
         }
 
         if (T > 0) {
@@ -954,13 +883,13 @@ struct Engine {
                                        cudaMemcpyHostToDevice, st.stream), "upload mtp sync metadata");
             check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_hidden_src.ptr, T * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, st.stream), "upload mtp hidden_src");
-            staged_h2d = true;
 
             StepMetadata dmeta(d_meta_packed.ptr, T, 0, num_seqs);
-            run_layer_forward(st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
-                              static_cast<int>(T), static_cast<int>(num_seqs),
-                              static_cast<int>(max_blocks_per_seq), max_ctx_len, max_q_len,
-                              nullptr, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr);
+            run_layer_forward_explicit(
+                st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
+                static_cast<int>(T), static_cast<int>(num_seqs),
+                static_cast<int>(max_blocks_per_seq), use_sparse(q4, max_ctx_len), max_q_len,
+                nullptr, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr);
         }
 
         // Update carry_hidden AFTER any T > 0 sync has consumed the previous carry_hidden.
@@ -971,7 +900,6 @@ struct Engine {
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src.ptr, num_seqs * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, st.stream), "upload mtp carry src");
-            staged_h2d = true;
             mtp_copy_carry_kernel<<<static_cast<uint32_t>(num_seqs), 256, 0, st.stream>>>(
                 q4.mtp_target_hidden.as<fp16>(), d_carry_src.as<int32_t>(), d_carry_dst.as<int32_t>(),
                 carry_hidden.as<fp16>(), HC_H);
@@ -982,10 +910,7 @@ struct Engine {
                 }
             }
         }
-        if (staged_h2d) {
-            record_staging(st.stream);
-            staging_guard.finish_recorded();
-        }
+        staging_guard.record();
     }
 
     // Overlapped non-speculative step priming: reuses target StepMetadata and q4.d_seq_slots,
@@ -1056,11 +981,10 @@ struct Engine {
             direct_emb = emb_buf;
             img_grid = media->grid;
         }
-        bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
         run_layer_forward_explicit(
             st, q4, target, q4.qsa_active ? seq_slots_dev : nullptr,
             static_cast<int>(T), static_cast<int>(num_seqs),
-            static_cast<int>(max_blocks_stride), use_qsa_sparse, max_q_len,
+            static_cast<int>(max_blocks_stride), use_sparse(q4, max_ctx_len), max_q_len,
             prev_tokens_dev, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr,
             nullptr, direct_emb, img_grid, nullptr);
 
@@ -1073,11 +997,6 @@ struct Engine {
         }
     }
 
-    // Runs `num_steps` autoregressive single-layer MTP draft steps for `num_seqs` sequences.
-    // Step 0 consumes (initial_token_or_prev_slot[s], carry_hidden[seq_slot[s]]) at initial_positions[s].
-    // Step k >= 1 relays the previous step's greedy token and pre-mixer hidden state entirely on GPU.
-    // If draft_slot_mapping_ptr is null (len == 0), physical KV slots are derived from block_tables.
-    // If out_draft_tokens_ptr is non-null, writes [num_seqs, num_steps] (seq-major) to host.
     template <typename State>
     void draft_steps(
         State& st,
@@ -1242,11 +1161,11 @@ struct Engine {
             uint32_t* step_tokens_out = d_draft_tokens.as<uint32_t>() + static_cast<size_t>(k) * B;
 
             StepMetadata dmeta(d_meta_packed.ptr, B, B, B);
-            run_layer_forward(st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
-                              static_cast<int>(B), static_cast<int>(B),
-                              static_cast<int>(max_blocks_per_seq), max_ctx_len, 1,
-                              prev_toks, hsrc_dev, direct_in, next_out,
-                              static_cast<int>(B), step_tokens_out);
+            run_layer_forward_explicit(
+                st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
+                static_cast<int>(B), static_cast<int>(B),
+                static_cast<int>(max_blocks_per_seq), use_sparse(q4, max_ctx_len), 1,
+                prev_toks, hsrc_dev, direct_in, next_out, static_cast<int>(B), step_tokens_out);
         }
 
         if (out_draft_tokens_ptr) {
@@ -1256,7 +1175,7 @@ struct Engine {
                                        total_toks * sizeof(uint32_t), cudaMemcpyDeviceToHost, st.stream),
                        "download mtp draft tokens");
             check_cuda(cudaStreamSynchronize(st.stream), "sync mtp draft tokens");
-            staging_guard.finish_recorded();
+            staging_guard.active = false;
             const uint32_t* src = h_draft_tokens.as<uint32_t>();
             for (size_t s = 0; s < B; ++s) {
                 for (uint32_t k = 0; k < num_steps; ++k) {
@@ -1264,8 +1183,7 @@ struct Engine {
                 }
             }
         } else {
-            record_staging(st.stream);
-            staging_guard.finish_recorded();
+            staging_guard.record();
         }
     }
 };

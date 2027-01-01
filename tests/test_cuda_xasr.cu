@@ -35,26 +35,29 @@ static std::string finish(uint64_t model) {
 static void check_stream(uint64_t model, std::vector<uint8_t> speech, const std::string& reference) {
     speech.resize(speech.size() + 51200, 0);
     std::vector<uint8_t> silence(9760);
-    auto replay = [&](bool interrupt) {
+    auto replay = [&](unsigned slot, bool interrupt) {
         std::vector<std::string> outputs;
+        const unsigned peer = slot == 0 ? 7 : 0;
         for (size_t offset = 0; offset + 9520 <= speech.size(); offset += 5120) {
             if (interrupt) {
-                check(perfuse_cuda_xasr_chunk(model, silence.data(), 9520, 7, 1));
+                check(perfuse_cuda_xasr_chunk(model, silence.data(), 9520, peer, 1));
                 require(finish(model).empty(), "tokens leaked across peers");
-                check(perfuse_cuda_xasr_chunk(model, silence.data(), 9760, 7, 0));
+                check(perfuse_cuda_xasr_chunk(model, silence.data(), 9760, peer, 0));
                 check(perfuse_cuda_xasr_cancel(model));
             }
             auto prefix = offset ? 240 : 0;
-            check(perfuse_cuda_xasr_chunk(model, speech.data() + offset - prefix, 9520 + prefix, 0, !offset));
+            check(perfuse_cuda_xasr_chunk(model, speech.data() + offset - prefix, 9520 + prefix, slot, !offset));
             outputs.push_back(finish(model));
         }
         return outputs;
     };
-    auto baseline = replay(false);
-    require(baseline.back() == compact(reference), "stream transcription mismatch");
-    require(replay(true) == baseline, "stream history corrupted by another peer");
-    check(perfuse_cuda_xasr_chunk(model, silence.data(), 9520, 0, 1));
-    require(finish(model).empty(), "previous utterance leaked into silence");
+    for (unsigned slot : {0u, 8u}) {
+        auto baseline = replay(slot, false);
+        require(baseline.back() == compact(reference), "stream transcription mismatch");
+        require(replay(slot, true) == baseline, "stream history corrupted by another peer");
+        check(perfuse_cuda_xasr_chunk(model, silence.data(), 9520, slot, 1));
+        require(finish(model).empty(), "previous utterance leaked into silence");
+    }
 }
 
 int main(int argc, char** argv) {

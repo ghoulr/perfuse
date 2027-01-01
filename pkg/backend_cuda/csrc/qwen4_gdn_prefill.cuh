@@ -257,11 +257,11 @@ __global__ void gdn_conv1d_silu_prefill_k4_vec4_kernel(
 
 __global__ void gdn_conv1d_update_state_kernel(
     const fp16* __restrict__ qkv_in, // [T, CH]
-    fp16* __restrict__ conv_state,   // [num_slots, CH, state_len]
+    fp16* __restrict__ conv_state,   // [num_slots, CH, 3]
     const uint32_t* __restrict__ query_starts,
     const int32_t* __restrict__ seq_slots,
     const uint8_t* __restrict__ seq_resets,
-    int CH, int ksize
+    int CH
 ) {
     const int s = blockIdx.x;
     const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
@@ -272,24 +272,12 @@ __global__ void gdn_conv1d_update_state_kernel(
     const int q_len = qe - qs;
     const int slot = seq_slots[s];
     const bool reset = seq_resets[s] != 0;
-    const int state_len = ksize - 1;
-
-    fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * state_len;
-    if (q_len >= state_len) {
-        for (int j = 0; j < state_len; ++j) {
-            st[j] = qkv_in[static_cast<size_t>(qe - state_len + j) * CH + c];
-        }
-        return;
-    }
-
-    fp16 old_st[8];
-    for (int j = 0; j < state_len; ++j) {
-        old_st[j] = reset ? __float2half(0.0f) : st[j];
-    }
-    for (int j = 0; j < state_len; ++j) {
-        int idx = q_len - state_len + j;
-        st[j] = (idx < 0) ? old_st[state_len + idx]
-                          : qkv_in[static_cast<size_t>(qs + idx) * CH + c];
+    fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * 3;
+    // Shift left in place: any retained history is read at or ahead of j.
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        st[j] = q_len + j < 3 ? (reset ? __float2half(0.0f) : st[q_len + j])
+                              : qkv_in[static_cast<size_t>(qe - 3 + j) * CH + c];
     }
 }
 
@@ -334,27 +322,20 @@ __global__ void gdn_qk_norm_d128_fp16_kernel(
     int32_t* __restrict__ seq_chunk_starts,
     int T, int num_seqs, int max_chunks, int NK, int NV
 ) {
-#if defined(__HIP_PLATFORM_AMD__)
     if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
         build_chunks_device(query_starts, chunk_meta, seq_chunk_starts, num_seqs, max_chunks);
     }
 
     const int wid = threadIdx.x >> 5; // 0..7
     const int lane = threadIdx.x & 31;
+    const int is_k = wid & 1;
+#if defined(__HIP_PLATFORM_AMD__)
     const int hk = static_cast<int>(blockIdx.x) * 4 + (wid >> 1);
     const int t = static_cast<int>(blockIdx.y + blockIdx.z * gridDim.y);
     if (hk >= NK || t >= T) return;
-    const int is_k = wid & 1;
 #else
-    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
-        build_chunks_device(query_starts, chunk_meta, seq_chunk_starts, num_seqs, max_chunks);
-    }
-
-    const int wid = threadIdx.x >> 5; // 0..7
-    const int lane = threadIdx.x & 31;
     const int t = static_cast<int>(blockIdx.x) * 4 + (wid >> 1);
     if (t >= T) return;
-    const int is_k = wid & 1;
     const int hk = blockIdx.y;
 #endif
 
@@ -1603,7 +1584,7 @@ inline cudaError_t launch_conv1d_silu(
     const uint32_t* query_starts,
     const int32_t* seq_slots,
     const uint8_t* seq_resets,
-    int T, int num_seqs, int CH, int ksize
+    int T, int num_seqs, int CH
 ) {
     constexpr int T_TILE = 16;
     constexpr int BLOCK = 128;
@@ -1617,7 +1598,7 @@ inline cudaError_t launch_conv1d_silu(
     if (err != cudaSuccess) return err;
 
     gdn_conv1d_update_state_kernel<<<dim3(num_seqs, (CH + 255) / 256), 256, 0, stream>>>(
-        qkv_in, conv_state, query_starts, seq_slots, seq_resets, CH, ksize);
+        qkv_in, conv_state, query_starts, seq_slots, seq_resets, CH);
     return cudaGetLastError();
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "speculative_rounds.cuh"
+
 namespace eagle {
 
 // A managed round verifies [anchor, proposals...] in one causal target pass per batch.
@@ -110,9 +112,9 @@ __global__ void prepare_round(const RoundBatch* batch, StepMetadata verify, Stat
 }
 
 __global__ void pack_round_drafts(RoundBatch* batch, StepMetadata verify, const State* states) {
-    int i = threadIdx.x, row = verify.starts[i];
+    uint32_t i = threadIdx.x, row = verify.starts[i];
     auto* draft = batch->draft + batch->offsets[row];
-    for (int k = 1; row+k < verify.starts[i+1]; ++k) {
+    for (uint32_t k = 1; row+k < verify.starts[i+1]; ++k) {
         if (draft[k-1] == UINT32_MAX) draft[k-1] = states[i].tokens[k];
         verify.tokens[row+k] = draft[k-1];
     }
@@ -122,7 +124,9 @@ __global__ void pack_round_drafts(RoundBatch* batch, StepMetadata verify, const 
 __global__ void commit_round(RoundBatch* batch, StepMetadata verify, Tree* trees, const uint32_t* samples,
                              uint32_t* history, const uint4* features, Contexts ctx,
                              uint32_t* counts, uint32_t* seen, int vocab, int words) {
-    int i = blockIdx.x, row = verify.starts[i], slot = batch->slots[row];
+    int i = blockIdx.x;
+    uint32_t row = verify.starts[i];
+    int slot = batch->slots[row];
     int n = 1;
     while (row+n < verify.starts[i+1] && samples[row+n-1] == verify.tokens[row+n] &&
            !batch->eos.contains(samples[row+n-1])) ++n;
@@ -151,7 +155,8 @@ struct Rounds {
     PinnedBuf host;
     speculative::MaskedVerify masked;
     std::vector<PerfuseCudaSpecSeq> seqs;
-    int kv_packs = 0, packs = 0, primed = 0, path_rows = 1, rows = 0;
+    int kv_packs = 0, packs = 0, path_rows = 1, rows = 0;
+    size_t primed = 0;
     uint32_t ticket = 0;
     bool pending = false, poisoned = false;
 
@@ -192,7 +197,7 @@ struct Rounds {
         auto& slots = m.penalty_state.standalone_seq_map;
         auto it = slots.find(id);
         if (it != slots.end() && size_t(it->second) < progress.size()) progress[it->second] = {};
-        for (int i = 0; i < primed; ++i) if (m.draft->owners[i].id == id) primed = 0;
+        for (size_t i = 0; i < primed; ++i) if (m.draft->owners[i].id == id) primed = 0;
     }
 
     template<class M>
@@ -255,12 +260,12 @@ struct Rounds {
             if (s.adapter_id > m.adapters.pending.size() ||
                 (tail.context && (tail.context != s.kv_position || tail.adapter != s.adapter_id)))
                 throw std::runtime_error("EAGLE3 sequence position or adapter mismatch");
-            uint64_t end = uint64_t(s.kv_position) + s.drafts + 1;
+            int64_t end = int64_t(s.kv_position) + s.drafts + 1;
             if (!s.kv_position || end > m.cfg.max_seq_len || end > m.total_kv_slots ||
                 uint64_t(s.rope_position)+s.drafts >= m.cfg.max_seq_len || s.anchor >= m.cfg.vocab_size)
                 throw std::runtime_error("invalid EAGLE3 anchor or position");
             int needed = (end + m.block_size - 1) / m.block_size;
-            if (!blocks || s.block_count < needed || size_t(s.block_offset) + s.block_count > block_len)
+            if (!blocks || s.block_count < uint32_t(needed) || size_t(s.block_offset) + s.block_count > block_len)
                 throw std::runtime_error("invalid EAGLE3 block table");
             for (int b = 0; b < needed; ++b)
                 if (uint32_t(blocks[s.block_offset+b]) >= m.num_kv_blocks)
@@ -276,7 +281,7 @@ struct Rounds {
                 if (!external || size_t(s.proposal_offset)+s.drafts > external_len)
                     throw std::runtime_error("invalid external EAGLE3 draft");
                 std::copy_n(external+s.proposal_offset, s.drafts, draft);
-                for (int k = 0; k < s.drafts; ++k)
+                for (uint32_t k = 0; k < s.drafts; ++k)
                     if (draft[k] >= m.cfg.vocab_size) throw std::runtime_error("invalid external EAGLE3 token");
             } else {
                 std::fill_n(draft, s.drafts, UINT32_MAX);
@@ -312,7 +317,8 @@ struct Rounds {
             std::copy_n(table, needed, meta.tables + size_t(i)*stride);
             meta.tokens[row] = s.anchor;
             const auto& p = s.sampling;
-            for (int k = 0; k <= s.drafts; ++k) {
+            const uint64_t base = p.temperature > 0 && p.seed ? m.sample_steps[s.seq_id] : 0;
+            for (uint32_t k = 0; k <= s.drafts; ++k) {
                 int r = row+k;
                 uint32_t pos = s.kv_position+k;
                 meta.positions[r] = s.rope_position+k;
@@ -322,7 +328,7 @@ struct Rounds {
                 h.offsets[r] = row-i;
                 h.prefix[r] = k;
                 uint64_t step = 0;
-                if (p.temperature > 0) step = p.seed ? m.sample_steps[s.seq_id]+k : m.unseeded_step++;
+                if (p.temperature > 0) step = p.seed ? base+k : m.unseeded_step++;
                 meta.sampling[r] = {p.seed ? p.seed : m.random_seed, step, p.temperature, p.top_p, p.top_k,
                                     p.presence_penalty, p.frequency_penalty, p.repetition_penalty};
             }
@@ -427,7 +433,7 @@ struct Rounds {
                  uint32_t* suffix, size_t suffix_len) {
         size_t batch = seqs.size();
         if (!pending || ticket != id) throw std::runtime_error("invalid or idle EAGLE3 round slot");
-        if (!tokens || token_len < rows || !counts || count_len < batch ||
+        if (!tokens || token_len < size_t(rows) || !counts || count_len < batch ||
             (suffix_len && (!suffix || suffix_len < batch)))
             throw std::runtime_error("invalid EAGLE3 output buffers");
         masked.resume<Scalar>(m, masks, words, rows, m.cfg.vocab_size, poisoned);
@@ -446,6 +452,8 @@ struct Rounds {
             const auto& s = seqs[i];
             int row = meta.starts[i];
             std::fill(tokens+row+counts[i], tokens+meta.starts[i+1], 0u);
+            if (s.sampling.temperature > 0 && s.sampling.seed)
+                speculative::advance_seeded_step(m, s.seq_id, meta.sampling[row].step + counts[i]);
             if (!m.penalty_state.standalone_seq_map.count(s.seq_id)) {
                 primed = 0;
                 continue;
@@ -453,7 +461,6 @@ struct Rounds {
             uint32_t context = s.kv_position + counts[i];
             m.draft->owners[i] = {s.seq_id, context, s.rope_position+counts[i]-1, s.adapter_id};
             progress[host.as<RoundBatch>()->slots[row]] = {context, s.adapter_id, true, int(counts[i])};
-            if (s.sampling.temperature > 0 && s.sampling.seed) m.sample_steps[s.seq_id] += counts[i];
         }
     }
 };

@@ -282,9 +282,6 @@ priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core
 priv layer NativeWeights: core.WeightLoader needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn init_model(meta: core.ModelMeta, enable_vision: bool) -> u64 fails { core.EngineError } {
         let quant = check_quantization(meta.quantization_config, meta.config.use_fp8)?
-        if quant is .Fitq(_) && meta.qwen4.is_none() {
-            fail core.EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
-        }
         let handle = 0u64
         check_cuda(CudaFfi.create(meta.config, mut handle))?
         errdefer CudaFfi.destroy(handle)
@@ -309,11 +306,11 @@ priv layer NativeWeights: core.WeightLoader needs { CudaFfi, std.sys.Stdio, std.
         }
         if enable_vision && meta.vision is .Some(config) {
             check_cuda_config(CudaFfi.configure_vision(handle, config))?
-        }
-        if meta.offload_mib > 0u32 {
-            if meta.vision.is_some() && CudaFfi.supports_images(handle) == 0i32 {
+            if meta.offload_mib > 0u32 && CudaFfi.supports_images(handle) == 0i32 {
                 fail core.EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
             }
+        }
+        if meta.offload_mib > 0u32 {
             // Only an expert budget needs a shard scan and the router weights.
             let status = CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, meta.max_batched_tokens, [], [])
             if status == 1i32 {
@@ -415,7 +412,6 @@ priv layer NativeWeights: core.WeightLoader needs { CudaFfi, std.sys.Stdio, std.
     fn destroy_model(handle: u64) { CudaFfi.destroy(handle) }
 }
 
-/// Use the same kernel capability for pre-load planning and custom page sizes.
 @derive(Copy)
 priv struct BuildFeatures {
     device: asr.Device
@@ -683,9 +679,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn working_pool_info(handle: u64) -> core.WorkingPoolInfo {
         let info = core.WorkingPoolInfo {}
-        if CudaFfi.working_pool_info(handle, mut info) != 0i32 {
-            return core.WorkingPoolInfo { telemetry_state: 2u32 }
-        }
+        let _ = CudaFfi.working_pool_info(handle, mut info)
         info
     }
 

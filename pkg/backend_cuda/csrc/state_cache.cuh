@@ -104,8 +104,10 @@ inline HostBuffer allocate_host_buffer(size_t bytes, UnpinnedHostBuf preallocate
 #endif
     preallocated.reset();
     void* ptr = nullptr;
-    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+    const cudaError_t rc = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
+    if (rc != cudaSuccess) {
         (void)cudaGetLastError();
+        if (rc != cudaErrorMemoryAllocation) tiered_cache::check_tiered_cuda(rc, "alloc host checkpoint buffer");
         return nullptr;
     }
     return HostBuffer(ptr);
@@ -127,7 +129,6 @@ struct CheckpointChecksum {
 struct CheckpointEntry {
     enum class State { OnGpu, Offloading, OnHost, Loading, Failed };
 
-    uint64_t id = 0;
     uint32_t prefix_len = 0;
     uint64_t layout_hash = 0;
     uint64_t saved_checksum = 0;
@@ -156,7 +157,7 @@ struct CheckpointEntry {
     CheckpointEntry(const CheckpointEntry&) = delete;
     CheckpointEntry& operator=(const CheckpointEntry&) = delete;
     CheckpointEntry(CheckpointEntry&& o) noexcept
-        : id(o.id), prefix_len(o.prefix_len), layout_hash(o.layout_hash),
+        : prefix_len(o.prefix_len), layout_hash(o.layout_hash),
           saved_checksum(o.saved_checksum),
           checksum_valid(o.checksum_valid), has_vision(o.has_vision),
           carry_valid(o.carry_valid), draft_head_ready(o.draft_head_ready),
@@ -274,7 +275,7 @@ public:
         const uint32_t prev_max_host = max_host_checkpoints;
         max_gpu_checkpoints = max_gpu;
         max_host_checkpoints = max_host;
-        trim_gpu_pool(max_gpu_checkpoints);
+        trim_gpu_pool(max_gpu > gpu_used ? max_gpu - gpu_used : 0);
         if (max_host_checkpoints < prev_max_host ||
             allocated_host_buffers() + 1 > static_cast<size_t>(max_host_checkpoints)) {
             next_host_buf = {};
@@ -336,7 +337,7 @@ public:
     void release_gpu_buffer(void*& ptr) noexcept {
         if (!ptr) return;
         if (gpu_used > 0) --gpu_used;
-        if (free_gpu_buffers.size() < max_gpu_checkpoints &&
+        if (gpu_used + free_gpu_buffers.size() < max_gpu_checkpoints &&
             free_gpu_buffers.size() < free_gpu_buffers.capacity()) {
             free_gpu_buffers.push_back(ptr);
         } else {
@@ -407,7 +408,6 @@ public:
     template <typename PopulateFn>
     uint64_t save_gpu_entry(cudaStream_t stream, CheckpointEntry&& proto, PopulateFn&& populate) {
         const uint64_t id = next_id;
-        proto.id = id;
         proto.layout_hash = layout.layout_hash;
         auto [it, inserted] = entries.emplace(id, std::move(proto));
         if (!inserted) {
@@ -426,7 +426,7 @@ public:
                 throw std::runtime_error("record checkpoint save_done failed");
             }
         } catch (...) {
-            if (entry.gpu_buf && stream) (void)cudaStreamSynchronize(stream);
+            if (entry.gpu_buf) (void)cudaStreamSynchronize(stream);
             release_gpu_buffer(entry.gpu_buf);
             entries.erase(it);
             throw;
@@ -464,32 +464,26 @@ public:
             throw std::runtime_error("checkpoint is not resident on GPU for offload");
         }
         auto hbuf = try_acquire_host_buffer();
-        if (!hbuf) {
-            return false; // DeepInfer: drop write-back gracefully without disturbing online inference.
+        if (!hbuf) return false;
+
+        cudaError_t rc = cudaStreamWaitEvent(io_stream, e.save_done, 0);
+        if (rc == cudaSuccess && e.has_last_use) {
+            rc = cudaStreamWaitEvent(io_stream, e.last_use_done, 0);
+        }
+        if (rc == cudaSuccess) {
+            rc = cudaMemcpyAsync(hbuf.get(), e.gpu_buf, layout.total_bytes, cudaMemcpyDeviceToHost, io_stream);
+        }
+        if (rc == cudaSuccess) {
+            rc = cudaEventRecord(e.io_done, io_stream);
+            if (rc != cudaSuccess) (void)cudaStreamSynchronize(io_stream);
+        }
+        if (rc != cudaSuccess) {
+            (void)cudaGetLastError();
+            release_host_buffer(hbuf);
+            tiered_cache::check_tiered_cuda(rc, "enqueue checkpoint offload");
         }
         e.host_buf = std::move(hbuf);
         e.state = CheckpointEntry::State::Offloading;
-
-        bool enqueued = false;
-        bool ok = (cudaStreamWaitEvent(io_stream, e.save_done, 0) == cudaSuccess);
-        if (ok && e.has_last_use) {
-            ok = (cudaStreamWaitEvent(io_stream, e.last_use_done, 0) == cudaSuccess);
-        }
-        if (ok) {
-            ok = (cudaMemcpyAsync(e.host_buf.get(), e.gpu_buf, layout.total_bytes,
-                                  cudaMemcpyDeviceToHost, io_stream) == cudaSuccess);
-            if (ok) enqueued = true;
-        }
-        if (ok) {
-            ok = (cudaEventRecord(e.io_done, io_stream) == cudaSuccess);
-        }
-        if (!ok) {
-            (void)cudaGetLastError();
-            if (enqueued) (void)cudaStreamSynchronize(io_stream);
-            release_host_buffer(e.host_buf);
-            e.state = CheckpointEntry::State::OnGpu;
-            return false;
-        }
         return true;
     }
 

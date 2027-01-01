@@ -9,11 +9,12 @@ import unittest
 from compare_logits import compare
 
 
-def dump(second=(1, 0), dtype="fp16", tokens=(0, 1, 0)):
+def dump(second=(1, 0), dtype="fp16", tokens=(0, 1, 0), sampled=None):
     header = dict(tokens=tokens, vocab_size=2, dtype=dtype)
     data = json.dumps(header).encode() + b"\n"
     for i, logits in enumerate([(0, 1), second], 1):
-        data += struct.pack("<II", i, logits.index(max(logits)))
+        top = sampled if i == 2 and sampled is not None else logits.index(max(logits))
+        data += struct.pack("<II", i, top)
         if dtype == "bf16":
             data += b"".join(struct.pack("<f", x)[2:] for x in logits)
         else:
@@ -34,10 +35,18 @@ class Comparison(unittest.TestCase):
         self.assertAlmostEqual(result["rows"][1]["kl"], 500 - math.log(2))
         self.assertAlmostEqual(result["mean_kl"], 250 - math.log(2) / 2)
 
+    def test_tied_logits_preserve_greedy_ids(self):
+        ref, cand = (io.BytesIO(dump((1, 1), "fp32", sampled=i)) for i in (0, 1))
+        result = compare(ref, cand)
+        row = result["rows"][1]
+        self.assertEqual((row["ref_top1"], row["cand_top1"]), (0, 1))
+        self.assertEqual(result["top1_agreement"], 0.5)
+        self.assertEqual(result["max_kl"], 0)
+
     def test_reject_corruption(self):
         valid = dump()
         for bad in (valid[:-1], valid + b"x", dump(tokens=(1, 1, 0)), dump((1, math.inf)),
-                    valid[:-12] + valid[-24:-12], valid[:-8] + struct.pack("<I", 1) + valid[-4:]):
+                    valid[:-12] + valid[-24:-12], dump(sampled=1), dump(sampled=2)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 compare(io.BytesIO(valid), io.BytesIO(bad))
 

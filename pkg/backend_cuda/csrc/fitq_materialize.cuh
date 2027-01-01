@@ -9,6 +9,7 @@
 #include "fitq_codec.cuh"
 #include "gpu_compat.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -74,13 +75,11 @@ __global__ void materialize_rows_kernel(
     View m,
     int r0,
     int c0,
-    int rows_this,
     int cols_this,
     Dst* __restrict__ dst,
     size_t dst_stride
 ) {
     const int r_local = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5);
-    if (r_local >= rows_this) return;
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int c_local = static_cast<int>(blockIdx.y) * 128 + lane * 4;
     const bool in_bounds = (c_local < cols_this);
@@ -236,41 +235,35 @@ inline void materialize(cudaStream_t stream, View m, Out* out) {
     validate_view(m, out);
 
     if (m.rot_out == 1) {
-        const dim3 grid(
-            static_cast<unsigned>(m.outputs / 4),
-            static_cast<unsigned>((static_cast<size_t>(m.inputs) + 127u) / 128u));
-        materialize_rows_kernel<Out><<<grid, 128, 0, stream>>>(
-            m, 0, 0, m.outputs, m.inputs, out, static_cast<size_t>(m.inputs));
-        check_cuda(cudaGetLastError(), "fitq::materialize rows");
+        constexpr int max_cols = 65535 * 128; // grid.y limit, aligned to every input rotation
+        for (int c0 = 0; c0 < m.inputs;) {
+            const int cols = std::min(m.inputs - c0, max_cols);
+            const dim3 grid(m.outputs / 4, (cols + 127) / 128);
+            materialize_rows_kernel<Out><<<grid, 128, 0, stream>>>(m, 0, c0, cols, out + c0, m.inputs);
+            check_cuda(cudaGetLastError(), "fitq::materialize rows");
+            c0 += cols;
+        }
         return;
     }
 
     const int col_unit = (m.rot_in > 16) ? m.rot_in : 16;
     const size_t max_cols = kMaxTempBytes / (static_cast<size_t>(m.rot_out) * sizeof(double));
-    int chunk_cols = m.inputs;
-    if (static_cast<size_t>(chunk_cols) > max_cols) {
-        const size_t aligned = (max_cols / static_cast<size_t>(col_unit)) * static_cast<size_t>(col_unit);
-        chunk_cols = static_cast<int>(aligned > 0 ? aligned : static_cast<size_t>(col_unit));
-    }
+    const int chunk_cols = std::min(m.inputs, static_cast<int>(max_cols) / col_unit * col_unit);
     const size_t max_rows = kMaxTempBytes / (static_cast<size_t>(chunk_cols) * sizeof(double));
-    int chunk_rows = m.outputs;
-    if (static_cast<size_t>(chunk_rows) > max_rows) {
-        const size_t aligned = (max_rows / static_cast<size_t>(m.rot_out)) * static_cast<size_t>(m.rot_out);
-        chunk_rows = static_cast<int>(aligned > 0 ? aligned : static_cast<size_t>(m.rot_out));
-    }
+    const int chunk_rows = std::min(m.outputs, static_cast<int>(max_rows) / m.rot_out * m.rot_out);
 
     DeviceBuf tmp;
     tmp.ensure(static_cast<size_t>(chunk_rows) * static_cast<size_t>(chunk_cols) * sizeof(double));
 
-    for (int r0 = 0; r0 < m.outputs; r0 += chunk_rows) {
-        const int rows_this = (m.outputs - r0 < chunk_rows) ? (m.outputs - r0) : chunk_rows;
-        for (int c0 = 0; c0 < m.inputs; c0 += chunk_cols) {
-            const int cols_this = (m.inputs - c0 < chunk_cols) ? (m.inputs - c0) : chunk_cols;
+    for (int r0 = 0; r0 < m.outputs;) {
+        const int rows_this = std::min(m.outputs - r0, chunk_rows);
+        for (int c0 = 0; c0 < m.inputs;) {
+            const int cols_this = std::min(m.inputs - c0, chunk_cols);
             const dim3 grid_rows(
                 static_cast<unsigned>(rows_this / 4),
                 static_cast<unsigned>((static_cast<size_t>(cols_this) + 127u) / 128u));
             materialize_rows_kernel<double><<<grid_rows, 128, 0, stream>>>(
-                m, r0, c0, rows_this, cols_this, tmp.as<double>(), static_cast<size_t>(cols_this));
+                m, r0, c0, cols_this, tmp.as<double>(), static_cast<size_t>(cols_this));
             check_cuda(cudaGetLastError(), "fitq::materialize rows");
 
             const dim3 grid_cols(
@@ -279,7 +272,9 @@ inline void materialize(cudaStream_t stream, View m, Out* out) {
             materialize_cols_kernel<Out><<<grid_cols, 128, 0, stream>>>(
                 tmp.as<double>(), m.out_signs, out, r0, c0, cols_this, m.inputs, m.rot_out);
             check_cuda(cudaGetLastError(), "fitq::materialize cols");
+            c0 += cols_this;
         }
+        r0 += rows_this;
     }
 
     // Drain stream before DeviceBuf releases temporary staging memory.

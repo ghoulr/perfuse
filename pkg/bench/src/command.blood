@@ -239,14 +239,11 @@ priv fn execute(args: [str])
                 _ => fail Invalid { reason: "Invalid resource counters" }
             }
         }
-        dispatch(work, cfg) catch {
-            err => {
-                done.store(true, .Release)
-                std.tasks.Task.cancel(move sampler)
-                fail err
-            }
+        {
+            errdefer std.tasks.Task.cancel(move sampler)
+            defer done.store(true, .Release)
+            dispatch(work, cfg)?
         }
-        done.store(true, .Release)
         std.tasks.Task.join(move sampler)?
     }
 }

@@ -3,7 +3,9 @@ namespace scoring
 @tag("architecture")
 test "scoring preserves the first prediction across page and prefill boundaries" {
     for start in [1u32, 2, 16, 17, 2048, 2049, 2050, 4096, 4097, 4098] {
-        let trace = Trace { tokens: Vec.filled(start.to_u64() + 7, 0u32), start, end: start + 3 }
+        let tokens: Vec<u32> = []
+        for i in 0u32..(start + 7) { tokens.push(10000 + i) }
+        let trace = Trace { tokens, start, end: start + 3 }
         let stop = capacity(trace)?
         let pos = 0u32
         let chunks = 0u32
@@ -11,17 +13,20 @@ test "scoring preserves the first prediction across page and prefill boundaries"
         let batch = core.StepBatch.new()
         while next_step(trace, 7, 16, mut batch) {
             let n = batch.query_starts[1]
-            assert batch.positions[0] == pos && batch.positions[n.to_u64() - 1] == pos + n - 1
+            assert batch.token_ids == trace.tokens.slice(pos.to_u64(), (pos + n).to_u64())
+            assert batch.positions.len() == n.to_u64()
+            for i in 0u32..n { assert batch.positions[i.to_u64()] == pos + i }
             pos += n
             assert batch.context_lens[0] == pos && batch.block_tables.len() == ((pos + 15) / 16).to_u64()
             if batch.sampling.is_empty() { chunks += 1 } else {
-                assert n == 1 && batch.sampling.len() == 1 && batch.sample_seq_ids[0] == 7
+                assert n == 1 && batch.sampling.len() == 1
+                assert batch.sample_seq_ids == [7u64] && batch.sample_token_indices == [0u32]
                 targets.push(pos)
             }
         }
         assert pos == stop
         assert chunks == (start + 2046) / 2048
-        assert targets.len() == 3 && targets[0] == start && targets[1] == start + 1 && targets[2] == start + 2
+        assert targets == [start, start + 1, start + 2]
     }
     for (start, end) in [(0u32, 1u32), (1, 1), (2, 1), (1, 3)] {
         assert (try capacity(Trace { tokens: [1, 2], start, end })).is_err()

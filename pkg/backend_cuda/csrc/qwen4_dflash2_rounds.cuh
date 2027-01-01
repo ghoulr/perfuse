@@ -1,7 +1,7 @@
 #pragma once
 
 #include "qwen4_dflash2.cuh"
-#include "speculative_proposer.cuh"
+#include "speculative_rounds.cuh"
 
 namespace qwen4_dflash2 {
 
@@ -15,14 +15,7 @@ inline uint64_t& dflash2_graph_replays_total() {
     return counter;
 }
 
-// ============================================================================
-// GPU-Resident DFlash2 Proposal Packing, One-Hot Fill & History Commit Kernels
-// ============================================================================
-
-// Packs one chunk [b0, b0 + gridDim.x) of DFlash2 selector outputs (or external
-// block proposals) into dense seq-major verification buffers, cleanly slicing
-// partial draft widths W_s <= S = block_size - 1.
-// Grid: (cb), Block: (256).
+// Pack partial selector rows and one-hot external proposals into a single verify batch.
 __global__ void dflash2_pack_proposals_kernel(
     int b0,
     int S,
@@ -45,29 +38,19 @@ __global__ void dflash2_pack_proposals_kernel(
     const uint32_t d_off = draft_offsets[s];
     const bool is_block = (proposer_kinds[s] == PERFUSE_CUDA_SPEC_PROPOSER_BLOCK);
 
-    if (is_block) {
-        const uint32_t ext_base = ext_offsets[s];
-        for (uint32_t e = threadIdx.x; e < W; e += blockDim.x) {
-            final_drafts[d_off + e] = ext_drafts[ext_base + e];
-        }
-        const uint32_t total = W * static_cast<uint32_t>(K);
-        for (uint32_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
-            const uint32_t e = idx / static_cast<uint32_t>(K);
-            const uint32_t j = idx % static_cast<uint32_t>(K);
-            const size_t dst = (static_cast<size_t>(d_off) + e) * static_cast<size_t>(K) + j;
-            final_cand_ids[dst] = (j == 0u) ? ext_drafts[ext_base + e] : 0u;
-            final_q_rows[dst] = (j == 0u) ? 1.0f : 0.0f;
-        }
-    } else {
-        for (uint32_t e = threadIdx.x; e < W; e += blockDim.x) {
-            final_drafts[d_off + e] = raw_drafts[static_cast<size_t>(lb) * S + e];
-        }
-        const uint32_t total = W * static_cast<uint32_t>(K);
-        for (uint32_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
-            const uint32_t e = idx / static_cast<uint32_t>(K);
-            const uint32_t j = idx % static_cast<uint32_t>(K);
-            const size_t src = (static_cast<size_t>(lb) * S + e) * static_cast<size_t>(K) + j;
-            const size_t dst = (static_cast<size_t>(d_off) + e) * static_cast<size_t>(K) + j;
+    const size_t base = static_cast<size_t>(lb) * S;
+    const auto* drafts = is_block ? ext_drafts + ext_offsets[s] : raw_drafts + base;
+    for (uint32_t e = threadIdx.x; e < W; e += blockDim.x) {
+        final_drafts[d_off + e] = drafts[e];
+    }
+    for (uint32_t idx = threadIdx.x; idx < W * K; idx += blockDim.x) {
+        const size_t dst = static_cast<size_t>(d_off) * K + idx;
+        if (is_block) {
+            const bool first = idx % K == 0;
+            final_cand_ids[dst] = first ? drafts[idx / K] : 0u;
+            final_q_rows[dst] = first ? 1.0f : 0.0f;
+        } else {
+            const size_t src = base * K + idx;
             final_cand_ids[dst] = raw_cand_ids[src];
             final_q_rows[dst] = raw_q_rows[src];
         }
@@ -97,58 +80,12 @@ __global__ void dflash2_fill_ones_kernel(float* __restrict__ dst, int n) {
     if (i < n) dst[i] = 1.0f;
 }
 
-#if CUDART_VERSION >= 12080
-// Commits anchor (slot 0) and accepted drafts (slots 1..A-1) into paged n-gram history,
-// then optionally searches for a wide-suffix match anchored at the final confirmed token.
-// Grid: (B), Block: (256 if suffix_len > 0 else 64).
-__global__ void dflash2_commit_history_kernel(
-    uint32_t* __restrict__ history,
-    const int32_t* __restrict__ verify_slots,
-    const uint32_t* __restrict__ verify_tokens,
-    const uint32_t* __restrict__ query_starts,
-    const uint32_t* __restrict__ kv_positions,
-    const uint32_t* __restrict__ result_tokens,
-    const uint32_t* __restrict__ accept_counts,
-    const int32_t* __restrict__ block_tables,
-    const uint32_t* __restrict__ block_offsets,
-    uint32_t* __restrict__ next_periods,
-    int block_size,
-    int suffix_len,
-    int window,
-    int wide_drafts
-) {
-    const int s = blockIdx.x;
-    const uint32_t qs = query_starts[s];
-    const uint32_t count = accept_counts[s];
-    if (count == 0u) return;
-    if (threadIdx.x == 0) {
-        history[verify_slots[qs]] = verify_tokens[qs];
-    }
-    for (uint32_t i = threadIdx.x + 1u; i < count; i += blockDim.x) {
-        history[verify_slots[qs + i]] = result_tokens[qs + i - 1u];
-    }
-    if (!suffix_len || !next_periods) return;
-    __syncthreads();
-    const qwen4_ngram::History h{history, block_tables + block_offsets[s], block_size};
-    const uint32_t next_anchor = result_tokens[qs + count - 1u];
-    const uint32_t period = h.match(
-        static_cast<int64_t>(kv_positions[s]) + static_cast<int64_t>(count),
-        next_anchor, suffix_len, window, wide_drafts);
-    if (threadIdx.x == 0) next_periods[s] = period;
-}
-#endif
-
-// ============================================================================
-// Contiguous 16-Byte-Aligned Upload Slab for DFlash2 Speculative Rounds
-// ============================================================================
-
 struct DFlash2UploadLayout {
     size_t off_verify_meta = 0;
     size_t off_seq_slots = 0;
     size_t off_seq_resets = 0;
     size_t off_anchor_tokens = 0;
     size_t off_anchor_kv_positions = 0;
-    size_t off_kv_positions_u32 = 0;
     size_t off_block_offsets = 0;
     size_t off_draft_offsets = 0;
     size_t off_draft_widths = 0;
@@ -178,7 +115,6 @@ struct DFlash2UploadLayout {
         l.off_seq_resets = alloc(B * sizeof(uint8_t));
         l.off_anchor_tokens = alloc(B * sizeof(uint32_t));
         l.off_anchor_kv_positions = alloc(B * sizeof(int32_t));
-        l.off_kv_positions_u32 = alloc(B * sizeof(uint32_t));
         l.off_block_offsets = alloc(B * sizeof(uint32_t));
         l.off_draft_offsets = alloc(B * sizeof(uint32_t));
         l.off_draft_widths = alloc(B * sizeof(uint32_t));
@@ -204,7 +140,7 @@ struct DFlash2UploadView {
     uint8_t* seq_resets = nullptr;
     uint32_t* anchor_tokens = nullptr;
     int32_t* anchor_kv_positions = nullptr;
-    uint32_t* kv_positions_u32 = nullptr;
+    uint32_t* kv_positions = nullptr;
     uint32_t* block_offsets = nullptr;
     uint32_t* draft_offsets = nullptr;
     uint32_t* draft_widths = nullptr;
@@ -226,7 +162,7 @@ struct DFlash2UploadView {
         v.seq_resets = p + l.off_seq_resets;
         v.anchor_tokens = reinterpret_cast<uint32_t*>(p + l.off_anchor_tokens);
         v.anchor_kv_positions = reinterpret_cast<int32_t*>(p + l.off_anchor_kv_positions);
-        v.kv_positions_u32 = reinterpret_cast<uint32_t*>(p + l.off_kv_positions_u32);
+        v.kv_positions = reinterpret_cast<uint32_t*>(v.anchor_kv_positions);
         v.block_offsets = reinterpret_cast<uint32_t*>(p + l.off_block_offsets);
         v.draft_offsets = reinterpret_cast<uint32_t*>(p + l.off_draft_offsets);
         v.draft_widths = reinterpret_cast<uint32_t*>(p + l.off_draft_widths);
@@ -244,10 +180,6 @@ struct DFlash2UploadView {
         return v;
     }
 };
-
-// ============================================================================
-// Full GPU-Resident DFlash2 Speculative Rounds Engine
-// ============================================================================
 
 struct RoundsEngine {
     speculative::MaskedVerify masked_verify;
@@ -422,10 +354,6 @@ struct RoundsEngine {
         draft_rng_steps.erase(seq_id);
     }
 
-    void refresh_gdn_ptrs(const qwen4::Engine& q4, cudaStream_t stream) {
-        qwen4_spec::refresh_gdn_ptrs(q4, h_gdn_rec_ptrs, h_gdn_conv_ptrs, d_gdn_rec_ptrs, d_gdn_conv_ptrs, stream);
-    }
-
     void ensure_onehot_ones(int count, cudaStream_t stream) {
         if (count <= 0) return;
         if (d_onehot_q_ones.ptr && count <= onehot_q_ones_cap) return;
@@ -450,7 +378,8 @@ struct RoundsEngine {
         const size_t ngdn = static_cast<size_t>(q4.num_gdn_layers);
 
 #if CUDART_VERSION >= 12080
-        wide_suffix = wide_suffix && ngram_size > 0 &&
+        // AUTO encodes a suffix request by width, so it must exceed the native block's capacity.
+        wide_suffix = wide_suffix && S < WIDE_DRAFTS && ngram_size > 0 &&
             dflash2.cfg.sliding_window >= static_cast<int>(WIDE_VERIFY_ROWS) &&
             q4.model_cfg.max_seq_len >= WIDE_VERIFY_ROWS &&
             st.total_kv_slots >= static_cast<int64_t>(WIDE_VERIFY_ROWS);
@@ -493,7 +422,6 @@ struct RoundsEngine {
         check_cuda(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming | cudaEventBlockingSync),
                    "create dflash2 copied event");
 
-        refresh_gdn_ptrs(q4, st.stream);
         progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
 
 #if CUDART_VERSION >= 12080
@@ -503,23 +431,42 @@ struct RoundsEngine {
         const char* disable_env = std::getenv("PERFUSE_DISABLE_DFLASH2_GRAPH");
         disable_graph = (disable_env && disable_env[0] != '\0' && disable_env[0] != '0');
 
+        refresh_graphs(st, q4, dflash2);
+        check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 dflash2 rounds");
+        initialized = true;
+    }
+
+    template <typename State>
+    void refresh_graphs(const State& st, const qwen4::Engine& q4, const DFlash2Engine& dflash2) {
+        const void* embed = st.embed_tokens_scales.ptr ? st.embed_tokens_q.ptr : st.embed_tokens.ptr;
+#if CUDART_VERSION >= 12080
+        const void* history = st.token_history.ptr;
+#else
+        const void* history = nullptr;
+#endif
+        if (captured_q4_gen == q4.graph_gen && captured_dflash2_gen == dflash2.buf_gen &&
+            captured_penalty_gen == st.penalty_state.buf_gen && captured_sample_ws_gen == st.sample_ws_gen &&
+            captured_ws_gen == ws_buf_gen && captured_logits_ptr == st.logits_buf.ptr &&
+            captured_embed_ptr == embed && captured_embed_scales_ptr == st.embed_tokens_scales.ptr &&
+            captured_aux_ptr == q4.dflash_aux_hidden.ptr && captured_ple_conv_ptr == q4.ple_normed_conv.ptr &&
+            captured_history_ptr == history) return;
+
+        invalidate_graphs();
+        if (captured_q4_gen != q4.graph_gen) {
+            qwen4_spec::refresh_gdn_ptrs(q4, h_gdn_rec_ptrs, h_gdn_conv_ptrs,
+                                         d_gdn_rec_ptrs, d_gdn_conv_ptrs, st.stream);
+        }
         captured_q4_gen = q4.graph_gen;
         captured_dflash2_gen = dflash2.buf_gen;
         captured_penalty_gen = st.penalty_state.buf_gen;
         captured_sample_ws_gen = st.sample_ws_gen;
         captured_ws_gen = ws_buf_gen;
         captured_logits_ptr = st.logits_buf.ptr;
-        captured_embed_ptr = st.embed_tokens_scales.ptr ? st.embed_tokens_q.ptr : st.embed_tokens.ptr;
+        captured_embed_ptr = embed;
         captured_embed_scales_ptr = st.embed_tokens_scales.ptr;
         captured_aux_ptr = q4.dflash_aux_hidden.ptr;
         captured_ple_conv_ptr = q4.ple_normed_conv.ptr;
-#if CUDART_VERSION >= 12080
-        captured_history_ptr = st.token_history.ptr;
-#else
-        captured_history_ptr = nullptr;
-#endif
-        check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 dflash2 rounds");
-        initialized = true;
+        captured_history_ptr = history;
     }
 
     template <typename State>
@@ -579,13 +526,13 @@ struct RoundsEngine {
         State& st,
         qwen4::Engine& q4,
         DFlash2Engine& dflash2,
-        const uint32_t* prev_tokens_dev,
+        [[maybe_unused]] const uint32_t* prev_tokens_dev,
         const uint32_t* query_starts_ptr,
         const uint32_t* context_lens_ptr,
         const uint64_t* seq_ids_ptr,
         size_t num_seqs,
-        const StepMetadata& target,
-        const uint8_t* skip_mask_dev
+        [[maybe_unused]] const StepMetadata& target,
+        [[maybe_unused]] const uint8_t* skip_mask_dev
     ) {
         dflash2.ensure_pool_capacity(q4.pool_capacity, st.stream);
 
@@ -755,60 +702,12 @@ struct RoundsEngine {
             ws_moved |= d_ple_packed.ensure(ple_bytes);
         }
         if (ws_moved) ++ws_buf_gen;
-
-        const void* cur_hist_ptr =
-#if CUDART_VERSION >= 12080
-            st.token_history.ptr;
-#else
-            nullptr;
-#endif
-        const void* cur_embed_ptr = st.embed_tokens_scales.ptr ? st.embed_tokens_q.ptr : st.embed_tokens.ptr;
-        const void* cur_embed_scales_ptr = st.embed_tokens_scales.ptr;
-        if (captured_q4_gen != q4.graph_gen ||
-            captured_dflash2_gen != dflash2.buf_gen ||
-            captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen ||
-            captured_ws_gen != ws_buf_gen ||
-            captured_logits_ptr != st.logits_buf.ptr ||
-            captured_embed_ptr != cur_embed_ptr ||
-            captured_embed_scales_ptr != cur_embed_scales_ptr ||
-            captured_aux_ptr != q4.dflash_aux_hidden.ptr ||
-            captured_ple_conv_ptr != q4.ple_normed_conv.ptr ||
-            captured_history_ptr != cur_hist_ptr) {
-            invalidate_graphs();
-            if (captured_q4_gen != q4.graph_gen) {
-                refresh_gdn_ptrs(q4, st.stream);
-            }
-            captured_q4_gen = q4.graph_gen;
-            captured_dflash2_gen = dflash2.buf_gen;
-            captured_penalty_gen = st.penalty_state.buf_gen;
-            captured_sample_ws_gen = st.sample_ws_gen;
-            captured_ws_gen = ws_buf_gen;
-            captured_logits_ptr = st.logits_buf.ptr;
-            captured_embed_ptr = cur_embed_ptr;
-            captured_embed_scales_ptr = cur_embed_scales_ptr;
-            captured_aux_ptr = q4.dflash_aux_hidden.ptr;
-            captured_ple_conv_ptr = q4.ple_normed_conv.ptr;
-            captured_history_ptr = cur_hist_ptr;
-        }
+        refresh_graphs(st, q4, dflash2);
 
         // Assign independent Philox RNG streams after all buffer allocations succeed so OOM
         // cannot mutate RNG step maps before GPU submission begins.
-        for (size_t s = 0; s < B; ++s) {
-            auto& info = infos[s];
-            if (info.stochastic) {
-                info.rng_seed = info.raw_sampling.seed
-                    ? static_cast<uint64_t>(info.raw_sampling.seed)
-                    : st.random_seed;
-                if (info.raw_sampling.seed != 0) {
-                    info.rng_step_base = st.sample_steps[info.seq_id];
-                    info.draft_rng_step_base = draft_rng_steps[info.seq_id]++;
-                } else {
-                    info.rng_step_base = st.unseeded_step;
-                    st.unseeded_step += (info.drafts + 1u);
-                    info.draft_rng_step_base = unseeded_draft_step++;
-                }
-            }
+        for (auto& info : infos) {
+            qwen4_spec::reserve_round_rng(st, info, draft_rng_steps, unseeded_draft_step, 1);
         }
 
         // Populate contiguous pinned upload slab.
@@ -825,57 +724,16 @@ struct RoundsEngine {
 
         for (size_t s = 0; s < B; ++s) {
             const auto& info = infos[s];
-            const int32_t* bt = block_tables_ptr + info.block_offset;
-            const uint32_t qs = info.query_start;
-            const uint32_t d_off = info.draft_offset;
-            const uint32_t W = info.drafts;
-
-            h_uv.seq_slots[s] = info.seq_slot;
-            h_uv.seq_resets[s] = 0u;
+            qwen4_spec::stage_verify_sequence(h_uv, hv, s, info, block_tables_ptr, bt_stride, st.block_size);
             h_uv.anchor_tokens[s] = info.anchor;
-            h_uv.anchor_kv_positions[s] = static_cast<int32_t>(info.kv_position);
-            h_uv.kv_positions_u32[s] = info.kv_position;
-            h_uv.block_offsets[s] = static_cast<uint32_t>(s * bt_stride);
-            h_uv.draft_offsets[s] = d_off;
-            h_uv.draft_widths[s] = W;
-            h_uv.proposer_kinds[s] = static_cast<uint8_t>(info.proposer_kind);
-            h_uv.ext_offsets[s] = info.proposal_offset;
-
-            const GpuSamplingParams sp = info.stochastic
-                ? GpuSamplingParams{info.rng_seed, info.rng_step_base,
-                                    info.raw_sampling.temperature, info.raw_sampling.top_p,
-                                    info.raw_sampling.top_k,
-                                    info.raw_sampling.presence_penalty,
-                                    info.raw_sampling.frequency_penalty,
-                                    info.raw_sampling.repetition_penalty}
-                : GpuSamplingParams{0ULL, 0ULL, 0.0f, 1.0f, 0u,
-                                    info.raw_sampling.presence_penalty,
-                                    info.raw_sampling.frequency_penalty,
-                                    info.raw_sampling.repetition_penalty};
-            h_uv.verify_seq_params[s] = sp;
+            h_uv.verify_seq_params[s] = qwen4_spec::verify_sampling(info);
             h_uv.draft_temps[s] = info.stochastic ? info.raw_sampling.temperature : 0.0f;
             h_uv.draft_greedy[s] = info.stochastic ? 0u : 1u;
             h_uv.draft_seeds[s] = info.stochastic ? (info.rng_seed ^ DRAFT_SEED_SALT) : 0ULL;
-            h_uv.draft_steps[s] = info.stochastic ? info.draft_rng_step_base : 0ULL;
-
-            hv.starts[s] = qs;
-            hv.contexts[s] = info.kv_position + W + 1u;
-            std::memcpy(hv.tables + s * bt_stride, bt, info.block_count * sizeof(int32_t));
-
-            for (uint32_t i = 0; i <= W; ++i) {
-                const uint32_t r = qs + i;
-                const uint32_t kv_pos = info.kv_position + i;
-                const uint32_t rope_pos = info.rope_position + i;
-                const int32_t phys_slot = bt[kv_pos / st.block_size] * static_cast<int32_t>(st.block_size) +
-                                          static_cast<int32_t>(kv_pos % st.block_size);
-                hv.tokens[r] = (i == 0u) ? info.anchor : static_cast<uint32_t>(~static_cast<int32_t>(d_off + i - 1u));
-                hv.positions[r] = rope_pos;
-                hv.slots[r] = phys_slot;
-            }
+            h_uv.draft_steps[s] = info.draft_rng_step_base;
         }
         hv.starts[B] = total_rows;
 
-        // Single contiguous H2D upload for ALL round metadata.
         if (trace && ev_started) {
             check_cuda(cudaEventRecord(ev_started, st.stream), "record dflash2 round start");
         }
@@ -884,7 +742,6 @@ struct RoundsEngine {
 
         StepMetadata dv(d_uv.verify_meta, total_rows, 0, B);
 
-        // --- Stage 1 Closure: Draft Proposal ---
         auto launch_draft_stage = [&] {
             if (wide) {
 #if CUDART_VERSION >= 12080
@@ -894,7 +751,7 @@ struct RoundsEngine {
                     dv.tables,
                     dv.slots,
                     dv.tokens,
-                    d_uv.kv_positions_u32,
+                    d_uv.kv_positions,
                     d_final_drafts.as<uint32_t>(),
                     static_cast<int>(st.block_size),
                     static_cast<int>(WIDE_DRAFTS),
@@ -918,7 +775,6 @@ struct RoundsEngine {
                 uint32_t* dst_drafts = direct_pack ? d_final_drafts.as<uint32_t>() : d_raw_drafts.as<uint32_t>();
                 float* dst_qrows = direct_pack ? d_final_q_rows.as<float>() : d_raw_q_rows.as<float>();
 
-                // Chunk by dflash2.cfg.max_batch so arbitrary concurrency B > max_batch works seamlessly.
                 for (int b0 = 0; b0 < static_cast<int>(B); b0 += max_b) {
                     const int cb = std::min(max_b, static_cast<int>(B) - b0);
                     if (st.embed_tokens_scales.ptr) {
@@ -986,7 +842,6 @@ struct RoundsEngine {
             }
         };
 
-        // --- Stage 3-5 Closure: Target Verify + Sparse Lossless Verify + Exact Commit ---
         vc.draft_tokens = d_final_drafts.as<uint32_t>();
         vc.ple_packed = q4.has_ple ? d_ple_packed.as<uint16_t>() : nullptr;
         vc.ple_ready_event = ev_ple_ready;
@@ -1004,20 +859,25 @@ struct RoundsEngine {
                 ? d_onehot_q_ones.as<float>()
                 : d_final_q_rows.as<float>();
 
-            if (uniform_widths) {
-                SparseVerifyWorkspaceView sv_ws{d_sv_row_states.as<SparseVerifyRowState>(), sv_row_states_cap};
+            const int verify_batch = uniform_widths ? static_cast<int>(B) : 1;
+            for (size_t s = 0; s < B; s += verify_batch) {
+                const uint32_t qs = infos[s].query_start;
+                const uint32_t d_off = infos[s].draft_offset;
+                const int width = static_cast<int>(infos[s].drafts);
+                SparseVerifyWorkspaceView sv_ws{
+                    d_sv_row_states.as<SparseVerifyRowState>() + qs, verify_batch * (width + 1)};
                 check_cuda(launch_sparse_draft_verify<__half>(
                     st.stream,
-                    st.logits_buf.template as<__half>(),
-                    d_uv.verify_seq_params,
-                    d_final_drafts.as<uint32_t>(),
-                    cand_ids_ptr,
-                    q_rows_ptr,
-                    d_out_tokens.as<uint32_t>(),
-                    d_out_counts.as<uint32_t>(),
+                    st.logits_buf.template as<__half>() + static_cast<size_t>(qs) * V,
+                    d_uv.verify_seq_params + s,
+                    d_final_drafts.as<uint32_t>() + d_off,
+                    cand_ids_ptr + static_cast<size_t>(d_off) * K_eff,
+                    q_rows_ptr + static_cast<size_t>(d_off) * K_eff,
+                    d_out_tokens.as<uint32_t>() + qs,
+                    d_out_counts.as<uint32_t>() + s,
                     nullptr,
-                    static_cast<int>(B),
-                    static_cast<int>(W_uniform),
+                    verify_batch,
+                    width,
                     K_eff,
                     V,
                     use_block_verification,
@@ -1025,50 +885,19 @@ struct RoundsEngine {
                     &p_ws,
                     st.penalty_state.gen_counts.template as<uint32_t>(),
                     st.penalty_state.prompt_seen.template as<uint32_t>(),
-                    d_uv.seq_slots,
+                    d_uv.seq_slots + s,
                     st.penalty_state.mask_words,
-                    d_uv.anchor_tokens,
+                    d_uv.anchor_tokens + s,
                     stop_eos), "launch_sparse_draft_verify(dflash2)");
-            } else {
-                for (size_t s = 0; s < B; ++s) {
-                    const uint32_t qs = infos[s].query_start;
-                    const uint32_t d_off = infos[s].draft_offset;
-                    const int Ws = static_cast<int>(infos[s].drafts);
-                    SparseVerifyWorkspaceView sv_sub{d_sv_row_states.as<SparseVerifyRowState>() + qs, Ws + 1};
-                    check_cuda(launch_sparse_draft_verify<__half>(
-                        st.stream,
-                        st.logits_buf.template as<__half>() + static_cast<size_t>(qs) * static_cast<size_t>(V),
-                        d_uv.verify_seq_params + s,
-                        d_final_drafts.as<uint32_t>() + d_off,
-                        cand_ids_ptr + static_cast<size_t>(d_off) * static_cast<size_t>(K_eff),
-                        q_rows_ptr + static_cast<size_t>(d_off) * static_cast<size_t>(K_eff),
-                        d_out_tokens.as<uint32_t>() + qs,
-                        d_out_counts.as<uint32_t>() + s,
-                        nullptr,
-                        1,
-                        Ws,
-                        K_eff,
-                        V,
-                        use_block_verification,
-                        &sv_sub,
-                        &p_ws,
-                        st.penalty_state.gen_counts.template as<uint32_t>(),
-                        st.penalty_state.prompt_seen.template as<uint32_t>(),
-                        d_uv.seq_slots + s,
-                        st.penalty_state.mask_words,
-                        d_uv.anchor_tokens + s,
-                        stop_eos), "launch_sparse_draft_verify(dflash2 ragged)");
-                }
             }
 
 #if CUDART_VERSION >= 12080
             if (wide_suffix && st.token_history.ptr) {
-                dflash2_commit_history_kernel<<<static_cast<uint32_t>(B), 256, 0, st.stream>>>(
+                qwen4_ngram::commit_batch_kernel<true><<<static_cast<uint32_t>(B), 256, 0, st.stream>>>(
                     st.token_history.template as<uint32_t>(),
                     dv.slots,
-                    dv.tokens,
                     dv.starts,
-                    d_uv.kv_positions_u32,
+                    d_uv.kv_positions,
                     d_out_tokens.as<uint32_t>(),
                     d_out_counts.as<uint32_t>(),
                     dv.tables,
@@ -1077,8 +906,8 @@ struct RoundsEngine {
                     static_cast<int>(st.block_size),
                     ngram_size,
                     ngram_window,
-                    static_cast<int>(WIDE_DRAFTS));
-                check_cuda(cudaGetLastError(), "dflash2_commit_history_kernel");
+                    static_cast<int>(WIDE_DRAFTS), dv.tokens);
+                check_cuda(cudaGetLastError(), "qwen4_ngram::commit_batch_kernel(dflash2)");
             }
 #endif
 
@@ -1087,36 +916,15 @@ struct RoundsEngine {
                 d_gdn_rec_ptrs.as<float* const>(), d_gdn_conv_ptrs.as<__half* const>(),
                 dv.starts, d_uv.seq_slots, d_out_counts.as<uint32_t>(), B);
 
-            // Commit ONLY accepted rows [0..A-1] into DFlash2 Ring KV (chunked if B > max_ctx_b).
-            const int num_taps = dflash2.cfg.num_context_features;
-            if (uniform_widths) {
-                const int stride = static_cast<int>(W_uniform + 1u);
-                const int max_ctx_b = std::min(max_b, std::max(1, dflash2.ctx_chunk_rows / stride));
-                for (int b0 = 0; b0 < static_cast<int>(B); b0 += max_ctx_b) {
-                    const int cb = std::min(max_ctx_b, static_cast<int>(B) - b0);
-                    const __nv_bfloat16* aux_ptr = q4.dflash_aux_hidden.as<__nv_bfloat16>() +
-                        static_cast<size_t>(b0) * static_cast<size_t>(stride) *
-                        static_cast<size_t>(num_taps) * static_cast<size_t>(H);
-                    dflash2.materialize_ctx_kv_verify_batch(
-                        st.lt_handle, st.stream, aux_ptr, cb,
-                        d_uv.seq_slots + b0,
-                        d_uv.anchor_kv_positions + b0,
-                        d_out_counts.as<uint32_t>() + b0,
-                        stride);
-                }
-            } else {
-                for (size_t s = 0; s < B; ++s) {
-                    const int stride_s = static_cast<int>(infos[s].drafts + 1u);
-                    const __nv_bfloat16* aux_ptr = q4.dflash_aux_hidden.as<__nv_bfloat16>() +
-                        static_cast<size_t>(infos[s].query_start) *
-                        static_cast<size_t>(num_taps) * static_cast<size_t>(H);
-                    dflash2.materialize_ctx_kv_verify_batch(
-                        st.lt_handle, st.stream, aux_ptr, 1,
-                        d_uv.seq_slots + s,
-                        d_uv.anchor_kv_positions + s,
-                        d_out_counts.as<uint32_t>() + s,
-                        stride_s);
-                }
+            const int max_ctx_b = uniform_widths
+                ? std::min(max_b, std::max(1, dflash2.ctx_chunk_rows / static_cast<int>(W_uniform + 1))) : 1;
+            const size_t aux_width = static_cast<size_t>(dflash2.cfg.num_context_features) * H;
+            for (size_t s = 0; s < B; s += max_ctx_b) {
+                const int cb = std::min(max_ctx_b, static_cast<int>(B - s));
+                const auto* aux = q4.dflash_aux_hidden.as<__nv_bfloat16>() + infos[s].query_start * aux_width;
+                dflash2.materialize_ctx_kv_verify_batch(
+                    st.lt_handle, st.stream, aux, cb, d_uv.seq_slots + s, d_uv.anchor_kv_positions + s,
+                    d_out_counts.as<uint32_t>() + s, static_cast<int>(infos[s].drafts + 1));
             }
         };
 
@@ -1152,7 +960,6 @@ struct RoundsEngine {
             }
         }
 
-        // --- Execute Stage 1: Draft ---
         auto warm = [&] { warm_cublas_plans(st, q4, dflash2, static_cast<int>(B), static_cast<int>(W_uniform), wide); };
         const bool draft_captured = g_entry &&
             round_graphs.prepare(g_entry, g_entry->draft, st.stream, warm, launch_draft_stage);
@@ -1169,7 +976,6 @@ struct RoundsEngine {
                                 total_drafts, total_rows, V);
         }
 
-        // --- Execute Stage 2: Async PLE Host Gather (overlapped on q4.ple_stream) ---
         if (q4.has_ple) {
             qwen4_spec::stage_batch_ple_async(
                 q4, ple_work, infos, d_final_drafts.ptr, total_drafts,
@@ -1177,7 +983,6 @@ struct RoundsEngine {
                 ev_draft_done, ev_ple_ready);
         }
 
-        // --- Execute Stage 3-5: Target Verify + Sparse Verifier + Exact Commit ---
         const bool verify_captured = g_entry &&
             round_graphs.prepare(g_entry, g_entry->verify, st.stream, warm, [&] { launch_verify_stage(true); });
         if (g_entry) {
@@ -1203,7 +1008,6 @@ struct RoundsEngine {
         if (q4.export_layer_mask != 0) q4.exported_layer_hidden_rows = static_cast<int>(total_rows);
         st.last_count = 0;
 
-        // --- Async D2H Download ---
         auto download = [=, &st] {
             check_cuda(cudaEventRecord(ev_computed, st.stream), "record dflash2 round computed");
             check_cuda(cudaStreamWaitEvent(st.copy_stream, ev_computed, 0), "copy_stream wait dflash2 round");
@@ -1306,38 +1110,7 @@ struct RoundsEngine {
         const uint32_t* h_cnts = h_out_counts.as<uint32_t>();
         const uint32_t* h_pers = wide_suffix ? h_next_periods.as<uint32_t>() : nullptr;
 
-        for (size_t s = 0; s < B; ++s) {
-            const uint32_t A = h_cnts[s];
-            if (A == 0 || A > metas[s].drafts + 1u) {
-                invalidate_all();
-                throw std::runtime_error("DFlash2 speculative round returned invalid accept count");
-            }
-        }
-
-        for (size_t s = 0; s < B; ++s) {
-            const auto& m = metas[s];
-            const uint32_t A = h_cnts[s];
-            const uint32_t* seq_toks = h_toks + m.query_start;
-            const uint32_t period = h_pers ? h_pers[s] : 0u;
-
-            if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
-                static_cast<size_t>(m.seq_slot) < progress.size() &&
-                progress[m.seq_slot].length == m.kv_position) {
-                qwen4_spec::advance_ple_host_history(q4, m.seq_slot, m.anchor, seq_toks, A);
-                const uint32_t next_len = m.kv_position + A;
-                progress[m.seq_slot] = {next_len, seq_toks[A - 1u], period};
-                q4.set_committed_len(m.seq_id, next_len);
-            }
-            // Advance seeded target RNG step even if the sequence was preempted while pending
-            // (preempt_seq preserves the sample_steps entry; release_seq erases it).
-            if (m.seeded_stochastic()) {
-                auto step_it = st.sample_steps.find(m.seq_id);
-                if (step_it != st.sample_steps.end() && step_it->second < m.rng_step_base + A) {
-                    step_it->second = m.rng_step_base + A;
-                }
-            }
-        }
-
+        qwen4_spec::commit_batch(st, q4, progress, metas, h_toks, h_cnts, h_pers, invalidate_all);
         qwen4_spec::copy_round_outputs(
             metas, h_toks, h_cnts, h_pers, out_tokens, out_counts, out_suffix_ready, out_suffix_ready_len);
 

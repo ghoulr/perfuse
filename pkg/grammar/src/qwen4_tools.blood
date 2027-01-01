@@ -180,7 +180,7 @@ priv fn resolve_param_ref(
             let scan = cur
             while scan.next_field()? is .Some(f) {
                 let k = f.key_str()?
-                if is_unsupported_xml_keyword(k) || k == "$$dynamicRef" {
+                if is_unsupported_xml_keyword(k) {
                     fail Error.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k' in tool parameter" }
                 }
                 if k == "type" || k == "const" || k == "enum" || k == "anyOf" || k == "oneOf" || k == "allOf"
@@ -217,13 +217,6 @@ priv fn validate_raw_xml_string_literal(val: str, overall_nullable: bool) fails 
     }
 }
 
-priv fn build_raw_null_rule(mut b: Builder) -> u32 {
-    let (rid, rs, re) = b.new_rule()
-    let end = b.add_literal_str(rs, "null")
-    b.add_eps(end, re)
-    rid
-}
-
 /// Recursively compiles a Qwen4 XML raw-text string (or nullable string) parameter rule.
 /// Shares keyword validation, `allOf`/`anyOf`/`oneOf` helpers, and length-bound checks
 /// with `json_schema.blood`, while rejecting literals that cannot round-trip losslessly.
@@ -254,12 +247,11 @@ priv fn compile_qwen4_raw_string_cursor(
         if allow_s && allow_n {
             let (rid, rs, re) = b.new_rule()
             b.add_call(rs, xml_str_rule, re)
-            let nl_end = b.add_literal_str(rs, "null")
-            b.add_eps(nl_end, re)
+            b.add_call(rs, compiler.prims.json_null, re)
             return rid
         }
         if allow_s { return xml_str_rule }
-        if allow_n { return build_raw_null_rule(mut b) }
+        if allow_n { return compiler.prims.json_null }
         fail Error.InvalidSchema { msg: "unsatisfiable tool parameter schema: empty type intersection" }
     }
     if !(kind is .Object) {
@@ -282,7 +274,7 @@ priv fn compile_qwen4_raw_string_cursor(
     let scan = cur
     while scan.next_field()? is .Some(f) {
         let k = f.key_str()?
-        if is_unsupported_xml_keyword(k) || k == "$$dynamicRef" {
+        if is_unsupported_xml_keyword(k) {
             fail Error.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k' in tool parameter" }
         }
         if k == "$$ref" { has_ref = true }
@@ -302,10 +294,7 @@ priv fn compile_qwen4_raw_string_cursor(
 
     let active_types = outer_types
     if has_type {
-        let .Some(tc) = cur.get_field("type")? else {
-            fail Error.InvalidSchema { msg: "missing 'type' in tool parameter" }
-        }
-        active_types = active_types & parse_type_field_mask(tc)?
+        active_types = active_types & parse_type_field_mask(cur.field("type")?)?
         if active_types == 0u8 {
             fail Error.InvalidSchema { msg: "unsatisfiable tool parameter schema: empty 'type' intersection" }
         }
@@ -318,9 +307,7 @@ priv fn compile_qwen4_raw_string_cursor(
                 msg: "combining '$$ref' with sibling constraint keywords in tool parameter is not supported",
             }
         }
-        let .Some(rc) = cur.get_field("$$ref")? else {
-            fail Error.InvalidSchema { msg: "missing '$$ref' in tool parameter" }
-        }
+        let rc = cur.field("$$ref")?
         if !(rc.kind()? is .Str) {
             fail Error.InvalidSchema { msg: "'$$ref' in tool parameter must be a string" }
         }
@@ -351,23 +338,16 @@ priv fn compile_qwen4_raw_string_cursor(
         let allow_s = (active_types & TYPE_STRING) != 0u8
         let allow_n = (active_types & TYPE_NULL) != 0u8
         if has_const {
-            let .Some(cc) = cur.get_field("const")? else {
-                fail Error.InvalidSchema { msg: "missing 'const'" }
-            }
-            if has_enum {
-                let .Some(ec) = cur.get_field("enum")? else {
-                    fail Error.InvalidSchema { msg: "missing 'enum'" }
-                }
-                if !enum_contains(ec, cc)? {
-                    fail Error.InvalidSchema { msg: "unsatisfiable tool parameter: 'const' not in 'enum'" }
-                }
+            let cc = cur.field("const")?
+            if has_enum && !enum_contains(cur.field("enum")?, cc)? {
+                fail Error.InvalidSchema { msg: "unsatisfiable tool parameter: 'const' not in 'enum'" }
             }
             let ck = cc.kind()?
             if ck is .Null {
                 if !allow_n {
                     fail Error.InvalidSchema { msg: "unsatisfiable string parameter: 'const' is null" }
                 }
-                return build_raw_null_rule(mut b)
+                return compiler.prims.json_null
             }
             if ck is .Str {
                 if !allow_s {
@@ -383,9 +363,7 @@ priv fn compile_qwen4_raw_string_cursor(
             fail Error.InvalidSchema { msg: "unsatisfiable tool parameter: 'const' does not match string/null" }
         }
 
-        let .Some(ec) = cur.get_field("enum")? else {
-            fail Error.InvalidSchema { msg: "missing 'enum'" }
-        }
+        let ec = cur.field("enum")?
         if !(ec.kind()? is .Array) {
             fail Error.InvalidSchema { msg: "parameter 'enum' must be an array" }
         }
@@ -467,7 +445,7 @@ priv fn compile_qwen4_raw_string_cursor(
         fail Error.InvalidSchema { msg: "unsatisfiable string/null tool parameter" }
     }
     if !allow_s {
-        return build_raw_null_rule(mut b)
+        return compiler.prims.json_null
     }
 
     if has_pattern && (has_min || has_max) {
@@ -478,17 +456,15 @@ priv fn compile_qwen4_raw_string_cursor(
 
     let body_rule = xml_str_rule
     if has_pattern {
-        let .Some(pc) = cur.get_field("pattern")? else {
-            fail Error.InvalidSchema { msg: "missing 'pattern'" }
-        }
+        let pc = cur.field("pattern")?
         if !(pc.kind()? is .Str) {
             fail Error.InvalidSchema { msg: "parameter 'pattern' must be a string" }
         }
-        body_rule = compile_xml_string_pattern(mut b, compiler.prims, xml_non_nl_char, pc.as_str()?)?
+        body_rule = compile_string_pattern(mut b, compiler.prims, pc.as_str()?, .Some(xml_non_nl_char))?
     } else if has_min || has_max {
         let (min_len, max_len_opt) = parse_string_length_bounds(cur)?
         if max_len_opt is .Some(mx) && mx < min_len {
-            if allow_n { return build_raw_null_rule(mut b) }
+            if allow_n { return compiler.prims.json_null }
             fail Error.InvalidSchema { msg: "'maxLength' is less than 'minLength'" }
         }
         if b.node_count() + 2u64 + (max_len_opt ?? min_len) > MAX_GRAMMAR_NODES {
@@ -523,8 +499,7 @@ priv fn compile_qwen4_raw_string_cursor(
     if allow_n {
         let (rid, rs, re) = b.new_rule()
         b.add_call(rs, body_rule, re)
-        let nl_end = b.add_literal_str(rs, "null")
-        b.add_eps(nl_end, re)
+        b.add_call(rs, compiler.prims.json_null, re)
         return rid
     }
     body_rule

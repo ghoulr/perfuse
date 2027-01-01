@@ -10,15 +10,6 @@ priv struct LoraAdapterConfig {
     scale: f32
 }
 
-priv fn read_lora_json(path: str) -> str needs { std.sys.Fs } fails { EngineError } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read $path" }
-        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid UTF-8 in $path" }
-    }
-}
-
 priv fn parse_lora_rank(cur: std.json.Cursor, path: str) -> u32 fails { std.json.Bad, EngineError } {
     let raw = cur.raw()?
     if raw.is_empty() {
@@ -239,7 +230,7 @@ pub fn validate_lora_modules(modules: [LoraModule]) fails { EngineError } {
 
 priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str, vision: bool) needs { WeightLoader, std.sys.Fs } fails { EngineError } {
     let config_path = std.path.join(dir, "adapter_config.json")
-    let cfg = parse_adapter_config(read_lora_json(config_path)?, config_path)?
+    let cfg = parse_adapter_config(read_json(config_path)?, config_path)?
 
     let weights_path = std.path.join(dir, "adapter_model.safetensors")
     let file = SafetensorsFile.open(weights_path)?

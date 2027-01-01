@@ -21,7 +21,6 @@ namespace qwen4 {
 namespace amd_wmma {
 
 using F16x16  = _Float16 __attribute__((ext_vector_type(16)));
-using BF16x16 = short    __attribute__((ext_vector_type(16)));
 using F32x8   = float    __attribute__((ext_vector_type(8)));
 
 // Load 16 contiguous K elements from two 16-byte-aligned pointers (lo = k[0..7], hi = k[8..15]).
@@ -35,30 +34,10 @@ __device__ __forceinline__ F16x16 load_f16(const void* lo, const void* hi) {
     return frag;
 }
 
-__device__ __forceinline__ BF16x16 load_bf16(const void* lo, const void* hi) {
-    const uint4 v0 = *reinterpret_cast<const uint4*>(lo);
-    const uint4 v1 = *reinterpret_cast<const uint4*>(hi);
-    uint4 raw[2] = {v0, v1};
-    BF16x16 frag;
-    __builtin_memcpy(&frag, raw, sizeof(frag));
-    return frag;
-}
-
 // Convenience load when k[0..15] is contiguous and 16-byte aligned (32 bytes total).
 __device__ __forceinline__ F16x16 load_f16_32b(const void* ptr) {
     const auto* p = reinterpret_cast<const uint4*>(ptr);
-    uint4 raw[2] = {p[0], p[1]};
-    F16x16 frag;
-    __builtin_memcpy(&frag, raw, sizeof(frag));
-    return frag;
-}
-
-__device__ __forceinline__ BF16x16 load_bf16_32b(const void* ptr) {
-    const auto* p = reinterpret_cast<const uint4*>(ptr);
-    uint4 raw[2] = {p[0], p[1]};
-    BF16x16 frag;
-    __builtin_memcpy(&frag, raw, sizeof(frag));
-    return frag;
+    return load_f16(p, p + 1);
 }
 
 // Pack two adjacent CUDA m16n8k16 B-fragments (cols 0..7 in b0/b1, cols 8..15 in b2/b3)
@@ -86,36 +65,10 @@ __device__ __forceinline__ F16x16 pack_mul1_b16(
     return frag;
 }
 
-// Pack a single CUDA m16n8k16 B-fragment (cols 0..7 in b0/b1; cols 8..15 zeroed).
-__device__ __forceinline__ F16x16 pack_mul1_b8(
-    uint32_t b0, uint32_t b1, int lane
-) {
-    const int r16 = lane & 15;
-    const int base = (r16 & 7) << 2;
-    uint32_t w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const int src = base + t;
-        const uint32_t lo = __shfl(b0, src, 32);
-        const uint32_t hi = __shfl(b1, src, 32);
-        if (r16 < 8) {
-            w[t]     = lo;
-            w[t + 4] = hi;
-        }
-    }
-    F16x16 frag;
-    __builtin_memcpy(&frag, w, sizeof(frag));
-    return frag;
-}
-
 // Direct hardware WMMA(A, B, acc) — fastest path (zero extra VGPRs / v_add_f32).
 // Use for self-contained kernels and once decode+verify share native WMMA.
 __device__ __forceinline__ F32x8 mma_fused(F16x16 a, F16x16 b, F32x8 acc) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
-}
-
-__device__ __forceinline__ F32x8 mma_fused(BF16x16 a, BF16x16 b, F32x8 acc) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
 }
 
 // Exact WMMA(A, B, 0) + separate FP32 accumulation to match the existing ROCm
@@ -124,18 +77,6 @@ __device__ __forceinline__ F32x8 mma_fused(BF16x16 a, BF16x16 b, F32x8 acc) {
 __device__ __forceinline__ F32x8 mma_exact(F16x16 a, F16x16 b, F32x8 acc) {
     const F32x8 zero_c = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const F32x8 prod = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, zero_c);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float pi = prod[i];
-        asm volatile("" : "+v"(pi));
-        acc[i] = __fadd_rn(acc[i], pi);
-    }
-    return acc;
-}
-
-__device__ __forceinline__ F32x8 mma_exact(BF16x16 a, BF16x16 b, F32x8 acc) {
-    const F32x8 zero_c = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    const F32x8 prod = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, zero_c);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float pi = prod[i];

@@ -410,20 +410,12 @@ priv fn emit_text_delta(mut f: FlightState, is_reasoning: bool, delta: str, mut 
         let model_id = f.model
         let created = f.created
         let include_usage = f.include_usage
-        if is_reasoning {
+        if is_reasoning || f.is_chat {
             let include_role = !f.sent_role
             f.sent_role = true
             write_sse_frame(mut out, { mut w =>
                 write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
-                w.field_str("reasoning_content", delta)
-                write_chat_chunk_close(mut w, .None, include_usage)
-            })
-        } else if f.is_chat {
-            let include_role = !f.sent_role
-            f.sent_role = true
-            write_sse_frame(mut out, { mut w =>
-                write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
-                w.field_str("content", delta)
+                w.field_str(if is_reasoning { "reasoning_content" } else { "content" }, delta)
                 write_chat_chunk_close(mut w, .None, include_usage)
             })
         } else {
@@ -1139,14 +1131,8 @@ priv fn prepare_chat_request(
     } else {
         .None
     }
-    let encoded: tokenizer.EncodedChat = try {
-        encode_chat_releasing_tools(mut chat_req, active_tools)?
-    } catch {
-        err => {
-            close_opt_matcher(move matcher)
-            fail err
-        }
-    }
+    errdefer close_opt_matcher(move matcher)
+    let encoded = encode_chat_releasing_tools(mut chat_req, active_tools)?
     let prompt_ids = move encoded.token_ids
     let prefix_hints = move encoded.prefix_hints
     let breakpoints = move encoded.breakpoints
@@ -1154,20 +1140,10 @@ priv fn prepare_chat_request(
         try {
             prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, mut prefix_hints, mut breakpoints, cfg.max_seq_len)?
         } catch {
-            e => {
-                close_opt_matcher(move matcher)
-                fail Error.BadRequest { msg: "$e" }
-            }
+            e => fail Error.BadRequest { msg: "$e" }
         }
     }
-    try {
-        validate_prompt_ids(prompt_ids.view_of(), cfg.max_seq_len)?
-    } catch {
-        err => {
-            close_opt_matcher(move matcher)
-            fail err
-        }
-    }
+    validate_prompt_ids(prompt_ids.view_of(), cfg.max_seq_len)?
     let flight_tools: Vec<ToolSchema> = if active_tools { move chat_req.tools } else { [] }
     PreparedGeneration {
         model: move chat_req.model,

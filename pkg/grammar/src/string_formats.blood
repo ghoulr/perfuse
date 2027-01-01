@@ -149,7 +149,7 @@ priv fn compile_json_string_format(
             msg: "unsupported JSON Schema string 'format': '$format_name'",
         }
     }
-    let rule_id = compile_json_string_pattern(mut b, c.prims, pattern)?
+    let rule_id = compile_string_pattern(mut b, c.prims, pattern)?
     c.format_rules.insert(format_name.clone(), rule_id)
     rule_id
 }

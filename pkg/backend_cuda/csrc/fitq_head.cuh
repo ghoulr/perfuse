@@ -222,36 +222,17 @@ inline bool can_use(const View& m, int rows) {
 }
 
 template<class Out>
-inline bool try_project(
-    cudaStream_t stream, View m, int rows, int stride, const __half* x, Out* y,
-    void* scratch, size_t scratch_bytes, bool residual
+inline void launch(
+    cudaStream_t stream, const int8_t* a_buf, const float2* meta_buf,
+    View m, int rows, int stride, Out* y, bool residual
 ) {
-    if (!can_use(m, rows)) return false;
-
-    const size_t max_rows = proj_detail::max_a8_rows(scratch, scratch_bytes, m.inputs);
-    const int n_blocks = m.inputs >> 7;
-    int8_t* a_buf = static_cast<int8_t*>(scratch);
-
-    for (int r0 = 0; r0 < rows;) {
-        const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(rows - r0), max_rows));
-        const __half* x_ptr = x + static_cast<size_t>(r0) * m.inputs;
-        Out* y_ptr = y + static_cast<size_t>(r0) * stride;
-        float2* meta_buf = reinterpret_cast<float2*>(a_buf + static_cast<size_t>(chunk) * m.inputs);
-
-        proj_detail::quantize_a8_kernel<false><<<dim3(n_blocks, (chunk + 3) >> 2), 128, 0, stream>>>(
-            x_ptr, nullptr, nullptr, m.in_signs, 0, 1, chunk, m.inputs, a_buf, meta_buf);
-        check_cuda(cudaGetLastError(), "fitq quantize_a8_kernel(head)");
-
-        if (m.words == 32) {
-            launch_head_w<32>(stream, a_buf, meta_buf, m, chunk, stride, y_ptr, residual);
-        } else if (m.words == 40) {
-            launch_head_w<40>(stream, a_buf, meta_buf, m, chunk, stride, y_ptr, residual);
-        } else {
-            launch_head_w<48>(stream, a_buf, meta_buf, m, chunk, stride, y_ptr, residual);
-        }
-        r0 += chunk;
+    if (m.words == 32) {
+        launch_head_w<32>(stream, a_buf, meta_buf, m, rows, stride, y, residual);
+    } else if (m.words == 40) {
+        launch_head_w<40>(stream, a_buf, meta_buf, m, rows, stride, y, residual);
+    } else {
+        launch_head_w<48>(stream, a_buf, meta_buf, m, rows, stride, y, residual);
     }
-    return true;
 }
 
 } // namespace head_detail

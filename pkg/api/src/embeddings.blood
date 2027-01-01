@@ -30,46 +30,6 @@ pub struct EmbeddingRequest {
     pub add_generation_prompt: bool = true
 }
 
-priv struct EmbeddingRequestFields {
-    model: Option<JsonSpan> = .None
-    input: Option<JsonSpan> = .None
-    messages: Option<JsonSpan> = .None
-    dimensions: Option<JsonSpan> = .None
-    encoding_format: Option<JsonSpan> = .None
-    add_generation_prompt: Option<JsonSpan> = .None
-}
-
-priv fn scan_embedding_fields(body: [u8]) -> EmbeddingRequestFields fails { std.json.Bad, Error } {
-    let cur = std.json.Cursor.new(body)
-    if !(cur.kind()? is .Object) {
-        cur.skip_value()?
-        if !cur.at_end() {
-            fail Error.BadRequest { msg: "trailing garbage after JSON object" }
-        }
-        fail Error.BadRequest { msg: "invalid JSON in embedding request" }
-    }
-    let fields = EmbeddingRequestFields {}
-    while cur.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        let vlen = f.value.raw()?.len()
-        let end = cur.offset()
-        let span = JsonSpan { start: end - vlen, end }
-        match key {
-            "model" => keep_first_span(mut fields.model, span)
-            "input" => keep_first_span(mut fields.input, span)
-            "messages" => keep_first_span(mut fields.messages, span)
-            "dimensions" => keep_first_span(mut fields.dimensions, span)
-            "encoding_format" => keep_first_span(mut fields.encoding_format, span)
-            "add_generation_prompt" => keep_first_span(mut fields.add_generation_prompt, span)
-            _ => ()
-        }
-    }
-    if !cur.at_end() {
-        fail Error.BadRequest { msg: "trailing garbage after JSON object" }
-    }
-    fields
-}
-
 priv fn parse_embedding_dimensions(body: [u8], span: Option<JsonSpan>) -> u32 fails { std.json.Bad, Error } {
     let .Some(c) = opt_non_null_span(body, span)? else {
         return DEFAULT_EMBEDDING_DIMENSIONS
@@ -172,7 +132,7 @@ priv fn parse_embedding_input(cur: std.json.Cursor, messages_only: bool) -> Embe
 
 pub fn parse_embedding_request(body: [u8]) -> EmbeddingRequest fails { Error } {
     try {
-        let fields = scan_embedding_fields(body)?
+        let fields = scan_request_fields(body, "invalid JSON in embedding request")?
         let model = parse_model_field(body, fields.model)?
         let dimensions = parse_embedding_dimensions(body, fields.dimensions)?
         let encoding_format = parse_embedding_encoding_format(body, fields.encoding_format)?

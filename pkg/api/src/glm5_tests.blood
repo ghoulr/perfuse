@@ -4,6 +4,10 @@ priv fn glm5_tokenizer() -> tokenizer.Tokenizer needs { std.sys.Fs, std.sys.Env 
     if std.sys.Env.var("PERFUSE_GLM5_DIR") is .Some(dir) {
         return tokenizer.Tokenizer.from_dir(dir)?
     }
+    glm5_byte_tokenizer()?
+}
+
+priv fn glm5_byte_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } {
     make_byte_test_tokenizer([
         (300, "[gMASK]"), (301, "<sop>"), (302, "<|system|>"), (303, "<|user|>"),
         (304, "<|assistant|>"), (305, "<|observation|>"),
@@ -12,6 +16,23 @@ priv fn glm5_tokenizer() -> tokenizer.Tokenizer needs { std.sys.Fs, std.sys.Env 
         (310, "<arg_key>"), (311, "</arg_key>"), (312, "<arg_value>"), (313, "</arg_value>"),
         (314, "<tool_response>"), (315, "</tool_response>"),
     ])?
+}
+
+test "GLM5 joins UTF-8 bytes within tool fields only" {
+    let tok = glm5_byte_tokenizer()?
+    // Split the bytes of 中 across name/key and key/value, then repeat it intact in the value.
+    let ids: Vec<u32> = [
+        308, 'f', 0xe4, 310, 0xb8, 0xad, 0xe4, 311, 312, 0xb8, 0xad, 0xe4, 0xb8, 0xad, 0xe4, 313, 309,
+    ]
+    provide { OutputCodec.Glm5 } {
+        let state = OutputCodec.start(tok.vocab, .{ parse_tools: true })?
+        let acc = StreamParseAcc {}
+        for id in ids { collect_delta(mut acc, OutputCodec.push(mut state, tok.vocab, id, [])) }
+        collect_delta(mut acc, OutputCodec.finish(mut state, []))
+        assert acc.content.is_empty() && acc.completed == 1 && acc.calls.len() == 1
+        assert acc.calls[0].name == "f�"
+        assert acc.calls[0].arguments_json == r#"{"���":"��中�"}"#
+    }
 }
 
 priv fn glm5_prompt(body: [u8]) -> Vec<u32> needs { PromptFormatter } fails { Error } {

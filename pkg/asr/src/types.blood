@@ -26,7 +26,6 @@ pub enum PreviewMode {
     Incremental { first_ms: u64, step_ms: u64 }
 }
 
-/// Decodes validated 16 kHz mono PCM16 on the ASR worker.
 @derive(Copy, Eq, Show)
 pub enum Device { Cpu, Cuda, Rocm }
 

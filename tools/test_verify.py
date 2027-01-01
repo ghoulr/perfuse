@@ -69,8 +69,10 @@ class Model(BaseHTTPRequestHandler):
             del choice["token_ids"]
         if fault == "boolean":
             choice["token_ids"][0] = True
-        if fault == "truncated":
+        if fault in ("truncated", "count"):
             choice["finish_reason"] = "length"
+        if fault == "truncated":
+            choice["token_ids"].append(9)
         cached = prompt - 16 if n > 1 or fault == "warm" else 0
         usage = {"prompt_tokens": prompt, "completion_tokens": 3, "total_tokens": prompt + 3,
                  "prompt_tokens_details": {"cached_tokens": 0 if fault == "miss" else cached}}
@@ -121,7 +123,8 @@ class Verification(Loopback):
     def test_faults(self):
         for case, faults in {
             "completion": {"drift": "token_ids_sha256", "missing": "token_ids", "boolean": "token_ids",
-                           "truncated": "token count", "corrupt": "Invalid character", "repeat": "Repetitive",
+                           "truncated": "Unexpected finish_reason: length", "count": "token count",
+                           "corrupt": "Invalid character", "repeat": "Repetitive",
                            "blank": "Empty", "http": "HTTP 400"},
             "long": {"warm": "not cold", "miss": "cache hit", "short": "too short",
                      "recall": "Passkey", "drift": "token_ids_sha256"},

@@ -30,6 +30,7 @@ __device__ __forceinline__ void hc_apply_norm_vec8(
         v1.w * inv * (1.0f + f3.y));
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 // T == 1 fused grouped RMSNorm + down projection + SiLU + folded inject.
 // Grid: (256, 1), Block: 256 (2 blocks/SM on 128-SM GPUs, zero inject tail wave).
 // Bitwise identical to gr_norm_vec4_kernel + gr_down_silu_inject_kernel<1>.
@@ -187,6 +188,8 @@ __global__ void gr_norm_down_t1_h2048_hc4_kernel(
         }
     }
 }
+
+#endif
 
 __device__ __forceinline__ void hc_down_r8_epilogue(
     float a0, float a1, float ai,
@@ -349,6 +352,7 @@ __global__ __launch_bounds__(512, FAST_1WAVE ? 1 : 2) void gr_norm_down_r8_h2048
     hc_down_r8_epilogue(a0, a1, ai, row_blk, t, blk_inj, tmp_f32, post);
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 // 8-row-parallel 512-thread exact-order down+folded-inject for T == 8 (grid = (32, 8) = 2 blocks/SM).
 // Shares each normed_f32 float4 pair across 2 rows in registers and 4 groups in L1.
 __global__ __launch_bounds__(512, 2) void gr_down_rp8_h2048_hc4_kernel(
@@ -392,6 +396,8 @@ __global__ __launch_bounds__(512, 2) void gr_down_rp8_h2048_hc4_kernel(
 
     hc_down_r8_epilogue(a0, a1, ai, row_blk, t, blk_inj, tmp_f32, post);
 }
+
+#endif
 
 // T in 1..8 swizzled half-warp (16 lanes/row) up projection (RANK == 256) + sigmoid collapse for HC == 4.
 // Grid: (ceil(T / MT), ceil(H / 8)), Block: 128 (8 blocks/SM).
@@ -475,6 +481,7 @@ __global__ __launch_bounds__(128, 8) void gr_up_collapse_hw16_r256_hc4_kernel(
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 // Up to four input rows share eight weight vectors (four for the injection block).
 // Halves input L2 traffic relative to 4-column blocks and covers any rows > 8,
 // preserving the exact warp and CTA reduction order of gr_down_rp8_h2048_hc4_kernel.
@@ -559,7 +566,7 @@ void gr_down_verify_h2048_hc4_kernel(
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
+#else
 // T == 1 ROCm fused grouped RMSNorm + 2-row down projection + SiLU + folded inject.
 // Grid: (128, 1), Block: 128 (4 waves/CTA, zero idle threads, halves redundant RMSNorms
 // and LDS relative to the 256-CTA CUDA kernel). Bitwise identical to gr_norm_down_t1.
@@ -770,7 +777,7 @@ void gr_down_verify_r4_amd_kernel(
         }
     }
 }
-#endif // defined(__HIP_PLATFORM_AMD__)
+#endif
 
 inline void launch_hc_small_h2048_hc4_r256(
     cudaStream_t stream,
@@ -792,55 +799,36 @@ inline void launch_hc_small_h2048_hc4_r256(
     const fp16* inj_w = do_inject ? inject_w : nullptr;
     float* post_ptr = do_inject ? out_post : nullptr;
 
-#if defined(__HIP_PLATFORM_AMD__)
     if (rows == 1) {
+#if defined(__HIP_PLATFORM_AMD__)
         gr_norm_down_t1_r2_amd_kernel<<<128, 128, 0, stream>>>(
             in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
         check_cuda(cudaGetLastError(), "gr_norm_down_t1_r2_amd_kernel");
-
-        gr_up_collapse_hw16_r256_hc4_kernel<1><<<dim3(1, (H + 7) / 8), 128, 0, stream>>>(
-            tmp_f32, up_w, normed_f32, out_mixed, 1, H);
-        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<1>");
-    } else if (rows <= 4) {
-        gr_norm_down_r8_h2048_hc4_kernel<true><<<dim3(rows, 32), 512, 0, stream>>>(
-            in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
-        check_cuda(cudaGetLastError(), "gr_norm_down_r8_h2048_hc4_kernel<true>");
-
-        gr_up_collapse_hw16_r256_hc4_kernel<1><<<dim3(rows, (H + 7) / 8), 128, 0, stream>>>(
-            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
-        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<1>");
-    } else {
-        gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, stream>>>(
-            in_streams, norm_w, normed_f32, HC, H, eps);
-        check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
-
-        const int t_tiles = (rows + 3) / 4;
-        gr_down_verify_r4_amd_kernel<<<dim3(t_tiles, do_inject ? 65 : 64), 128, 0, stream>>>(
-            normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
-        check_cuda(cudaGetLastError(), "gr_down_verify_r4_amd_kernel");
-
-        gr_up_collapse_hw16_r256_hc4_kernel<4><<<dim3(t_tiles, (H + 7) / 8), 128, 0, stream>>>(
-            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
-        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<4>");
-    }
 #else
-    if (rows == 1) {
         gr_norm_down_t1_h2048_hc4_kernel<<<256, 256, 0, stream>>>(
             in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
         check_cuda(cudaGetLastError(), "gr_norm_down_t1_h2048_hc4_kernel");
+#endif
     } else if (rows <= 4) {
         gr_norm_down_r8_h2048_hc4_kernel<true><<<dim3(rows, 32), 512, 0, stream>>>(
             in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
         check_cuda(cudaGetLastError(), "gr_norm_down_r8_h2048_hc4_kernel<true>");
+#if !defined(__HIP_PLATFORM_AMD__)
     } else if (rows <= 7) {
         gr_norm_down_r8_h2048_hc4_kernel<false><<<dim3(32, rows), 512, 0, stream>>>(
             in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
         check_cuda(cudaGetLastError(), "gr_norm_down_r8_h2048_hc4_kernel<false>");
+#endif
     } else {
         gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, stream>>>(
             in_streams, norm_w, normed_f32, HC, H, eps);
         check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
+#if defined(__HIP_PLATFORM_AMD__)
+        gr_down_verify_r4_amd_kernel<<<dim3((rows + 3) / 4, do_inject ? 65 : 64), 128, 0, stream>>>(
+            normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
+        check_cuda(cudaGetLastError(), "gr_down_verify_r4_amd_kernel");
+#else
         if (rows > 8) {
             gr_down_verify_h2048_hc4_kernel<<<dim3((rows + 3) / 4, do_inject ? 33 : 32), 128, 0, stream>>>(
                 normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
@@ -849,6 +837,7 @@ inline void launch_hc_small_h2048_hc4_r256(
                 normed_f32, down_w, inj_w, tmp_f32, post_ptr);
         }
         check_cuda(cudaGetLastError(), "gr_down_h2048_hc4");
+#endif
     }
 
     if (rows <= 4) {
@@ -856,12 +845,16 @@ inline void launch_hc_small_h2048_hc4_r256(
             tmp_f32, up_w, normed_f32, out_mixed, rows, H);
         check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<1>");
     } else {
-        const int u_tiles = (rows + 1) / 2;
-        gr_up_collapse_hw16_r256_hc4_kernel<2><<<dim3(u_tiles, (H + 7) / 8), 128, 0, stream>>>(
-            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
-        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<2>");
-    }
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int tile = 4;
+#else
+        constexpr int tile = 2;
 #endif
+        const int u_tiles = (rows + tile - 1) / tile;
+        gr_up_collapse_hw16_r256_hc4_kernel<tile><<<dim3(u_tiles, (H + 7) / 8), 128, 0, stream>>>(
+            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
+        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel");
+    }
 }
 
 } // namespace qwen4

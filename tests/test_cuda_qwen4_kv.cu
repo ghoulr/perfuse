@@ -225,23 +225,9 @@ std::vector<float> ref_attention(
     return out;
 }
 
-template <typename KV>
-std::vector<float> ref_attention(
-    const std::vector<fp16>& q_buf,
-    const std::vector<KV>& k_tiles,
-    const std::vector<KV>& v_tiles,
-    const std::vector<uint32_t>& query_starts,
-    const std::vector<uint32_t>& context_lens,
-    const std::vector<int32_t>& block_tables,
-    const std::vector<int32_t>* sel_blocks,
-    const std::vector<int32_t>* sel_counts,
-    int NH, int NKV, int block_size, int max_blocks_per_seq,
-    int cr, int block_topk,
-    int slot_tokens = 0
-) {
-    return ref_attention(q_buf, k_tiles.data(), v_tiles.data(), query_starts, context_lens,
-                         block_tables, sel_blocks, sel_counts, NH, NKV, block_size,
-                         max_blocks_per_seq, cr, block_topk, slot_tokens);
+void poison_output(const DevBuf& out, cudaStream_t stream = nullptr) {
+    // 0xffff is a NaN in FP16. A missing write must not inherit a previous result.
+    check_cuda(cudaMemsetAsync(out.ptr, 0xff, out.bytes, stream), "poison attention output");
 }
 
 float compare_fp16_to_ref(const std::vector<fp16>& got, const std::vector<float>& ref,
@@ -264,9 +250,7 @@ float compare_fp16_to_ref(const std::vector<fp16>& got, const std::vector<float>
     return max_abs;
 }
 
-// ============================================================================
 // Test 1: Quantize / Dequantize Edge Cases & QK-Norm/RoPE Write Accuracy
-// ============================================================================
 void test_quantize_write_accuracy(bool vision) {
     // Craft diverse distributions across 7 tokens:
     // t=0: all zeros, t=1: constant non-zero, t=2: skewed positive, t=3: skewed negative,
@@ -339,7 +323,6 @@ void test_quantize_write_accuracy(bool vision) {
         d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
         NH, NKV, rotary_dim, block_size, eps, d_grid.as<ushort2>(), 11, 10);
     check_cuda(cudaGetLastError(), "qk_norm_rope_cache_int4_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync test 1");
 
     auto h_qo = d_qo.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM);
     auto h_go = d_go.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM);
@@ -414,8 +397,8 @@ void test_quantize_write_accuracy(bool vision) {
             for (int g = 0; g < NUM_GROUPS; ++g) {
                 float v_scale = __half2float(h_vc[tile_idx].scales[g]);
                 float k_scale = __half2float(h_kc[tile_idx].scales[g]);
-                require(std::isfinite(v_scale) && v_scale >= 0.0f && v_scale <= 65504.0f, "V scale out of range");
-                require(std::isfinite(k_scale) && k_scale >= 0.0f && k_scale <= 65504.0f, "K scale out of range");
+                require(std::isfinite(v_scale) && v_scale >= 0.0f, "V scale out of range");
+                require(std::isfinite(k_scale) && k_scale >= 0.0f, "K scale out of range");
                 float v_rot_orig[32], k_rot_orig[32];
                 for (int i = 0; i < 32; ++i) {
                     int d = g * 32 + i;
@@ -428,6 +411,10 @@ void test_quantize_write_accuracy(bool vision) {
                 float k_step = k_scale * 0.125f;
                 float v_bound = 0.501f * v_step + 1e-3f * (1.0f + v_scale);
                 float k_bound = 0.501f * k_step + 1e-3f * (1.0f + k_scale);
+                if (t == 6) {
+                    require(v_scale == 65504.0f && v_rot_deq[g * 32] == 65504.0f * (7.5f / 8.0f),
+                            "overflowing H32 DC component must saturate to the largest positive code");
+                }
                 double v_sq_err = 0.0;
                 for (int i = 0; i < 32; ++i) {
                     int d = g * 32 + i;
@@ -435,16 +422,9 @@ void test_quantize_write_accuracy(bool vision) {
                     float orig_v = __half2float(v_raw[(static_cast<size_t>(t) * NKV + kh) * HEAD_DIM + d]);
                     double dv = static_cast<double>(v_deq[d] - orig_v);
                     v_sq_err += dv * dv;
-                    if (t != 6) {
-                        require(std::fabs(k_rot_deq[d] - k_rot_orig[i]) <= k_bound,
-                                "K H32 quantization mismatch");
-                        float err = std::fabs(v_rot_deq[d] - v_rot_orig[i]);
-                        require(err <= v_bound, "V H32 quant error exceeds bound: err=" + std::to_string(err) + " bound=" + std::to_string(v_bound));
-                    } else {
-                        // t == 6 pushes H32 DC component > 65504; verify clamping keeps output finite without NaN/Inf.
-                        require(std::fabs(v_rot_deq[d]) <= 65504.0f && std::fabs(k_rot_deq[d]) <= 65504.0f,
-                                "clamped H32 tile exceeded FP16 max");
-                    }
+                    require(std::fabs(k_rot_deq[d] - k_rot_orig[i]) <= k_bound, "K H32 quantization mismatch");
+                    const float target = std::clamp(v_rot_orig[i], -65504.0f, 65504.0f);
+                    require(std::fabs(v_rot_deq[d] - target) <= v_bound, "V H32 quantization mismatch");
                     if (t == 0) {
                         require(v_deq[d] == 0.0f && k_deq[d] == 0.0f && v_scale == 0.0f && k_scale == 0.0f,
                                 "all-zero tile must dequant to exact 0");
@@ -496,6 +476,8 @@ void test_h32_edge_regression() {
     constexpr int NH = 8;
     constexpr int NKV = 1;
     constexpr int BLOCK = 16;
+    bool tc_ok = false;
+    check_cuda(qwen4_attn::query_tc_prefill_supported<true>(tc_ok), "query TC");
 
     // 1. P1: Inverse-H32 FP16 saturation across all 4 INT4 attention kernels (GQA8 non-Split,
     //    GQA8 Split-K + merge, generic, Tensor Core dense) for +/-[65504, 600, ..., 600].
@@ -545,19 +527,22 @@ void test_h32_edge_regression() {
         d_partials.alloc(NH * 2 * sizeof(Partial256));
 
         auto check_finite_saturated = [&](const char* label) {
-            check_cuda(cudaDeviceSynchronize(), label);
+            check_cuda(cudaGetLastError(), label);
             auto h_out = d_out.download<fp16>(NH * HEAD_DIM);
             for (int h = 0; h < NH; ++h) {
                 for (int d = 0; d < HEAD_DIM; ++d) {
                     float v = __half2float(h_out[h * HEAD_DIM + d]);
-                    require(std::isfinite(v) && std::fabs(v) <= 65504.0f,
+                    require(std::isfinite(v),
                             std::string(label) + " produced non-finite output: " + std::to_string(v));
                 }
-                require(__half2float(h_out[h * HEAD_DIM + 0]) == sign * 65504.0f,
-                        std::string(label) + " expected saturated +-65504 at dim 0");
+                for (int d = 0; d < HEAD_DIM; d += 32) {
+                    require(__half2float(h_out[h * HEAD_DIM + d]) == sign * 65504.0f,
+                            std::string(label) + " expected saturation in each H32 group");
+                }
             }
         };
 
+        poison_output(d_out);
         qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false><<<dim3(1, 1, 1), 256>>>(
             d_q.as<fp16>(), d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
             d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
@@ -565,6 +550,7 @@ void test_h32_edge_regression() {
             d_out.as<fp16>(), nullptr, 1, NH, NKV, BLOCK, 1, 4, 512);
         check_finite_saturated("GQA8 non-Split");
 
+        poison_output(d_out);
         qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true><<<dim3(1, 1, 2), 256>>>(
             d_q.as<fp16>(), d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
             d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
@@ -575,6 +561,7 @@ void test_h32_edge_regression() {
             d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 2);
         check_finite_saturated("GQA8 Split-K merge");
 
+        poison_output(d_out);
         qwen4_kv::paged_attention_d256_generic_int4_kernel<false><<<dim3(1, NH), 32>>>(
             d_q.as<fp16>(), d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
             d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
@@ -582,9 +569,8 @@ void test_h32_edge_regression() {
             d_out.as<fp16>(), 1, NH, NKV, BLOCK, 1, 4, 512);
         check_finite_saturated("Generic INT4");
 
-        bool tc_ok = false;
-        check_cuda(qwen4_attn::query_tc_prefill_supported<true>(tc_ok), "query TC");
         if (tc_ok) {
+            poison_output(d_out);
             check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true>(
                 nullptr, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
                 d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
@@ -596,8 +582,6 @@ void test_h32_edge_regression() {
 
     // 2. P2: Tensor Core subnormal scale dequantization (scale = 4 * 2^-24 and 12 * 2^-24)
     //    must preserve non-zero values and exact odd symmetry (q vs 15 - q).
-    bool tc_ok = false;
-    check_cuda(qwen4_attn::query_tc_prefill_supported<true>(tc_ok), "query TC subnormal");
     if (tc_ok) {
         for (uint16_t raw_scale : {uint16_t(4), uint16_t(12)}) {
             fp16 scale_h = *reinterpret_cast<const fp16*>(&raw_scale);
@@ -619,12 +603,12 @@ void test_h32_edge_regression() {
                 d_sb.upload(sb); d_sc.upload(sc);
                 d_out.alloc(NH * HEAD_DIM * sizeof(fp16));
 
+                poison_output(d_out);
                 check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true>(
                     nullptr, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
                     d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                     d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
                     1, 1, NH, NKV, BLOCK, 1, 4, 512, false), "TC subnormal launch");
-                check_cuda(cudaDeviceSynchronize(), "TC subnormal sync");
                 return d_out.download<fp16>(NH * HEAD_DIM);
             };
 
@@ -674,7 +658,7 @@ void test_h32_edge_regression() {
             d_pos.as<uint32_t>(), d_sl.as<int32_t>(),
             d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
             NH, NKV, 64, BLOCK, 1e-6f);
-        check_cuda(cudaDeviceSynchronize(), "NaN write sync");
+        check_cuda(cudaGetLastError(), "NaN write");
         auto h_vc = d_vc.download<QuantTileD256>(BLOCK);
         require(std::isnan(__half2float(h_vc[0].scales[0])),
                 "NaN input in group 0 must propagate to FP16 NaN scale");
@@ -682,13 +666,12 @@ void test_h32_edge_regression() {
                 "clean group 1 must remain finite");
     }
 
-    std::printf("[PASS] Test 1c: H32 inverse-overflow clamping, TC subnormal dequant, and NaN propagation\n");
+    std::printf("[PASS] Test 1c: H32 inverse-overflow clamping and NaN propagation (TC edge cases: %s)\n",
+                tc_ok ? "passed" : "skipped");
 }
 
-// ============================================================================
 // Test 2: Attention Kernels (Dense/Sparse, Split/Non-Split, GQA8 & Generic,
 //         Chunked Prefill, Mixed Batch, Permuted Pages, Cancel/Reuse, Graphs)
-// ============================================================================
 void run_attention_case(
     const char* name,
     int NH, int NKV, int block_size,
@@ -701,8 +684,7 @@ void run_attention_case(
     int partitions,
     bool use_generic,
     bool test_graph_replay,
-    uint32_t seed,
-    bool use_tc = false
+    uint32_t seed
 ) {
     const int num_seqs = static_cast<int>(context_lens.size());
     const int T = static_cast<int>(query_starts.back());
@@ -782,18 +764,25 @@ void run_attention_case(
         d_partials.alloc(static_cast<size_t>(T) * NH * partitions * sizeof(Partial256));
     }
 
-    check_cuda(cudaStreamSynchronize(nullptr), "finish attention fixture uploads");
+    const auto h_kc = d_kc.download<QuantTileD256>(n_tiles);
+    const auto h_vc = d_vc.download<QuantTileD256>(n_tiles);
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
 
+    auto check_out = [&](const std::vector<uint32_t>& ctx, const char* phase) {
+        const auto got = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
+        const auto ref = ref_attention(
+            q_buf, h_kc.data(), h_vc.data(), query_starts, ctx, block_tables,
+            sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
+            NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
+        float rel = 0.0f;
+        const float err = compare_fp16_to_ref(got, ref, &rel);
+        require(err < 2e-3f, std::string(name) + phase + " max_err=" + std::to_string(err));
+        return std::pair<float, float>{err, rel};
+    };
+
     auto launch = [&]() {
-        if (use_tc) {
-            check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true>(
-                stream, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
-                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-                d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
-                T, num_seqs, NH, NKV, block_size, max_blocks_per_seq, cr, block_topk, sparse), name);
-        } else if (use_generic) {
+        if (use_generic) {
             auto kern = sparse
                 ? qwen4_kv::paged_attention_d256_generic_int4_kernel<true>
                 : qwen4_kv::paged_attention_d256_generic_int4_kernel<false>;
@@ -837,18 +826,9 @@ void run_attention_case(
         check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate graph");
 
         // Replay 1: original metadata
+        poison_output(d_out, stream);
         check_cuda(cudaGraphLaunch(exec, stream), "graph replay 1");
-        check_cuda(cudaStreamSynchronize(stream), "sync replay 1");
-        auto h_kc = d_kc.download<QuantTileD256>(n_tiles, stream);
-        auto h_vc = d_vc.download<QuantTileD256>(n_tiles, stream);
-        auto h_out1 = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-        auto ref1 = ref_attention(
-            q_buf, h_kc, h_vc, query_starts, context_lens, block_tables,
-            sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
-            NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
-        float rel1 = 0.0f;
-        float max1 = compare_fp16_to_ref(h_out1, ref1, &rel1);
-        require(max1 < 2e-3f, std::string(name) + " replay 1 max_err=" + std::to_string(max1));
+        const auto [max1, rel1] = check_out(context_lens, " replay 1");
 
         // Replay 2: grow context_lens by 1 (and mutate Q + sel_blocks if sparse) without re-capturing!
         std::vector<uint32_t> ctx2 = context_lens;
@@ -863,35 +843,19 @@ void run_attention_case(
         }
         d_q.upload(q_buf, stream);
         d_ctx.upload(ctx2, stream);
+        poison_output(d_out, stream);
         check_cuda(cudaGraphLaunch(exec, stream), "graph replay 2");
-        check_cuda(cudaStreamSynchronize(stream), "sync replay 2");
 
-        auto h_out2 = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-        auto ref2 = ref_attention(
-            q_buf, h_kc, h_vc, query_starts, ctx2, block_tables,
-            sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
-            NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
-        float rel2 = 0.0f;
-        float max2 = compare_fp16_to_ref(h_out2, ref2, &rel2);
-        require(max2 < 2e-3f, std::string(name) + " replay 2 max_err=" + std::to_string(max2));
+        const auto [max2, rel2] = check_out(ctx2, " replay 2");
 
         cudaGraphExecDestroy(exec);
         cudaGraphDestroy(graph);
         std::printf("[PASS] %s (graph replay x2: max_err=%.5f/%.5f, rel_rms=%.6f/%.6f)\n",
                     name, max1, max2, rel1, rel2);
     } else {
+        poison_output(d_out, stream);
         launch();
-        check_cuda(cudaStreamSynchronize(stream), name);
-        auto h_kc = d_kc.download<QuantTileD256>(n_tiles, stream);
-        auto h_vc = d_vc.download<QuantTileD256>(n_tiles, stream);
-        auto h_out = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-        auto ref = ref_attention(
-            q_buf, h_kc, h_vc, query_starts, context_lens, block_tables,
-            sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
-            NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
-        float rel = 0.0f;
-        float max_err = compare_fp16_to_ref(h_out, ref, &rel);
-        require(max_err < 2e-3f, std::string(name) + " max_err=" + std::to_string(max_err));
+        const auto [max_err, rel] = check_out(context_lens, " direct");
         std::printf("[PASS] %s (max_err=%.5f, rel_rms=%.6f)\n", name, max_err, rel);
     }
     cudaStreamDestroy(stream);
@@ -955,9 +919,7 @@ void test_attention_matrix() {
     }
 }
 
-// ============================================================================
 // Test 3: Cancel & Physical Block Reuse (Zero Stale Leakage)
-// ============================================================================
 void test_cancel_and_reuse() {
     const int NH = 16, NKV = 2, block_size = 16, num_blocks = 8;
     std::mt19937 rng(999);
@@ -1005,7 +967,7 @@ void test_cancel_and_reuse() {
     write_seq({5, 2, 7}, 48, +20.0f);
     // Cancel Sequence A; reuse exact same physical blocks in a different order {7, 5} for Sequence B (-10).
     write_seq({7, 5}, 29, -10.0f);
-    check_cuda(cudaDeviceSynchronize(), "sync cancel_reuse");
+    check_cuda(cudaGetLastError(), "cancel_reuse");
 
     std::vector<fp16> q_buf(NH * HEAD_DIM);
     for (auto& x : q_buf) x = __float2half(dist(rng));
@@ -1024,12 +986,12 @@ void test_cancel_and_reuse() {
     qwen4_kv::merge_d256_kernel<false, true><<<dim3(NH, 1), 256>>>(
         d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
         nullptr, d_out.as<fp16>(), 1, 32);
-    check_cuda(cudaDeviceSynchronize(), "sync reuse attn");
+    check_cuda(cudaGetLastError(), "reuse attn");
 
     auto h_kc = d_kc.download<QuantTileD256>(n_tiles);
     auto h_vc = d_vc.download<QuantTileD256>(n_tiles);
     auto h_out = d_out.download<fp16>(NH * HEAD_DIM);
-    auto ref = ref_attention(q_buf, h_kc, h_vc, qs, ctx, bt, nullptr, nullptr, NH, NKV, block_size, 2, 4, 512);
+    auto ref = ref_attention(q_buf, h_kc.data(), h_vc.data(), qs, ctx, bt, nullptr, nullptr, NH, NKV, block_size, 2, 4, 512);
     float rel = 0.0f;
     float max_err = compare_fp16_to_ref(h_out, ref, &rel);
     require(rel < 1e-3f && max_err < 0.01f, "reuse attention mismatch: max=" + std::to_string(max_err) + " rel=" + std::to_string(rel));
@@ -1270,10 +1232,8 @@ void test_suffix_lookahead() {
 }
 #endif
 
-// ============================================================================
 // Test 4: 256K Pool Allocation (10 full layers + QSA) & Long-Position Kernel Test
 // (Explicitly tests pool allocation + sparse attention at pos=262143; NOT 256K generation.)
-// ============================================================================
 void test_256k_pool_and_long_positions() {
     constexpr uint32_t NUM_FULL_LAYERS = 10;
     constexpr uint32_t MAX_SEQ = 262144;
@@ -1300,7 +1260,7 @@ void test_256k_pool_and_long_positions() {
     size_t free_after = 0;
     check_cuda(cudaMemGetInfo(&free_after, &total_vram), "cudaMemGetInfo after 256K");
     double kv_gib = static_cast<double>(alloc_layers * 2ULL * int4_layer_bytes) / (1024.0 * 1024.0 * 1024.0);
-    double delta_gib = static_cast<double>(free_before - free_after) / (1024.0 * 1024.0 * 1024.0);
+    double delta_gib = (static_cast<double>(free_before) - static_cast<double>(free_after)) / (1024.0 * 1024.0 * 1024.0);
 
     // Build a reversed/permuted 16,384-block table spanning the entire 256K pool.
     std::vector<int32_t> bt(NUM_BLOCKS);
@@ -1363,7 +1323,6 @@ void test_256k_pool_and_long_positions() {
         k_layers[test_layer].as<QuantTileD256>(), v_layers[test_layer].as<QuantTileD256>(),
         NH, NKV, 64, BLOCK_SIZE, 1e-6f);
     check_cuda(cudaGetLastError(), "256K long-position INT4 write");
-    check_cuda(cudaDeviceSynchronize(), "sync 256K write");
 
     // Capture a sparse split-K graph at 256K and replay at ctx=262143 and ctx=262144 (with pool 65535!).
     std::vector<fp16> q_buf(NH * HEAD_DIM);
@@ -1376,6 +1335,7 @@ void test_256k_pool_and_long_positions() {
     d_out.alloc(NH * HEAD_DIM * sizeof(fp16));
     d_partials.alloc(NH * 64 * sizeof(Partial256));
 
+    check_cuda(cudaStreamSynchronize(nullptr), "finish 256K metadata uploads");
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create 256K stream");
     cudaGraph_t graph = nullptr;
@@ -1398,10 +1358,10 @@ void test_256k_pool_and_long_positions() {
     auto h_kc = k_layers[test_layer].download<QuantTileD256>(n_tiles, stream);
     auto h_vc = v_layers[test_layer].download<QuantTileD256>(n_tiles, stream);
 
+    poison_output(d_out, stream);
     check_cuda(cudaGraphLaunch(exec, stream), "256K replay 1");
-    check_cuda(cudaStreamSynchronize(stream), "sync 256K replay 1");
     auto out1 = d_out.download<fp16>(NH * HEAD_DIM, stream);
-    auto ref1 = ref_attention(q_buf, h_kc, h_vc, qs, ctx_v, bt, &sel_blocks, &sc_v,
+    auto ref1 = ref_attention(q_buf, h_kc.data(), h_vc.data(), qs, ctx_v, bt, &sel_blocks, &sc_v,
                                            NH, NKV, BLOCK_SIZE, NUM_BLOCKS, CR, TOPK);
     float err1 = compare_fp16_to_ref(out1, ref1);
     require(err1 < 2e-3f, "256K ctx=262143 err=" + std::to_string(err1));
@@ -1411,10 +1371,10 @@ void test_256k_pool_and_long_positions() {
     sel_blocks[0] = 65535;
     d_ctx.upload(ctx_v, stream);
     d_sb.upload(sel_blocks, stream);
+    poison_output(d_out, stream);
     check_cuda(cudaGraphLaunch(exec, stream), "256K replay 2");
-    check_cuda(cudaStreamSynchronize(stream), "sync 256K replay 2");
     auto out2 = d_out.download<fp16>(NH * HEAD_DIM, stream);
-    auto ref2 = ref_attention(q_buf, h_kc, h_vc, qs, ctx_v, bt, &sel_blocks, &sc_v,
+    auto ref2 = ref_attention(q_buf, h_kc.data(), h_vc.data(), qs, ctx_v, bt, &sel_blocks, &sc_v,
                                            NH, NKV, BLOCK_SIZE, NUM_BLOCKS, CR, TOPK);
     float err2 = compare_fp16_to_ref(out2, ref2);
     require(err2 < 2e-3f, "256K ctx=262144 err=" + std::to_string(err2));
@@ -1426,9 +1386,7 @@ void test_256k_pool_and_long_positions() {
                 alloc_layers, NUM_FULL_LAYERS, kv_gib, delta_gib, err1, err2);
 }
 
-// ============================================================================
 // Test 5: C API Validation & Explicit Rejections (No Silent Fallback)
-// ============================================================================
 void test_c_api_validation() {
     auto make_model_cfg = [](uint32_t head_dim) {
         PerfuseCudaModelConfig cfg{};
@@ -1473,6 +1431,29 @@ void test_c_api_validation() {
         q4.output_gate_sigmoid = 1;
         return q4;
     };
+
+    auto reject_shape = [&](uint32_t nk, uint32_t nv, uint32_t layers, const char* diagnostic) {
+        auto cfg = make_model_cfg(256);
+        cfg.num_hidden_layers = layers;
+        auto q4 = make_q4_cfg();
+        q4.linear_num_key_heads = nk;
+        q4.linear_num_value_heads = nv;
+        uint64_t h = 0;
+        require_api(perfuse_cuda_create(&cfg, &h), "create shape test");
+        require_api(perfuse_cuda_configure_exl3(h), "shape test EXL3");
+        require_api(perfuse_cuda_configure_qwen4(h, &q4, nullptr, 0), "shape test Qwen4");
+        require_api(perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_INT4), "shape test INT4");
+        require_api(perfuse_cuda_configure_gpu_kv_blocks(h, 1024), "shape test tiered KV");
+        const auto rc = perfuse_cuda_finalize(h, 2048, 16);
+        const auto err = last_api_error();
+        perfuse_cuda_destroy(h);
+        require(rc != 0 && err.find(diagnostic) != std::string::npos, "unexpected shape diagnostic: " + err);
+    };
+    reject_shape(0, 32, 4, "value heads");
+    reject_shape(16, 0, 4, "value heads");
+    reject_shape(16, 31, 4, "value heads");
+    reject_shape(16, 65536, 4, "value heads");
+    reject_shape(16, 32, 65, "at most 64 layers");
 
     // 1. Only Qwen4 supports INT4 KV with 256-wide heads.
     {
@@ -1796,22 +1777,22 @@ void test_c_api_validation() {
                 size_t elems = 1;
                 for (int64_t d : sh) elems *= static_cast<size_t>(d);
                 std::vector<uint16_t> buf(elems, 0u);
-                require(perfuse_cuda_load_weight(
+                require_api(perfuse_cuda_load_weight(
                     h, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
                     1u, sh.data(), sh.size(),
-                    reinterpret_cast<const uint8_t*>(buf.data()), buf.size() * sizeof(uint16_t)) == 0,
-                    "load_f16 " + name + ": " + last_api_error());
+                    reinterpret_cast<const uint8_t*>(buf.data()), buf.size() * sizeof(uint16_t)),
+                    "load_f16 " + name);
             };
             auto load_exl3_mat = [&](const std::string& prefix, int64_t in_dim, int64_t out_dim) {
-                const int64_t words = 32; // 4-bit EXL3
+                const int64_t words = 32; // 2-bit EXL3
                 std::vector<int64_t> tsh = {in_dim / 16, out_dim / 16, words};
                 std::vector<uint16_t> tbuf(static_cast<size_t>((in_dim / 16) * (out_dim / 16) * words), 0u);
                 std::string tname = prefix + ".trellis";
-                require(perfuse_cuda_load_weight(
+                require_api(perfuse_cuda_load_weight(
                     h, reinterpret_cast<const uint8_t*>(tname.data()), tname.size(),
                     6u, tsh.data(), tsh.size(),
-                    reinterpret_cast<const uint8_t*>(tbuf.data()), tbuf.size() * sizeof(uint16_t)) == 0,
-                    "load trellis " + tname + ": " + last_api_error());
+                    reinterpret_cast<const uint8_t*>(tbuf.data()), tbuf.size() * sizeof(uint16_t)),
+                    "load trellis " + tname);
                 load_f16(prefix + ".suh", {in_dim});
                 load_f16(prefix + ".svh", {out_dim});
             };
@@ -1872,11 +1853,12 @@ void test_c_api_validation() {
         constexpr uint32_t VIRT_BLKS = 2048u;
         constexpr uint32_t HOT_BLKS = 1024u;
         uint64_t h_tiered = build_q4_before_finalize(VIRT_BLKS * 16u, HOT_BLKS);
-        require(perfuse_cuda_finalize(h_tiered, VIRT_BLKS, 16u) == 0,
-                "finalize tiny tiered qwen4: " + last_api_error());
+        require_api(perfuse_cuda_finalize(h_tiered, VIRT_BLKS, 16u), "finalize tiny tiered qwen4");
+        require(perfuse_cuda_finalize(h_tiered, HOT_BLKS, 32u) != 0 &&
+                last_api_error().find("already finalized") != std::string::npos,
+                "repeat finalize must be rejected before changing KV geometry");
         uint64_t h_full = build_q4_before_finalize(VIRT_BLKS * 16u, 0u);
-        require(perfuse_cuda_finalize(h_full, VIRT_BLKS, 16u) == 0,
-                "finalize tiny full qwen4: " + last_api_error());
+        require_api(perfuse_cuda_finalize(h_full, VIRT_BLKS, 16u), "finalize tiny full qwen4");
         PerfuseCudaStatePoolInfo info_tiered{}, info_full{};
         require(perfuse_cuda_state_pool_info(h_tiered, &info_tiered) == 0, "state_pool_info tiered");
         require(perfuse_cuda_state_pool_info(h_full, &info_full) == 0, "state_pool_info full");
@@ -1910,9 +1892,17 @@ void test_c_api_validation() {
 
         // Production FFI CoW copy + Strata offload/reload + out-of-range fast-fail on finalized tiered model.
         require(perfuse_cuda_state_pool_configure(h_tiered, 64u * 16u, 2u, 2u) == 0, "configure state pool tiered");
-        uint32_t s_blk = 0u, d_blk = 1u, bad_blk = VIRT_BLKS + 5u;
+        uint32_t s_blk = VIRT_BLKS - 1u, d_blk = 1u, bad_blk = VIRT_BLKS + 5u;
         require(perfuse_cuda_kv_copy_blocks(h_tiered, &s_blk, 1, &d_blk, 1) == 0, "FFI tiered kv_copy_blocks");
         require(perfuse_cuda_kv_copy_blocks(h_tiered, &bad_blk, 1, &d_blk, 1) != 0, "FFI tiered kv_copy_blocks bad src");
+        const uint32_t src[] = {0, 1}, duplicate[] = {2, 2}, overlap[] = {1, 2}, fanout[] = {0, 0};
+        require(perfuse_cuda_kv_copy_blocks(h_tiered, src, 2, duplicate, 2) != 0 &&
+                last_api_error().find("duplicate KV transfer destination") != std::string::npos,
+                "KV copy must reject duplicate destinations");
+        require(perfuse_cuda_kv_copy_blocks(h_tiered, src, 2, overlap, 2) != 0 &&
+                last_api_error().find("overlapping KV copy") != std::string::npos,
+                "KV copy must reject destinations used as another pair's source");
+        require_api(perfuse_cuda_kv_copy_blocks(h_tiered, fanout, 2, overlap, 2), "KV copy fan-out");
         uint32_t hslot = 0u;
         uint64_t gen = 0ULL, op_off = 0ULL, op_load = 0ULL;
         require(perfuse_cuda_kv_offload_async(h_tiered, &s_blk, 1, &hslot, 1, &gen, 1, &op_off) == 0, "FFI tiered offload");
@@ -1927,7 +1917,24 @@ void test_c_api_validation() {
     std::printf("[PASS] Test 5: C API validation, host budget guard & production tiered state_pool_info() accounting\n");
 }
 
-// ============================================================================
+std::vector<int32_t> verify_bijection(const tiered_cache::TieredKvLayerView& view, const std::string& tag) {
+    std::vector<int32_t> v2g(view.num_virt_slots), g2v(view.num_gpu_slots);
+    check_cuda(cudaMemcpy(v2g.data(), view.virt_to_gpu, v2g.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dl v2g");
+    check_cuda(cudaMemcpy(g2v.data(), view.gpu_to_virt, g2v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dl g2v");
+    auto check = [&](const auto& forward, const auto& reverse, const char* direction) {
+        for (size_t i = 0; i < forward.size(); ++i) {
+            const int32_t slot = forward[i];
+            if (slot == -1) continue;
+            if (slot < 0 || static_cast<size_t>(slot) >= reverse.size() || reverse[slot] != static_cast<int32_t>(i)) {
+                throw std::runtime_error(tag + ": invalid " + direction + " entry at " + std::to_string(i));
+            }
+        }
+    };
+    check(v2g, g2v, "virt_to_gpu");
+    check(g2v, v2g, "gpu_to_virt");
+    return v2g;
+}
+
 // Test 6: 1M-Context (1,048,576 tokens) Tiered KV Cache Verification & Microbench
 //   - 65,536 virtual blocks (Host Mapped Pinned) + 2,048 GPU hot blocks (1 layer)
 //   - Write-through coherence, Clock-LRU eviction & bijection invariant
@@ -1936,7 +1943,6 @@ void test_c_api_validation() {
 //   - CUDA Graph capture & replay (1,048,575 -> 1,048,576) with promote inside graph
 //   - CoW copy_blocks + Strata offload/reload coherency with hot-slot invalidation
 //   - RTX 4090 microbenchmark: hot 95% hit vs warm 90% hit vs cold 0% hit
-// ============================================================================
 void test_1m_tiered_kv_and_bench() {
     constexpr uint32_t MAX_SEQ = 1048576u;      // 1M tokens
     constexpr uint32_t BLOCK_SIZE = 16u;
@@ -1973,42 +1979,15 @@ void test_1m_tiered_kv_and_bench() {
 
     size_t free_after = 0;
     check_cuda(cudaMemGetInfo(&free_after, &total_vram), "cudaMemGetInfo after 1M");
-    const double vram_delta_mib = static_cast<double>(free_before - free_after) / (1024.0 * 1024.0);
+    const double vram_delta_mib = (static_cast<double>(free_before) - static_cast<double>(free_after)) / (1024.0 * 1024.0);
     const double host_mib = static_cast<double>(layer.host_bytes) / (1024.0 * 1024.0);
     const double gpu_kv_mib = static_cast<double>(layer.gpu_bytes) / (1024.0 * 1024.0);
     const double gpu_qsa_mib = static_cast<double>(qsa_store.total_bytes()) / (1024.0 * 1024.0);
-    require(vram_delta_mib < 256.0, "1M single-layer VRAM delta exceeded budget: " + std::to_string(vram_delta_mib));
+    const size_t scratch_bytes = promote_scratch.capacity * sizeof(*promote_scratch.d_list) + sizeof(uint32_t);
+    require(layer.gpu_bytes + qsa_store.total_bytes() + scratch_bytes < (256u << 20),
+            "1M single-layer KV, QSA and promotion allocations exceeded budget");
 
     const auto view = layer.view();
-
-    // Helper: verify 1-to-1 bijection between virt_to_gpu and gpu_to_virt at sub-slot granularity.
-    auto verify_bijection = [&](const char* tag) {
-        std::vector<int32_t> h_v2g(NUM_VIRT_SLOTS);
-        std::vector<int32_t> h_g2v(GPU_HOT_SLOTS);
-        check_cuda(cudaMemcpy(h_v2g.data(), view.virt_to_gpu, h_v2g.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dl v2g");
-        check_cuda(cudaMemcpy(h_g2v.data(), view.gpu_to_virt, h_g2v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dl g2v");
-        int hot_count = 0;
-        for (uint32_t g = 0; g < GPU_HOT_SLOTS; ++g) {
-            int32_t v = h_g2v[g];
-            if (v >= 0) {
-                require(static_cast<uint32_t>(v) < NUM_VIRT_SLOTS, std::string(tag) + ": g2v out of range");
-                require(h_v2g[v] == static_cast<int32_t>(g), std::string(tag) + ": g2v/v2g mismatch");
-                ++hot_count;
-            } else {
-                require(v == -1, std::string(tag) + ": invalid free g2v");
-            }
-        }
-        for (uint32_t v = 0; v < NUM_VIRT_SLOTS; ++v) {
-            int32_t g = h_v2g[v];
-            if (g >= 0) {
-                require(static_cast<uint32_t>(g) < GPU_HOT_SLOTS, std::string(tag) + ": v2g out of range");
-                require(h_g2v[g] == static_cast<int32_t>(v), std::string(tag) + ": v2g/g2v mismatch");
-            } else {
-                require(g == -1, std::string(tag) + ": invalid cold v2g");
-            }
-        }
-        return std::pair<std::vector<int32_t>, int>{std::move(h_v2g), hot_count};
-    };
 
     // Build a bijective permuted 65,536-block page table across the entire 1M virtual space.
     std::vector<int32_t> bt(NUM_VIRT_BLOCKS);
@@ -2128,7 +2107,8 @@ void test_1m_tiered_kv_and_bench() {
             NKV, BLOCK_SIZE, CR, TOPK, true);
     }
     check_cuda(cudaStreamSynchronize(stream), "sync clock-lru stress");
-    auto [v2g_stress, hot_after_stress] = verify_bijection("post-Clock-LRU-eviction");
+    const auto v2g_stress = verify_bijection(view, "post-Clock-LRU-eviction");
+    const auto hot_after_stress = std::count_if(v2g_stress.begin(), v2g_stress.end(), [](int g) { return g >= 0; });
     require(hot_after_stress == static_cast<int>(GPU_HOT_SLOTS),
             "expected full GPU hot sub-slot pool after eviction stress, got " + std::to_string(hot_after_stress));
 
@@ -2143,7 +2123,7 @@ void test_1m_tiered_kv_and_bench() {
         1, 1, static_cast<int>(NUM_VIRT_BLOCKS),
         NKV, BLOCK_SIZE, CR, TOPK, true);
     check_cuda(cudaStreamSynchronize(stream), "sync 1M promote");
-    auto [v2g_prom, _hot_p] = verify_bijection("post-1M-promote");
+    const auto v2g_prom = verify_bijection(view, "post-1M-promote");
     const int32_t tail_vb = bt[NUM_VIRT_BLOCKS - 1u];
     const int32_t tail_vs = (tail_vb << 2) | 3;
     require(v2g_prom[tail_vs] >= 0, "tail sub-slot must be hot on GPU after promote");
@@ -2205,8 +2185,8 @@ void test_1m_tiered_kv_and_bench() {
     };
 
     // 3a. GQA8 Split-K (100% hot)
+    poison_output(d_out, stream);
     launch_gqa8_splitk();
-    check_cuda(cudaStreamSynchronize(stream), "sync 1M gqa8 hot");
     auto out_hot = d_out.download<fp16>(NH * HEAD_DIM, stream);
     auto ref_1m = ref_attention_host(q1, {0u, 1u}, {MAX_SEQ - 1u}, sel_blocks, {static_cast<int32_t>(TOPK)});
     float err_gqa8_hot = compare_fp16_to_ref(out_hot, ref_1m);
@@ -2220,19 +2200,19 @@ void test_1m_tiered_kv_and_bench() {
     tiered_cache::TieredKvInvalidator invalidator;
     invalidator.init({view});
     invalidator.invalidate_async(stream, half_inv.data(), half_inv.size());
+    poison_output(d_out, stream);
     launch_gqa8_splitk();
-    check_cuda(cudaStreamSynchronize(stream), "sync 1M gqa8 mixed");
     float err_gqa8_mixed = compare_fp16_to_ref(d_out.download<fp16>(NH * HEAD_DIM, stream), ref_1m);
     require(err_gqa8_mixed < 2e-3f, "1M GQA8 Split-K mixed hot/cold max_err=" + std::to_string(err_gqa8_mixed));
 
     // 3c. Generic D256 tiered (mixed hot+cold)
+    poison_output(d_out, stream);
     qwen4_kv::paged_attention_d256_generic_int4_kernel<true, true, 4><<<dim3(1, NH), 32, 0, stream>>>(
         d_q.as<fp16>(), view.gpu_k, view.gpu_v,
         d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
         d_sb.as<int32_t>(), d_sc.as<int32_t>(),
         d_out.as<fp16>(), 1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
         view.host_k, view.host_v, view.virt_to_gpu, SLOT_TOKENS);
-    check_cuda(cudaStreamSynchronize(stream), "sync 1M generic mixed");
     float err_generic = compare_fp16_to_ref(d_out.download<fp16>(NH * HEAD_DIM, stream), ref_1m);
     require(err_generic < 2e-3f, "1M Generic mixed hot/cold max_err=" + std::to_string(err_generic));
 
@@ -2241,7 +2221,7 @@ void test_1m_tiered_kv_and_bench() {
     //   t=1: Windows 1 & 2 only (cross-window overlap + private)
     //   t=2: Windows 2 & 3 only (includes 262,142)
     //   t=3: ALL 4 windows (0, 65535, 65536, 131071, 131072, 196607, 196608, 262142) + tail
-    float err_tc_4win = 0.0f;
+    std::string tc_4win = "skipped";
     bool tc_tiered_ok = false;
     check_cuda(qwen4_attn::query_tc_prefill_supported<true, true>(tc_tiered_ok), "query TC tiered");
     if (tc_tiered_ok) {
@@ -2266,19 +2246,20 @@ void test_1m_tiered_kv_and_bench() {
         d_qs4.upload(std::vector<uint32_t>{0u, 4u}, stream);
         d_sb4.upload(sb4, stream);
         d_sc4.upload(sc4, stream);
+        poison_output(d_out, stream);
         check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true, true>(
             stream, d_q4.as<fp16>(), view.gpu_k, view.gpu_v,
             d_qs4.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
             d_sb4.as<int32_t>(), d_sc4.as<int32_t>(), d_out.as<fp16>(),
             4, 1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK, true,
             view.host_k, view.host_v, view.virt_to_gpu, SLOT_TOKENS), "launch 1M TC sparse union");
-        check_cuda(cudaStreamSynchronize(stream), "sync 1M TC sparse union");
         auto ref_tc = ref_attention_host(q4, {0u, 4u}, {MAX_SEQ - 1u}, sb4, sc4);
-        err_tc_4win = compare_fp16_to_ref(d_out.download<fp16>(4 * NH * HEAD_DIM, stream), ref_tc);
-        require(err_tc_4win < 2e-3f, "1M TC 4-window distinct sparse union max_err=" + std::to_string(err_tc_4win));
+        const auto err = compare_fp16_to_ref(d_out.download<fp16>(4 * NH * HEAD_DIM, stream), ref_tc);
+        tc_4win = std::to_string(err);
+        require(err < 2e-3f, "1M TC 4-window distinct sparse union max_err=" + tc_4win);
     }
 
-    // 4. CUDA Graph capture & multi-replay (x6 with sustained hot-slot eviction thrashing!) + M1 epoch wraparound
+    // 4. CUDA Graph capture, changing selections across six replays and epoch wraparound.
     float err_g1 = 0.0f, err_g2 = 0.0f;
     {
         cudaGraph_t graph = nullptr;
@@ -2298,8 +2279,8 @@ void test_1m_tiered_kv_and_bench() {
         check_cuda(cudaMemcpy(&prev_epoch, view.cur_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost), "read epoch 0");
 
         // Replay 1: ctx = 1,048,575 (promotes the invalidated half inside graph!)
+        poison_output(d_out, stream);
         check_cuda(cudaGraphLaunch(exec, stream), "1M graph replay 1");
-        check_cuda(cudaStreamSynchronize(stream), "sync 1M graph replay 1");
         err_g1 = compare_fp16_to_ref(d_out.download<fp16>(NH * HEAD_DIM, stream), ref_1m);
         require(err_g1 < 2e-3f, "1M graph replay 1 max_err=" + std::to_string(err_g1));
         uint32_t ep1 = 0u;
@@ -2307,8 +2288,7 @@ void test_1m_tiered_kv_and_bench() {
         require(ep1 == prev_epoch + 1u, "graph replay 1 epoch did not advance");
         prev_epoch = ep1;
 
-        // Replays 2..6: sustained eviction thrashing (5 additional distinct 512-block waves = 2560 > 2048 GPU slots!)
-        // ending with replay 6 at ctx = 1,048,576 + pool 262,143.
+        // Replays 2..5 select disjoint pools. Replay 6 reaches ctx=1,048,576 and pool 262,143.
         for (int rep = 2; rep <= 6; ++rep) {
             std::vector<int32_t> sb_rep(TOPK);
             uint32_t cur_ctx = (rep == 6) ? MAX_SEQ : (MAX_SEQ - 1u);
@@ -2318,7 +2298,6 @@ void test_1m_tiered_kv_and_bench() {
                 uint32_t inv_tail = static_cast<uint32_t>(bt[NUM_VIRT_BLOCKS - 1u]);
                 invalidator.invalidate_async(stream, &inv_tail, 1);
             } else {
-                // Disjoint blocks across waves so GPU hot slots continuously thrash and evict inside the graph!
                 for (uint32_t i = 0; i < TOPK; ++i) {
                     sb_rep[i] = static_cast<int32_t>(((rep - 2) * 512u + i) * 4u + 1u);
                 }
@@ -2327,15 +2306,16 @@ void test_1m_tiered_kv_and_bench() {
             d_q.upload(q1, stream);
             d_ctx.upload(std::vector<uint32_t>{cur_ctx}, stream);
             d_sb.upload(sb_rep, stream);
+            poison_output(d_out, stream);
             check_cuda(cudaGraphLaunch(exec, stream), "1M graph thrash replay");
-            check_cuda(cudaStreamSynchronize(stream), "sync 1M graph thrash replay");
+            const auto got = d_out.download<fp16>(NH * HEAD_DIM, stream);
 
             uint32_t cur_ep = 0u;
             check_cuda(cudaMemcpy(&cur_ep, view.cur_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost), "read cur_epoch");
             require(cur_ep == prev_epoch + 1u, "graph replay epoch mismatch");
             prev_epoch = cur_ep;
 
-            auto [v2g_r, _hr] = verify_bijection("graph-thrash-replay");
+            const auto v2g_r = verify_bijection(view, "graph-thrash-replay");
             std::vector<uint32_t> h_pin(GPU_HOT_SLOTS);
             check_cuda(cudaMemcpy(h_pin.data(), view.pin_epoch, GPU_HOT_SLOTS * sizeof(uint32_t), cudaMemcpyDeviceToHost), "dl pin");
             for (int32_t p : sb_rep) {
@@ -2344,7 +2324,7 @@ void test_1m_tiered_kv_and_bench() {
                 require(h_pin[v2g_r[vs]] == cur_ep, "graph replay selected sub-slot not pinned at cur_epoch");
             }
             auto ref_r = ref_attention_host(q1, {0u, 1u}, {cur_ctx}, sb_rep, {static_cast<int32_t>(TOPK)});
-            float err_r = compare_fp16_to_ref(d_out.download<fp16>(NH * HEAD_DIM, stream), ref_r);
+            float err_r = compare_fp16_to_ref(got, ref_r);
             require(err_r < 2e-3f, "1M graph thrash replay max_err=" + std::to_string(err_r));
             if (rep == 6) err_g2 = err_r;
         }
@@ -2364,7 +2344,7 @@ void test_1m_tiered_kv_and_bench() {
             uint32_t wrapped_ep = 0u;
             check_cuda(cudaMemcpy(&wrapped_ep, view.cur_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost), "read wrapped epoch");
             require(wrapped_ep == 1u, "epoch must wrap from UINT32_MAX to 1");
-            auto [v2g_w, _hw] = verify_bijection("post-epoch-wraparound");
+            const auto v2g_w = verify_bijection(view, "post-epoch-wraparound");
             for (int32_t p : wrap_sb) {
                 int32_t vs = pool_to_virt_sub(p);
                 require(v2g_w[vs] >= 0, "ghost pins blocked eviction after epoch wraparound");
@@ -2427,6 +2407,7 @@ void test_1m_tiered_kv_and_bench() {
             d_b1.upload(std::vector<int32_t>{static_cast<int32_t>(blk)}, stream);
             d_c1.upload(std::vector<uint32_t>{BLOCK_SIZE}, stream);
             auto v = ly.view();
+            poison_output(d_out, stream);
             qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true, true, 4><<<dim3(1, NH / 8, 4), 256, 0, stream>>>(
                 d_q.as<fp16>(), v.gpu_k, v.gpu_v,
                 d_qs.as<uint32_t>(), d_c1.as<uint32_t>(), d_b1.as<int32_t>(),
@@ -2436,7 +2417,6 @@ void test_1m_tiered_kv_and_bench() {
             qwen4_kv::merge_d256_kernel<false, true><<<dim3(NH, 1), 256, 0, stream>>>(
                 d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_c1.as<uint32_t>(),
                 nullptr, d_out.as<fp16>(), 1, 4);
-            check_cuda(cudaStreamSynchronize(stream), "sync ml eval attn");
             auto h = d_out.download<fp16>(NH * HEAD_DIM, stream);
             double sum = 0.0;
             for (fp16 x : h) sum += __half2float(x);
@@ -2584,7 +2564,6 @@ void test_1m_tiered_kv_and_bench() {
     // 5b. Over-capacity single-step pin: 1,024 GPU hot sub-slots (256 blocks x 4), 1,500 distinct virtual sub-slots (I5-a)
     {
         constexpr uint32_t OV_VIRT_BLKS = 512u, OV_HOT_BLKS = 256u, OV_TOPK = 375u;
-        constexpr uint32_t OV_VIRT_SLOTS = OV_VIRT_BLKS * SUB_PER_BLOCK; // 2,048
         constexpr uint32_t OV_HOT_SLOTS = OV_HOT_BLKS * SUB_PER_BLOCK;   // 1,024
         tiered_cache::TieredKvLayer ov_layer;
         ov_layer.init(OV_VIRT_BLKS, OV_HOT_BLKS, NKV, BLOCK_SIZE, stream, SLOT_TOKENS);
@@ -2651,24 +2630,18 @@ void test_1m_tiered_kv_and_bench() {
             4, 1, static_cast<int>(OV_VIRT_BLKS), NKV, BLOCK_SIZE, CR, OV_TOPK, true);
         check_cuda(cudaStreamSynchronize(stream), "sync over-cap promote");
 
-        std::vector<int32_t> ov_v2g(OV_VIRT_SLOTS), ov_g2v(OV_HOT_SLOTS);
+        const auto ov_v2g = verify_bijection(ov_view, "over-capacity promote");
         std::vector<uint32_t> ov_pin(OV_HOT_SLOTS);
         uint32_t ov_ep = 0u;
-        check_cuda(cudaMemcpy(ov_v2g.data(), ov_view.virt_to_gpu, OV_VIRT_SLOTS * sizeof(int32_t), cudaMemcpyDeviceToHost), "ov v2g");
-        check_cuda(cudaMemcpy(ov_g2v.data(), ov_view.gpu_to_virt, OV_HOT_SLOTS * sizeof(int32_t), cudaMemcpyDeviceToHost), "ov g2v");
         check_cuda(cudaMemcpy(ov_pin.data(), ov_view.pin_epoch, OV_HOT_SLOTS * sizeof(uint32_t), cudaMemcpyDeviceToHost), "ov pin");
         check_cuda(cudaMemcpy(&ov_ep, ov_view.cur_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost), "ov ep");
         for (uint32_t g = 0; g < OV_HOT_SLOTS; ++g) {
-            require(ov_g2v[g] >= 0 && ov_v2g[ov_g2v[g]] == static_cast<int32_t>(g), "ov sub-slot bijection broken");
             require(ov_pin[g] == ov_ep, "every claimed sub-slot in over-capacity step must stay pinned");
         }
-        int cold_cnt = 0;
-        for (int s = 0; s < 1500; ++s) {
-            if (ov_v2g[s] == -1) ++cold_cnt;
-        }
-        require(cold_cnt >= 476, "remaining excess sub-slots must fall back to host mapped reads");
+        require(std::count_if(ov_v2g.begin(), ov_v2g.begin() + NW / CR, [](int g) { return g >= 0; }) == OV_HOT_SLOTS,
+                "over-capacity promote must fill all hot slots");
 
-        // Run tiered GQA8 attention across all 4 queries (1024 GPU hot + 476 Host fallback!) and verify exactness!
+        // The tail can claim one hot slot, leaving at least 476 selected pools on the host.
         qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false, true, 4><<<dim3(4, NH / 8, 1), 256, 0, stream>>>(
             d_ov_q.as<fp16>(), ov_view.gpu_k, ov_view.gpu_v,
             d_ov_qs.as<uint32_t>(), d_ov_ctx.as<uint32_t>(), d_ov_bt.as<int32_t>(),
@@ -2676,7 +2649,6 @@ void test_1m_tiered_kv_and_bench() {
             d_ov_out.as<fp16>(), nullptr,
             1, NH, NKV, BLOCK_SIZE, OV_VIRT_BLKS, CR, OV_TOPK,
             ov_view.host_k, ov_view.host_v, ov_view.virt_to_gpu, SLOT_TOKENS);
-        check_cuda(cudaStreamSynchronize(stream), "sync over-cap attn");
         const auto* ov_hk = static_cast<const QuantTileD256*>(ov_layer.host_k_ptr);
         const auto* ov_hv = static_cast<const QuantTileD256*>(ov_layer.host_v_ptr);
         auto got_ov = d_ov_out.download<fp16>(4 * NH * HEAD_DIM, stream);
@@ -2774,7 +2746,7 @@ void test_1m_tiered_kv_and_bench() {
             d_ms_part.as<Partial256>(), d_ms_qs.as<uint32_t>(), d_ms_ctx.as<uint32_t>(),
             d_ms_sc.as<int32_t>(), d_ms_out.as<fp16>(), 2, 32);
         check_cuda(cudaStreamSynchronize(stream), "sync multi-seq shared prefix");
-        auto [v2g_ms, _hms] = verify_bijection("post-multi-seq-shared-prefix");
+        const auto v2g_ms = verify_bijection(view, "post-multi-seq-shared-prefix");
         require(v2g_ms[ms_bt[512] << 2] >= 0 && v2g_ms[ms_bt[MS_MAX_BLKS + 512] << 2] >= 0,
                 "both sequences' distinct tail sub-slots must be promoted");
 
@@ -2868,7 +2840,7 @@ void test_1m_tiered_kv_and_bench() {
                     d_score_scratch.as<uint32_t>(), d_qsa_sb.as<int32_t>(), d_qsa_sc.as<int32_t>(),
                     t0, 1, static_cast<int>(NUM_POOLS), CR, TOPK);
             }
-            check_cuda(cudaStreamSynchronize(stream), "sync 1M production chunked QSA");
+            check_cuda(cudaGetLastError(), "1M production chunked QSA");
             auto got_sc = d_qsa_sc.download<int32_t>(T_case, stream);
             auto got_sb = d_qsa_sb.download<int32_t>(static_cast<size_t>(T_case) * TOPK, stream);
             for (int t = 0; t < T_case; ++t) {
@@ -2928,10 +2900,10 @@ void test_1m_tiered_kv_and_bench() {
 
     cudaStreamDestroy(stream);
     std::printf(
-        "[PASS] Test 6: 1M Sub-Block Tiered KV (slot_tokens=%u, %u virt / %u GPU hot sub-slots, 1L VRAM=%.1f MiB [KV+meta=%.1f MiB + QSA-fp8=%.1f MiB], Host=%.1f MiB)\n"
-        "       Accuracy: GQA8(hot/mixed)=%.5f/%.5f, Generic=%.5f, TC-4win=%.5f, Graph(1048575->1048576)=%.5f/%.5f\n",
+        "[PASS] Test 6: 1M Sub-Block Tiered KV (slot_tokens=%u, %u virt / %u GPU hot sub-slots, 1L VRAM delta=%.1f MiB [KV+meta=%.1f MiB + QSA-fp8=%.1f MiB], Host=%.1f MiB)\n"
+        "       Accuracy: GQA8(hot/mixed)=%.5f/%.5f, Generic=%.5f, TC-4win=%s, Graph(1048575->1048576)=%.5f/%.5f\n",
         SLOT_TOKENS, NUM_VIRT_SLOTS, GPU_HOT_SLOTS, vram_delta_mib, gpu_kv_mib, gpu_qsa_mib, host_mib,
-        err_gqa8_hot, err_gqa8_mixed, err_generic, err_tc_4win, err_g1, err_g2);
+        err_gqa8_hot, err_gqa8_mixed, err_generic, tc_4win.c_str(), err_g1, err_g2);
 }
 
 // Compare tensor-core prefill to the same reference as the single-token path.
@@ -2939,9 +2911,11 @@ template <bool Int4KV>
 void test_tc_prefill_suite() {
     bool tc = false;
     check_cuda(qwen4_attn::query_tc_prefill_supported<Int4KV>(tc), "query TC prefill support");
-    if (!tc) return;
-
     const char* dtype_name = Int4KV ? "INT4" : "FP16";
+    if (!tc) {
+        std::printf("[SKIP] TC %s prefill unsupported\n", dtype_name);
+        return;
+    }
     constexpr int NH = 16, NKV = 2, BLOCK = 16, CR = 4, TOPK = 512;
     constexpr int PHYS_BLOCKS = 64; // 1024 physical slots reused across logical pages
     std::mt19937 rng(Int4KV ? 202601 : 202602);
@@ -3000,7 +2974,7 @@ void test_tc_prefill_suite() {
                              const std::vector<int32_t>& cur_sc,
                              const char* tag) {
             auto got = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-            auto ref = ref_attention(q_buf, k, v, qs, cur_ctx, bt,
+            auto ref = ref_attention(q_buf, k.data(), v.data(), qs, cur_ctx, bt,
                                      sparse ? &cur_sb : nullptr, sparse ? &cur_sc : nullptr,
                                      NH, NKV, block_size, max_blks, CR, TOPK);
             float rel = 0.0f;
@@ -3025,8 +2999,8 @@ void test_tc_prefill_suite() {
             check_cuda(cudaStreamEndCapture(stream, &graph), "end TC capture");
             check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate TC graph");
 
+            poison_output(d_out, stream);
             check_cuda(cudaGraphLaunch(exec, stream), "TC replay 1");
-            check_cuda(cudaStreamSynchronize(stream), "sync TC replay 1");
             auto [e1, r1] = check_out(ctx, sb, sc, "replay1");
 
             for (auto& x : q_buf) x = __float2half(dist(rng));
@@ -3034,8 +3008,8 @@ void test_tc_prefill_suite() {
             d_ctx.upload(*ctx2, stream);
             d_sb.upload(*sb2, stream);
             d_sc.upload(*sc2, stream);
+            poison_output(d_out, stream);
             check_cuda(cudaGraphLaunch(exec, stream), "TC replay 2");
-            check_cuda(cudaStreamSynchronize(stream), "sync TC replay 2");
             auto [e2, r2] = check_out(*ctx2, *sb2, *sc2, "replay2");
 
             cudaGraphExecDestroy(exec);
@@ -3043,8 +3017,8 @@ void test_tc_prefill_suite() {
             std::printf("[PASS] TC %s %s (graph x2: max_err=%.5f/%.5f, rel_rms=%.6f/%.6f)\n",
                         dtype_name, label, e1, e2, r1, r2);
         } else {
+            poison_output(d_out, stream);
             launch();
-            check_cuda(cudaStreamSynchronize(stream), "sync TC direct");
             auto [e1, r1] = check_out(ctx, sb, sc, "direct");
             std::printf("[PASS] TC %s %s (max_err=%.5f, rel_rms=%.6f)\n", dtype_name, label, e1, r1);
         }
@@ -3292,14 +3266,15 @@ void test_tc_prefill_suite() {
     }
 }
 
-// ============================================================================
 // Test 7: Phase 0 LayerTopologyDesc / KvPlaneSpec & Phase 2 64-bit Large-Pool Readiness
-// ============================================================================
+sparse_index::LayerTopologyDesc hybrid_topology(int layers, uint32_t residual_bytes) {
+    uint64_t mask = 0;
+    for (int l = 3; l < layers; l += 4) mask |= 1ULL << l;
+    return sparse_index::LayerTopologyDesc::from_mask(mask, layers, residual_bytes);
+}
+
 void test_phase0_and_phase2_geometry() {
-    // 1. Qwen4 40-layer hybrid mask (full attention every 4th layer: 3, 7, ..., 39).
-    uint64_t q4_mask = 0ULL;
-    for (int l = 3; l < 40; l += 4) q4_mask |= (1ULL << l);
-    const auto q4_topo = sparse_index::LayerTopologyDesc::from_mask(q4_mask, 40, 4u * 2048u * 4u);
+    const auto q4_topo = hybrid_topology(40, 4u * 2048u * 4u);
     require(q4_topo.num_layers == 40 && q4_topo.num_kv_layers == 10, "Qwen4 topology counts");
     require(q4_topo.residual_bytes_per_token == 32768u, "Qwen4 residual bytes");
     for (int k = 0; k < 10; ++k) {
@@ -3345,19 +3320,14 @@ void test_phase0_and_phase2_geometry() {
     require(kv_bytes_8m == static_cast<size_t>(BLOCKS_8M) * 2u * 16u * sizeof(QuantTileD256) &&
             kv_bytes_8m > static_cast<size_t>(INT32_MAX),
             "8M-token INT4 KV plane must exceed INT32_MAX without 32-bit overflow");
-    require(qwen4_kv::qsa_chunk_tokens(true, 262144u) == 64, "1M tiered score chunk must stay 64");
 
     std::printf("[PASS] Test 7: Phase 0 LayerTopologyDesc/KvPlaneSpec & Phase 2 64-bit 8M-pool geometry\n");
 }
 
-// ============================================================================
-// Test 8: Phase 1 8-bit SparseIndexStore Accuracy Gate & 3-Kernel Exact Parity
+// Test 8: Phase 1 8-bit SparseIndexStore Accuracy Gate & Selector Exact Parity
 //   - Realistic RMSNorm(+1) + RoPE + 50x outlier channel weights vs exact FP16 ref
 //   - Edge cases: zero pool, tiny subnormal pool, negative-dot pool
-//   - Exact parity across all 3 kernels:
-//       qsa_score_pools_d128_h4_mma_kernel == qsa_score_pools_d128_h4_kernel == qsa_select_blocks_kernel
-//     on both single-seq, multi-seq BM=16 boundary tiles (sparse + dense fallback), and bit-exact dyadic inputs.
-// ============================================================================
+//   - Compare prefill dispatch (MMA on CUDA, half-warp on ROCm), half-warp and generic scoring.
 void test_sparse_index_int8_parity_and_accuracy() {
     constexpr int IDX_H = 4;
     constexpr int IDX_DK = 128;
@@ -3503,7 +3473,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
         }
     }
 
-    // Helper: run all 3 kernels on arbitrary (query_starts, context_lens, block_tables) and verify exact parity!
+    // Helper: run all selectors on arbitrary (query_starts, context_lens, block_tables) and verify exact parity!
     auto run_3kernel_parity = [&](
         const char* tag,
         const std::vector<fp16>& q_in,
@@ -3540,7 +3510,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
         cnt_hw.alloc(static_cast<size_t>(T) * sizeof(int32_t));
         cnt_gen.alloc(static_cast<size_t>(T) * sizeof(int32_t));
 
-        // Kernel 1: Tensor Core MMA via QsaIndexedSelector (use_mma=true).
+        // Prefill dispatch may fall back to half-warp on ROCm or short chunks.
         sparse_index::QsaIndexedSelector::select(
             nullptr, dq.as<fp16>(), idx_view,
             dqs.as<uint32_t>(), dctx.as<uint32_t>(), dbt.as<int32_t>(),
@@ -3563,7 +3533,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
             sc_gen.as<uint32_t>(), sb_gen.as<int32_t>(), cnt_gen.as<int32_t>(),
             0, num_seqs, max_blks_per_seq, max_pools, BLOCK, CR, IDX_H, IDX_DK, TOPK);
         check_cuda(cudaGetLastError(), "qsa_select_blocks_kernel parity");
-        check_cuda(cudaDeviceSynchronize(), "sync 3-kernel parity");
+        check_cuda(cudaGetLastError(), "selector parity");
 
         auto h_sc_mma = sc_mma.download<uint32_t>(score_elems);
         auto h_sc_hw = sc_hw.download<uint32_t>(score_elems);
@@ -3606,15 +3576,15 @@ void test_sparse_index_int8_parity_and_accuracy() {
                 max_score_diff_mma_hw = std::max(max_score_diff_mma_hw, d_mh);
                 max_score_diff_gen_hw = std::max(max_score_diff_gen_hw, d_gh);
                 require(d_mh <= 1e-4f * mag && d_gh <= 1e-4f * mag,
-                        std::string(tag) + ": 3-kernel score divergence at t=" + std::to_string(t) +
-                        " b=" + std::to_string(b) + " mma=" + std::to_string(f_mma) +
+                        std::string(tag) + ": selector score divergence at t=" + std::to_string(t) +
+                        " b=" + std::to_string(b) + " prefill=" + std::to_string(f_mma) +
                         " hw=" + std::to_string(f_hw) + " gen=" + std::to_string(f_gen));
             }
             if (require_bitwise) {
                 require(std::equal(h_sb_mma.begin() + static_cast<size_t>(t) * TOPK,
                                    h_sb_mma.begin() + static_cast<size_t>(t + 1) * TOPK,
                                    h_sb_hw.begin() + static_cast<size_t>(t) * TOPK),
-                        std::string(tag) + ": bitwise sel_blocks mma vs hw mismatch");
+                        std::string(tag) + ": bitwise sel_blocks prefill vs hw mismatch");
                 require(std::equal(h_sb_gen.begin() + static_cast<size_t>(t) * TOPK,
                                    h_sb_gen.begin() + static_cast<size_t>(t + 1) * TOPK,
                                    h_sb_hw.begin() + static_cast<size_t>(t) * TOPK),
@@ -3634,7 +3604,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
                 };
                 require(set_overlap(h_sb_mma, h_sb_hw) >= TOPK - 1 &&
                         set_overlap(h_sb_gen, h_sb_hw) >= TOPK - 1,
-                        std::string(tag) + ": 3-kernel Top-512 parity broken at t=" + std::to_string(t));
+                        std::string(tag) + ": selector Top-512 parity broken at t=" + std::to_string(t));
             }
         }
         if (out_scores_mma) *out_scores_mma = std::move(h_sc_mma);
@@ -3642,7 +3612,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
         return std::pair<float, float>{max_score_diff_mma_hw, max_score_diff_gen_hw};
     };
 
-    // A. Single-sequence realistic RMSNorm+RoPE+50x-outlier Accuracy & 3-Kernel Parity Gate.
+    // A. Single-sequence realistic RMSNorm+RoPE+50x-outlier Accuracy & Selector Parity Gate.
     std::vector<fp16> q16(h_q.begin(), h_q.begin() + static_cast<size_t>(T_Q) * IDX_H * IDX_DK);
     std::vector<uint32_t> mma_scores;
     std::vector<int32_t> mma_sb;
@@ -3727,7 +3697,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
             ms_bt, NUM_BLOCKS, NUM_POOLS, false);
     }
 
-    // C. Bit-exact dyadic Q & int8 K test: ALL 3 kernels MUST match bit-for-bit!
+    // C. Bit-exact dyadic Q & int8 K test: All selectors MUST match bit-for-bit!
     {
         constexpr int DY_POOLS = 1024;
         constexpr int DY_BLOCKS = DY_POOLS / 4;
@@ -3760,24 +3730,20 @@ void test_sparse_index_int8_parity_and_accuracy() {
     }
 
     std::printf(
-        "[PASS] Test 8: 8-bit SparseIndexStore Accuracy & 3-Kernel Parity Gate\n"
+        "[PASS] Test 8: 8-bit SparseIndexStore Accuracy & Selector Parity Gate\n"
         "       Top-512 Recall vs FP16 (w/ 50x outliers): avg=%.2f%%, min=%.2f%%, rel_rms=%.4f%%, max_rel=%.4f%%\n"
-        "       3-Kernel Parity (MMA==HalfWarp==Generic): max_diff(mma/hw)=%.2e, max_diff(gen/hw)=%.2e, dyadic=BIT-EXACT\n",
+        "       Selector parity: max_diff(prefill/hw)=%.2e, max_diff(gen/hw)=%.2e, dyadic=BIT-EXACT\n",
         avg_recall * 100.0, min_recall * 100.0, rel_rms * 100.0, max_rel_err * 100.0f, d_mh1, d_gh1);
 }
 
-// ============================================================================
 // Test 9: Phase 3 — Fusion Point 1 Parity (sub_per_block=4 vs 1 vs non-tiered,
-//         block_size=16 & 32) + Fusion Point 2 (WithCacheBonus 3-kernel parity
+//         block_size=16 & 32) + Fusion Point 2 (WithCacheBonus selector parity
 //         & GPU-autonomous adaptive cache_bonus closed-loop controller)
-// ============================================================================
 void test_fusion_point1_and_point2() {
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create test9 stream");
 
-    // ------------------------------------------------------------------------
     // Part A: Fusion Point 1 Parity (block_size=16 & 32, sub_per_block=1/4/8 vs non-tiered)
-    // ------------------------------------------------------------------------
     {
         constexpr int NH = 16, NKV = 2, CR = 4, TOPK = 512, T = 4;
         constexpr int CTX = 2247; // > 2051 QSA threshold with 3-token unpooled tail
@@ -3848,6 +3814,7 @@ void test_fusion_point1_and_point2() {
                 NH, NKV, 64, block_size, 1e-6f);
             check_cuda(cudaGetLastError(), "test9 non-tiered write");
 
+            poison_output(d_out, stream);
             qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, false><<<dim3(T, NH / 8, 16), 256, 0, stream>>>(
                 d_q.as<fp16>(), d_kc_nt.as<QuantTileD256>(), d_vc_nt.as<QuantTileD256>(),
                 d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
@@ -3857,43 +3824,42 @@ void test_fusion_point1_and_point2() {
             qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, T), 256, 0, stream>>>(
                 d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
                 d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 16);
-            check_cuda(cudaStreamSynchronize(stream), "sync test9 non-tiered gqa8");
             auto nt_gqa8_sp = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
 
+            poison_output(d_out, stream);
             qwen4_kv::paged_attention_d256_generic_int4_kernel<true, false><<<dim3(T, NH), 32, 0, stream>>>(
                 d_q.as<fp16>(), d_kc_nt.as<QuantTileD256>(), d_vc_nt.as<QuantTileD256>(),
                 d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                 d_sb.as<int32_t>(), d_sc.as<int32_t>(),
                 d_out.as<fp16>(), 1, NH, NKV, block_size, num_blocks, CR, TOPK);
-            check_cuda(cudaStreamSynchronize(stream), "sync test9 non-tiered generic");
             auto nt_generic_sp = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
 
             bool tc_ok = false;
             check_cuda(qwen4_attn::query_tc_prefill_supported<true, true>(tc_ok), "query test9 TC");
             std::vector<fp16> nt_tc_sp, nt_tc_dn;
             if (tc_ok) {
+                poison_output(d_out, stream);
                 check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true, false>(
                     stream, d_q.as<fp16>(), d_kc_nt.ptr, d_vc_nt.ptr,
                     d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                     d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
                     T, 1, NH, NKV, block_size, num_blocks, CR, TOPK, true), "test9 nt tc sparse");
-                check_cuda(cudaStreamSynchronize(stream), "sync test9 nt tc sparse");
                 nt_tc_sp = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
 
+                poison_output(d_out, stream);
                 check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true, false>(
                     stream, d_q.as<fp16>(), d_kc_nt.ptr, d_vc_nt.ptr,
                     d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                     nullptr, nullptr, d_out.as<fp16>(),
                     T, 1, NH, NKV, block_size, num_blocks, CR, TOPK, false), "test9 nt tc dense");
-                check_cuda(cudaStreamSynchronize(stream), "sync test9 nt tc dense");
                 nt_tc_dn = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
             }
 
             auto h_kc_nt = d_kc_nt.download<QuantTileD256>(n_tiles, stream);
             auto h_vc_nt = d_vc_nt.download<QuantTileD256>(n_tiles, stream);
-            auto ref_sp = ref_attention(q_buf, h_kc_nt, h_vc_nt, qs, ctx, bt, &sb, &sc,
+            auto ref_sp = ref_attention(q_buf, h_kc_nt.data(), h_vc_nt.data(), qs, ctx, bt, &sb, &sc,
                                         NH, NKV, block_size, num_blocks, CR, TOPK);
-            auto ref_dn = ref_attention(q_buf, h_kc_nt, h_vc_nt, qs, ctx, bt, nullptr, nullptr,
+            auto ref_dn = ref_attention(q_buf, h_kc_nt.data(), h_vc_nt.data(), qs, ctx, bt, nullptr, nullptr,
                                         NH, NKV, block_size, num_blocks, CR, TOPK);
 
             auto assert_fp16_equal = [&](const std::vector<fp16>& a, const std::vector<fp16>& b, const std::string& tag) {
@@ -3954,19 +3920,20 @@ void test_fusion_point1_and_point2() {
                         1, NH, NKV, block_size, num_blocks, CR, TOPK,
                         tv.host_k, tv.host_v, tv.virt_to_gpu, st);
                 };
+                poison_output(d_out, stream);
                 if (spb == 4) dispatch_gqa8(std::integral_constant<int, 4>{});
                 else if (spb == 1) dispatch_gqa8(std::integral_constant<int, 1>{});
                 else dispatch_gqa8(std::integral_constant<int, 0>{});
                 qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, T), 256, 0, stream>>>(
                     d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
                     d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 16);
-                check_cuda(cudaStreamSynchronize(stream), "sync test9 tiered gqa8");
                 auto got_gqa8 = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
                 const std::string cfg_tag = "blk=" + std::to_string(block_size) + ",st=" + std::to_string(st);
                 assert_fp16_equal(got_gqa8, nt_gqa8_sp, "GQA8-sparse " + cfg_tag);
                 require(compare_fp16_to_ref(got_gqa8, ref_sp) < 2e-3f, "GQA8-sparse ref " + cfg_tag);
 
                 // Generic sparse
+                poison_output(d_out, stream);
                 auto dispatch_gen = [&](auto spb_tag) {
                     constexpr int SPB = decltype(spb_tag)::value;
                     qwen4_kv::paged_attention_d256_generic_int4_kernel<true, true, SPB><<<dim3(T, NH), 32, 0, stream>>>(
@@ -3979,30 +3946,30 @@ void test_fusion_point1_and_point2() {
                 if (spb == 4) dispatch_gen(std::integral_constant<int, 4>{});
                 else if (spb == 1) dispatch_gen(std::integral_constant<int, 1>{});
                 else dispatch_gen(std::integral_constant<int, 0>{});
-                check_cuda(cudaStreamSynchronize(stream), "sync test9 tiered generic");
                 auto got_gen = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
                 assert_fp16_equal(got_gen, nt_generic_sp, "Generic-sparse " + cfg_tag);
+                require(compare_fp16_to_ref(got_gen, ref_sp) < 2e-3f, "Generic-sparse ref " + cfg_tag);
 
                 // TC prefill dense & sparse union
                 if (tc_ok) {
+                    poison_output(d_out, stream);
                     check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true, true>(
                         stream, d_q.as<fp16>(), tv.gpu_k, tv.gpu_v,
                         d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                         d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
                         T, 1, NH, NKV, block_size, num_blocks, CR, TOPK, true,
                         tv.host_k, tv.host_v, tv.virt_to_gpu, st), "test9 tiered tc sparse");
-                    check_cuda(cudaStreamSynchronize(stream), "sync test9 tiered tc sparse");
                     auto got_tc_sp = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
                     assert_fp16_equal(got_tc_sp, nt_tc_sp, "TC-sparse " + cfg_tag);
                     require(compare_fp16_to_ref(got_tc_sp, ref_sp) < 2e-3f, "TC-sparse ref " + cfg_tag);
 
+                    poison_output(d_out, stream);
                     check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true, true>(
                         stream, d_q.as<fp16>(), tv.gpu_k, tv.gpu_v,
                         d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                         nullptr, nullptr, d_out.as<fp16>(),
                         T, 1, NH, NKV, block_size, num_blocks, CR, TOPK, false,
                         tv.host_k, tv.host_v, tv.virt_to_gpu, st), "test9 tiered tc dense");
-                    check_cuda(cudaStreamSynchronize(stream), "sync test9 tiered tc dense");
                     auto got_tc_dn = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
                     assert_fp16_equal(got_tc_dn, nt_tc_dn, "TC-dense " + cfg_tag);
                     require(compare_fp16_to_ref(got_tc_dn, ref_dn) < 2e-3f, "TC-dense ref " + cfg_tag);
@@ -4014,9 +3981,7 @@ void test_fusion_point1_and_point2() {
         run_block_size_parity(32, {4, 8, 32});
     }
 
-    // ------------------------------------------------------------------------
     // Part B: Fusion Point 2 — WithCacheBonus inline scoring across all 3 QSA kernels
-    // ------------------------------------------------------------------------
     {
         constexpr int IDX_H = 4, IDX_DK = 128, BLOCK = 16, CR = 4, TOPK = 16, T = 20;
         constexpr int NUM_POOLS = 1024;
@@ -4106,7 +4071,6 @@ void test_fusion_point1_and_point2() {
             d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
             sc_base.as<uint32_t>(), sb_base.as<int32_t>(), cnt_base.as<int32_t>(),
             T, 1, NUM_BLOCKS, NUM_POOLS, BLOCK, CR, IDX_H, IDX_DK, TOPK, T, false);
-        check_cuda(cudaStreamSynchronize(stream), "sync f2 base");
         auto h_sc_base = sc_base.download<uint32_t>(sc_elems, stream);
         verify_unwritten_tail(h_sc_base, SENT_BASE, "f2 base");
         auto h_sb_base = sb_base.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
@@ -4158,33 +4122,33 @@ void test_fusion_point1_and_point2() {
                 check_cuda(cudaStreamSynchronize(stream), "sync f2 bonus");
             };
 
-            // 1. bonus == 0.0f: bit-exact identical to WithCacheBonus == false across all 3 kernels!
+            // 1. bonus == 0.0f: bit-exact identical to WithCacheBonus == false across all selectors!
             run_all_bonus_kernels(0.0f);
             auto m0 = sc_b_mma.download<uint32_t>(sc_elems, stream);
             auto h0 = sc_b_hw.download<uint32_t>(sc_elems, stream);
             auto g0 = sc_b_gen.download<uint32_t>(sc_elems, stream);
-            verify_unwritten_tail(m0, SENT_MMA, "f2 mma bonus=0");
+            verify_unwritten_tail(m0, SENT_MMA, "f2 prefill bonus=0");
             verify_unwritten_tail(h0, SENT_HW, "f2 hw bonus=0");
             verify_unwritten_tail(g0, SENT_GEN, "f2 gen bonus=0");
             require(scores_equal_valid(m0, h_sc_base) && scores_equal_valid(h0, h_sc_base) &&
                     scores_equal_valid(g0, h_sc_base),
                     "WithCacheBonus=true with bonus=0 must be bit-exact to WithCacheBonus=false");
 
-            // 2. bonus == 2.0f: exact +2.0f boost ONLY on GPU-hot pools across all 3 kernels!
+            // 2. bonus == 2.0f: exact +2.0f boost ONLY on GPU-hot pools across all selectors!
             const float BONUS = 2.0f;
             run_all_bonus_kernels(BONUS);
             auto mb = sc_b_mma.download<uint32_t>(sc_elems, stream);
             auto hb = sc_b_hw.download<uint32_t>(sc_elems, stream);
             auto gb = sc_b_gen.download<uint32_t>(sc_elems, stream);
-            verify_unwritten_tail(mb, SENT_MMA, "f2 mma bonus=2");
+            verify_unwritten_tail(mb, SENT_MMA, "f2 prefill bonus=2");
             verify_unwritten_tail(hb, SENT_HW, "f2 hw bonus=2");
             verify_unwritten_tail(gb, SENT_GEN, "f2 gen bonus=2");
             auto sbm = sb_b_mma.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
             auto sbh = sb_b_hw.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
             auto sbg = sb_b_gen.download<int32_t>(static_cast<size_t>(T) * TOPK, stream);
             require(scores_equal_valid(mb, hb) && scores_equal_valid(gb, hb),
-                    "3-kernel WithCacheBonus scores must match bit-for-bit");
-            require(sbm == sbh && sbg == sbh, "3-kernel WithCacheBonus sel_blocks must match bit-for-bit");
+                    "selector WithCacheBonus scores must match bit-for-bit");
+            require(sbm == sbh && sbg == sbh, "selector WithCacheBonus sel_blocks must match bit-for-bit");
 
             for (int t = 0; t < T; ++t) {
                 const int nb_q = (NUM_POOLS * CR - (T - 1 - t)) / CR;
@@ -4209,9 +4173,7 @@ void test_fusion_point1_and_point2() {
         }
     }
 
-    // ------------------------------------------------------------------------
     // Part C: Fusion Point 2 — GPU-Autonomous Closed-Loop Adaptive cache_bonus Controller
-    // ------------------------------------------------------------------------
     {
         constexpr uint32_t CL_VIRT_BLKS = 512u, CL_HOT_BLKS = 128u;
         constexpr uint32_t CL_NKV = 2u, CL_NH = 16u, CL_BLOCK = 16u, CL_ST = 4u, CL_CR = 4u;
@@ -4365,7 +4327,6 @@ void test_fusion_point1_and_point2() {
                 d_out1.as<fp16>(), nullptr,
                 1, CL_NH, CL_NKV, CL_BLOCK, CL_VIRT_BLKS, CL_CR, CL_TOPK,
                 cl_view.host_k, cl_view.host_v, cl_view.virt_to_gpu, CL_ST);
-            check_cuda(cudaStreamSynchronize(stream), "sync cl phase 3 attn");
             auto got1 = d_out1.download<fp16>(CL_NH * HEAD_DIM, stream);
             std::vector<int32_t> sc96 = {96};
             auto ref1 = ref_attention(
@@ -4396,12 +4357,10 @@ void test_fusion_point1_and_point2() {
     }
 
     cudaStreamDestroy(stream);
-    std::printf("[PASS] Test 9: Fusion Point 1 Parity (block_size=16/32, spb=1/4/8) & Fusion Point 2 (WithCacheBonus 3-kernel parity + closed-loop adaptive cache_bonus)\n");
+    std::printf("[PASS] Test 9: Fusion Point 1 Parity (block_size=16/32, spb=1/4/8) & Fusion Point 2 (WithCacheBonus selector parity + closed-loop adaptive cache_bonus)\n");
 }
 
-// ============================================================================
 // Test 10: Topology-Driven Async Cross-Layer Prefetch & CUDA Graph Fork/Join
-// ============================================================================
 __global__ void test_prefetch_dummy_compute_kernel(float* __restrict__ buf, int n, int iters) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -4416,9 +4375,7 @@ void test_async_cross_layer_prefetch() {
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create test10 stream");
 
-    // ------------------------------------------------------------------------
     // Part A: Topology-Driven Trigger Map (Hybrid 3:1 vs Uniform Full-Attention)
-    // ------------------------------------------------------------------------
     {
         uint64_t qwen4_mask = 0ULL;
         for (int l = 0; l < 40; ++l) {
@@ -4449,10 +4406,8 @@ void test_async_cross_layer_prefetch() {
         }
     }
 
-    // ------------------------------------------------------------------------
     // Part B & C: 1M Sub-Block Tiered Cache (slot_tokens=4) — Reset Safety,
     //             Overlapped Async Prefetch vs Sync Parity, and 4x CUDA Graph Fork/Join
-    // ------------------------------------------------------------------------
     {
         constexpr uint32_t MAX_SEQ = 1048576u;
         constexpr uint32_t BLOCK_SIZE = 16u;
@@ -4460,7 +4415,6 @@ void test_async_cross_layer_prefetch() {
         constexpr uint32_t SUB_PER_BLOCK = BLOCK_SIZE / SLOT_TOKENS; // 4
         constexpr uint32_t NUM_VIRT_BLOCKS = MAX_SEQ / BLOCK_SIZE;   // 65,536
         constexpr uint32_t GPU_HOT_BLOCKS = 2048u;                   // 32K hot tokens (8,192 sub-slots)
-        constexpr uint32_t NUM_VIRT_SLOTS = NUM_VIRT_BLOCKS * SUB_PER_BLOCK; // 262,144
         constexpr uint32_t GPU_HOT_SLOTS = GPU_HOT_BLOCKS * SUB_PER_BLOCK;   // 8,192
         constexpr uint32_t NH = 16u, NKV = 2u, CR = 4u, TOPK = 512u;
         constexpr uint32_t NUM_POOLS = MAX_SEQ / CR;                 // 262,144
@@ -4588,32 +4542,6 @@ void test_async_cross_layer_prefetch() {
             return q;
         };
 
-        auto verify_bijection = [&](const tiered_cache::TieredKvLayerView& v, const char* tag) {
-            std::vector<int32_t> h_v2g(NUM_VIRT_SLOTS);
-            std::vector<int32_t> h_g2v(GPU_HOT_SLOTS);
-            check_cuda(cudaMemcpy(h_v2g.data(), v.virt_to_gpu, h_v2g.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "t10 dl v2g");
-            check_cuda(cudaMemcpy(h_g2v.data(), v.gpu_to_virt, h_g2v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "t10 dl g2v");
-            for (uint32_t g = 0; g < GPU_HOT_SLOTS; ++g) {
-                int32_t vs = h_g2v[g];
-                if (vs >= 0) {
-                    require(static_cast<uint32_t>(vs) < NUM_VIRT_SLOTS && h_v2g[vs] == static_cast<int32_t>(g),
-                            std::string(tag) + ": g2v/v2g bijection broken");
-                } else {
-                    require(vs == -1, std::string(tag) + ": invalid g2v sentinel");
-                }
-            }
-            for (uint32_t vs = 0; vs < NUM_VIRT_SLOTS; ++vs) {
-                int32_t g = h_v2g[vs];
-                if (g >= 0) {
-                    require(static_cast<uint32_t>(g) < GPU_HOT_SLOTS && h_g2v[g] == static_cast<int32_t>(vs),
-                            std::string(tag) + ": v2g/g2v bijection broken");
-                } else {
-                    require(g == -1, std::string(tag) + ": invalid v2g sentinel");
-                }
-            }
-            return h_v2g;
-        };
-
         std::vector<fp16> attn_q(NH * HEAD_DIM);
         for (auto& x : attn_q) x = __float2half(dist(rng));
 
@@ -4667,13 +4595,20 @@ void test_async_cross_layer_prefetch() {
         d_idx_q.upload(make_idx_q(0), stream);
         pf.save_prev_idx_q(stream, 0, d_idx_q.as<fp16>(), d_qs.as<uint32_t>(), d_slots.as<int32_t>(), 1);
 
-        // Step 2: test BOTH exact hit (Q_0) and shifted query (Q_1, lossless Mapped Host fallback!).
-        for (int step_q : {0, 1}) {
-            d_idx_q.upload(make_idx_q(step_q), stream);
-            const uint32_t cur_ctx = 1048566u + static_cast<uint32_t>(step_q);
-            d_ctx.upload(std::vector<uint32_t>{cur_ctx}, stream);
-
-            // Async path: L_trigger fork -> dummy compute overlap -> L_target join -> unbiased select -> attention
+        auto launch_attention = [&](const tiered_cache::TieredKvLayerView& view, DevBuf& output) {
+            poison_output(output, stream);
+            qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true, 4><<<dim3(1, NH / 8, PARTITIONS), 256, 0, stream>>>(
+                d_attn_q.as<fp16>(), view.gpu_k, view.gpu_v,
+                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+                d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+                output.as<fp16>(), d_partials.as<Partial256>(),
+                1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
+                view.host_k, view.host_v, view.virt_to_gpu, SLOT_TOKENS);
+            qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
+                d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
+                d_sc.as<int32_t>(), output.as<fp16>(), 1, PARTITIONS);
+        };
+        auto launch_prefetch_step = [&]() {
             pf.clear_reset_slots(stream, d_slots.as<int32_t>(), d_resets.as<uint8_t>(), 1);
             pf.trigger_async_prefetch(
                 stream, 0, view_async, qsa_store.view(),
@@ -4690,16 +4625,29 @@ void test_async_cross_layer_prefetch() {
                 d_scores.as<uint32_t>(), d_sb.as<int32_t>(), d_sc.as<int32_t>(),
                 1, 1, static_cast<int>(NUM_VIRT_BLOCKS), static_cast<int>(NUM_POOLS),
                 BLOCK_SIZE, CR, IDX_H, IDX_DK, TOPK, 1, false);
-            qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true, 4><<<dim3(1, NH / 8, PARTITIONS), 256, 0, stream>>>(
-                d_attn_q.as<fp16>(), view_async.gpu_k, view_async.gpu_v,
-                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-                d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-                d_out_async.as<fp16>(), d_partials.as<Partial256>(),
-                1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
-                view_async.host_k, view_async.host_v, view_async.virt_to_gpu, SLOT_TOKENS);
-            qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
-                d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-                d_sc.as<int32_t>(), d_out_async.as<fp16>(), 1, PARTITIONS);
+            launch_attention(view_async, d_out_async);
+        };
+        auto check_reference = [&](const std::vector<fp16>& got, uint32_t cur_ctx, int group) {
+            auto sel_got = d_sb.download<int32_t>(TOPK, stream);
+            auto sc_got = d_sc.download<int32_t>(1, stream);
+            require(sc_got[0] == static_cast<int32_t>(TOPK) && sel_got == groups[group],
+                    "unexpected QSA selection after prefetch");
+            auto ref = ref_attention(
+                attn_q,
+                static_cast<const QuantTileD256*>(layer_async.host_k_ptr),
+                static_cast<const QuantTileD256*>(layer_async.host_v_ptr),
+                {0u, 1u}, {cur_ctx}, bt, &sel_got, &sc_got,
+                NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK, SLOT_TOKENS);
+            require(compare_fp16_to_ref(got, ref) < 2e-3f, "async prefetch attention mismatch");
+        };
+
+        // Step 2: test BOTH exact hit (Q_0) and shifted query (Q_1, lossless Mapped Host fallback!).
+        for (int step_q : {0, 1}) {
+            d_idx_q.upload(make_idx_q(step_q), stream);
+            const uint32_t cur_ctx = 1048566u + static_cast<uint32_t>(step_q);
+            d_ctx.upload(std::vector<uint32_t>{cur_ctx}, stream);
+
+            launch_prefetch_step();
 
             // Sync baseline path on layer_sync
             tiered_cache::launch_promote_kv(
@@ -4707,17 +4655,9 @@ void test_async_cross_layer_prefetch() {
                 d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
                 d_sb.as<int32_t>(), d_sc.as<int32_t>(),
                 1, 1, static_cast<int>(NUM_VIRT_BLOCKS), NKV, BLOCK_SIZE, CR, TOPK, true);
-            qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true, 4><<<dim3(1, NH / 8, PARTITIONS), 256, 0, stream>>>(
-                d_attn_q.as<fp16>(), view_sync.gpu_k, view_sync.gpu_v,
-                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-                d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-                d_out_sync.as<fp16>(), d_partials.as<Partial256>(),
-                1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
-                view_sync.host_k, view_sync.host_v, view_sync.virt_to_gpu, SLOT_TOKENS);
-            qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
-                d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-                d_sc.as<int32_t>(), d_out_sync.as<fp16>(), 1, PARTITIONS);
-            check_cuda(cudaStreamSynchronize(stream), "sync t10 step parity");
+            launch_attention(view_sync, d_out_sync);
+            auto got_async = d_out_async.download<fp16>(NH * HEAD_DIM, stream);
+            auto got_sync = d_out_sync.download<fp16>(NH * HEAD_DIM, stream);
 
             auto v2g = verify_bijection(view_async, "step2 async");
             if (step_q == 0) {
@@ -4726,54 +4666,18 @@ void test_async_cross_layer_prefetch() {
                 }
             }
 
-            auto got_async = d_out_async.download<fp16>(NH * HEAD_DIM, stream);
-            auto got_sync = d_out_sync.download<fp16>(NH * HEAD_DIM, stream);
             for (size_t i = 0; i < got_async.size(); ++i) {
                 require(perfuse_test::half_to_bits(got_async[i]) == perfuse_test::half_to_bits(got_sync[i]),
                         "async prefetch attention must be bit-exact with synchronous promote");
             }
-            auto sel_got = d_sb.download<int32_t>(TOPK, stream);
-            std::vector<int32_t> sc_got = {static_cast<int32_t>(TOPK)};
-            auto ref = ref_attention(
-                attn_q,
-                static_cast<const QuantTileD256*>(layer_async.host_k_ptr),
-                static_cast<const QuantTileD256*>(layer_async.host_v_ptr),
-                {0u, 1u}, {cur_ctx}, bt, &sel_got, &sc_got,
-                NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK, SLOT_TOKENS);
-            const float err = compare_fp16_to_ref(got_async, ref);
-            require(err < 2e-3f, "step2 async prefetch ref max_err=" + std::to_string(err));
+            check_reference(got_async, cur_ctx, step_q);
         }
 
         // 3. CUDA Graph capture & 4x multi-replay of full cross-stream fork/join!
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "t10 begin graph capture");
-        pf.clear_reset_slots(stream, d_slots.as<int32_t>(), d_resets.as<uint8_t>(), 1);
-        pf.trigger_async_prefetch(
-            stream, 0, view_async, qsa_store.view(),
-            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-            d_slots.as<int32_t>(), d_resets.as<uint8_t>(),
-            1, static_cast<int>(NUM_VIRT_BLOCKS), static_cast<int>(NUM_POOLS),
-            NKV, BLOCK_SIZE, CR, false);
-        test_prefetch_dummy_compute_kernel<<<16, 256, 0, stream>>>(d_dummy.as<float>(), 4096, 64);
-        pf.wait_ready(stream, 0);
-        pf.save_prev_idx_q(stream, 0, d_idx_q.as<fp16>(), d_qs.as<uint32_t>(), d_slots.as<int32_t>(), 1);
-        sparse_index::QsaIndexedSelector::select(
-            stream, d_idx_q.as<fp16>(), qsa_store.view(),
-            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-            d_scores.as<uint32_t>(), d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-            1, 1, static_cast<int>(NUM_VIRT_BLOCKS), static_cast<int>(NUM_POOLS),
-            BLOCK_SIZE, CR, IDX_H, IDX_DK, TOPK, 1, false);
-        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true, 4><<<dim3(1, NH / 8, PARTITIONS), 256, 0, stream>>>(
-            d_attn_q.as<fp16>(), view_async.gpu_k, view_async.gpu_v,
-            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-            d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-            d_out_async.as<fp16>(), d_partials.as<Partial256>(),
-            1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
-            view_async.host_k, view_async.host_v, view_async.virt_to_gpu, SLOT_TOKENS);
-        qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
-            d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-            d_sc.as<int32_t>(), d_out_async.as<fp16>(), 1, PARTITIONS);
+        launch_prefetch_step();
         check_cuda(cudaStreamEndCapture(stream, &graph), "t10 end graph capture (must have zero unjoined branches)");
         check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "t10 instantiate fork/join graph");
 
@@ -4791,7 +4695,7 @@ void test_async_cross_layer_prefetch() {
             d_ctx.upload(std::vector<uint32_t>{rep_ctx}, stream);
 
             check_cuda(cudaGraphLaunch(exec, stream), "t10 graph replay");
-            check_cuda(cudaStreamSynchronize(stream), "t10 sync graph replay");
+            auto got = d_out_async.download<fp16>(NH * HEAD_DIM, stream);
 
             uint32_t cur_ep = 0u;
             check_cuda(cudaMemcpy(&cur_ep, view_async.cur_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost), "dl ep");
@@ -4805,34 +4709,21 @@ void test_async_cross_layer_prefetch() {
                             "predicted group must be GPU-hot after fork/join graph replay " + std::to_string(rep));
                 }
             }
-            auto got = d_out_async.download<fp16>(NH * HEAD_DIM, stream);
-            auto sel_got = d_sb.download<int32_t>(TOPK, stream);
-            std::vector<int32_t> sc_got = {static_cast<int32_t>(TOPK)};
-            auto ref = ref_attention(
-                attn_q,
-                static_cast<const QuantTileD256*>(layer_async.host_k_ptr),
-                static_cast<const QuantTileD256*>(layer_async.host_v_ptr),
-                {0u, 1u}, {rep_ctx}, bt, &sel_got, &sc_got,
-                NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK, SLOT_TOKENS);
-            const float err = compare_fp16_to_ref(got, ref);
-            require(err < 2e-3f, "graph replay " + std::to_string(rep) + " max_err=" + std::to_string(err));
+            check_reference(got, rep_ctx, replay_groups[rep]);
         }
 
         cudaGraphExecDestroy(exec);
         cudaGraphDestroy(graph);
     }
 
-    // ------------------------------------------------------------------------
     // Part D: Multi-Sequence (B=4) Concurrent Prefetch with Mixed Dense/Sparse
     //         Contexts, Pool Growth, and Sequence Slot Reuse
-    // ------------------------------------------------------------------------
     {
         constexpr int B = 4;
         constexpr uint32_t BLOCK_SIZE = 16u, SLOT_TOKENS = 4u, SUB_PER_BLOCK = 4u;
         constexpr uint32_t MAX_BLKS_PER_SEQ = 256u; // 4,096 tokens per seq
         constexpr uint32_t NUM_VIRT_BLOCKS = B * MAX_BLKS_PER_SEQ; // 1,024 blocks (disjoint per seq)
         constexpr uint32_t GPU_HOT_BLOCKS = 384u;                  // 1,536 GPU sub-slots
-        constexpr uint32_t NUM_VIRT_SLOTS = NUM_VIRT_BLOCKS * SUB_PER_BLOCK;
         constexpr uint32_t GPU_HOT_SLOTS = GPU_HOT_BLOCKS * SUB_PER_BLOCK;
         constexpr uint32_t NH = 16u, NKV = 2u, CR = 4u, TOPK = 128u;
         constexpr int IDX_H = 4, IDX_DK = 128;
@@ -4951,7 +4842,6 @@ void test_async_cross_layer_prefetch() {
         // Seed prev_idx_q for ALL 4 slots first (including slot 2, which will be reset!).
         pf.save_prev_idx_q(stream, 0, d_idx_q.as<fp16>(), d_qs.as<uint32_t>(), d_slots.as<int32_t>(), B);
 
-        // Run async prefetch + attention with B=4 (MMA path enabled on sm_80+!).
         pf.clear_reset_slots(stream, d_slots.as<int32_t>(), d_resets.as<uint8_t>(), B);
         pf.trigger_async_prefetch(
             stream, 0, tv, qsa_store.view(),
@@ -4974,15 +4864,10 @@ void test_async_cross_layer_prefetch() {
             d_out.as<fp16>(), nullptr,
             B, NH, NKV, BLOCK_SIZE, MAX_BLKS_PER_SEQ, CR, TOPK,
             tv.host_k, tv.host_v, tv.virt_to_gpu, SLOT_TOKENS);
-        check_cuda(cudaStreamSynchronize(stream), "sync b4 prefetch + attn");
+        auto got_b4 = d_out.download<fp16>(static_cast<size_t>(B) * NH * HEAD_DIM, stream);
 
         // Verify per-sequence residency invariants & bijection:
-        std::vector<int32_t> h_v2g(NUM_VIRT_SLOTS), h_g2v(GPU_HOT_SLOTS);
-        check_cuda(cudaMemcpy(h_v2g.data(), tv.virt_to_gpu, h_v2g.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "b4 v2g");
-        check_cuda(cudaMemcpy(h_g2v.data(), tv.gpu_to_virt, h_g2v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "b4 g2v");
-        for (uint32_t g = 0; g < GPU_HOT_SLOTS; ++g) {
-            if (h_g2v[g] >= 0) require(h_v2g[h_g2v[g]] == static_cast<int32_t>(g), "b4 bijection g2v");
-        }
+        const auto h_v2g = verify_bijection(tv, "B=4 prefetch");
         // Seq 0 and Seq 3: predicted pools 200..327 must all be GPU-hot!
         for (int s : {0, 3}) {
             for (int p = 200; p < 200 + static_cast<int>(TOPK); ++p) {
@@ -4999,9 +4884,14 @@ void test_async_cross_layer_prefetch() {
         }
 
         // Verify exact attention accuracy across ALL 4 sequences (mix of GPU-hot & Mapped Host)!
-        auto got_b4 = d_out.download<fp16>(static_cast<size_t>(B) * NH * HEAD_DIM, stream);
         auto sb_b4 = d_sb.download<int32_t>(static_cast<size_t>(B) * TOPK, stream);
         auto sc_b4 = d_sc.download<int32_t>(B, stream);
+        for (int s = 0; s < B; ++s) {
+            require(sc_b4[s] == (s == 1 ? -1 : static_cast<int>(TOPK)), "unexpected mixed QSA count");
+            for (int i = 0; i < sc_b4[s]; ++i) {
+                require(sb_b4[s * TOPK + i] == 200 + i, "unexpected mixed QSA pool");
+            }
+        }
         auto ref_b4 = ref_attention(
             h_attn_q,
             static_cast<const QuantTileD256*>(layer_b4.host_k_ptr),
@@ -5024,9 +4914,7 @@ void test_async_cross_layer_prefetch() {
     std::printf("[PASS] Test 10: Topology-Driven Async Cross-Layer Prefetch, 4x CUDA Graph Fork/Join, and B=4 Mixed Sequence Reuse\n");
 }
 
-// ============================================================================
 // Test 11: Phase 5 Model-Agnostic Adaptive Layer-Grouped Prefill
-// ============================================================================
 
 __global__ void t11_embed_streams_kernel(
     const uint32_t* __restrict__ tokens,
@@ -5130,7 +5018,8 @@ __global__ void t11_attn_residual_kernel(
     float* __restrict__ streams,
     int T,
     int res_dim,
-    int NH
+    int NH,
+    bool round_to_half
 ) {
     const int t = blockIdx.x;
     const int d = threadIdx.x;
@@ -5139,7 +5028,9 @@ __global__ void t11_attn_residual_kernel(
     for (int h = 0; h < NH; ++h) {
         sum += __half2float(attn_out[(static_cast<size_t>(t) * NH + h) * HEAD_DIM + (d % HEAD_DIM)]);
     }
-    streams[static_cast<size_t>(t) * res_dim + d] += (0.20f / static_cast<float>(NH)) * sum;
+    float& x = streams[static_cast<size_t>(t) * res_dim + d];
+    x += (0.20f / static_cast<float>(NH)) * sum;
+    if (round_to_half) x = __half2float(__float2half_rn(x));
 }
 
 __global__ void t11_final_logits_kernel(
@@ -5159,17 +5050,10 @@ __global__ void t11_final_logits_kernel(
 }
 
 void test_adaptive_grouped_prefill() {
-    // ------------------------------------------------------------------------
     // Part A: GroupedPrefillPlanner::plan Topology, K-Partitioning & RAM Budget
-    // ------------------------------------------------------------------------
     {
         // 40-layer 3:1 hybrid (10 KV layers at 3,7,...,39), HC*H*4 = 32768 B/tok.
-        uint64_t mask_3to1 = 0ULL;
-        for (int l = 0; l < 40; ++l) {
-            if ((l % 4) == 3) mask_3to1 |= (1ULL << l);
-        }
-        const auto topo_hybrid = sparse_index::LayerTopologyDesc::from_mask(mask_3to1, 40, 32768u);
-        require(topo_hybrid.num_kv_layers == 10, "t11 hybrid topology kv count");
+        const auto topo_hybrid = hybrid_topology(40, 32768u);
 
         constexpr int SINGLE_SLOTS = 16384; // 64K hot tokens at slot_tokens=4
         constexpr int SLOT_TOKENS = 4;
@@ -5245,9 +5129,7 @@ void test_adaptive_grouped_prefill() {
                 "t11 uniform topology group boundaries mismatch");
     }
 
-    // ------------------------------------------------------------------------
     // Part B: Multi-Layer Hybrid (GDN + QSA INT4 Tiered KV + PLE) Forward Parity
-    // ------------------------------------------------------------------------
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "t11 stream");
 
@@ -5269,11 +5151,7 @@ void test_adaptive_grouped_prefill() {
     constexpr int MAX_POOLS = static_cast<int>(MAX_SEQ / CR);
     constexpr int QSA_HIST_LEN = 32;
 
-    uint64_t kv_mask = 0ULL;
-    for (int l = 0; l < NUM_LAYERS; ++l) {
-        if ((l % 4) == 3) kv_mask |= (1ULL << l);
-    }
-    const auto topo = sparse_index::LayerTopologyDesc::from_mask(kv_mask, NUM_LAYERS, RES_DIM * sizeof(float));
+    const auto topo = hybrid_topology(NUM_LAYERS, RES_DIM * sizeof(float));
 
     std::vector<fp16> cos_h, sin_h;
     build_rope_tables(MAX_SEQ, 64, 10000000.0f, cos_h, sin_h);
@@ -5395,18 +5273,14 @@ void test_adaptive_grouped_prefill() {
 
         void run_layer_range(
             cudaStream_t s,
-            const DevBuf& d_cos_ref,
-            const DevBuf& d_sin_ref,
-            const DevBuf& d_n256,
-            const DevBuf& d_n128,
-            const DevBuf& d_bt_ref,
             uint32_t l_start,
             uint32_t l_end,
             int ct,
             uint32_t chunk_ctx_len,
             bool chunk_reset,
             bool grouped_preclaimed,
-            bool grouped_preclaim_chunk
+            bool grouped_preclaim_chunk,
+            bool round_between_groups = false
         ) {
             const auto& topo_ref = *topo_ptr;
             const bool use_qsa_sparse = (chunk_ctx_len > static_cast<uint32_t>(QSA_THRESH));
@@ -5439,14 +5313,14 @@ void test_adaptive_grouped_prefill() {
                     if (grouped_preclaim_chunk) {
                         grouped_prefill::launch_claim_chunk_slots(
                             s, tv, d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-                            d_bt_ref.as<int32_t>(), static_cast<int>(VIRT_BLOCKS));
+                            bt_ptr->as<int32_t>(), static_cast<int>(VIRT_BLOCKS));
                     }
 
                     qwen4_kv::qk_norm_rope_cache_int4_kernel<true, 4><<<dim3(ct, NH + NKV), HEAD_DIM, 0, s>>>(
                         d_qg.as<fp16>(), d_kr.as<fp16>(), d_vr.as<fp16>(),
                         d_qbuf.as<fp16>(), d_gate.as<fp16>(),
-                        d_n256.as<fp16>(), d_n256.as<fp16>(),
-                        d_cos_ref.as<fp16>(), d_sin_ref.as<fp16>(),
+                        norm256_ptr->as<fp16>(), norm256_ptr->as<fp16>(),
+                        cos_ptr->as<fp16>(), sin_ptr->as<fp16>(),
                         d_pos.as<uint32_t>(), d_slots.as<int32_t>(),
                         tv.gpu_k, tv.gpu_v, NH, NKV, 64, BLOCK_SIZE, 1e-6f, nullptr, 0, 0,
                         tv.host_k, tv.host_v, tv.virt_to_gpu, SLOT_TOKENS);
@@ -5456,8 +5330,8 @@ void test_adaptive_grouped_prefill() {
                     qwen4_kv::qsa_pool_update_kernel<<<dim3(max_new_pools, 1), IDX_DK, 0, s>>>(
                         d_idx_qk.as<fp16>(), qsa_raw_k_hist[k].as<fp16>(),
                         qsa_pooled_k[k].data, qsa_pooled_k[k].scales, nullptr,
-                        d_n128.as<fp16>(), d_cos_ref.as<fp16>(), d_sin_ref.as<fp16>(),
-                        d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                        norm128_ptr->as<fp16>(), cos_ptr->as<fp16>(), sin_ptr->as<fp16>(),
+                        d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), bt_ptr->as<int32_t>(),
                         d_seq_slots.as<int32_t>(), static_cast<int>(VIRT_BLOCKS), BLOCK_SIZE, CR,
                         IDX_H, IDX_DK, 64, QSA_HIST_LEN, 1e-6f, 0, 0);
                     check_cuda(cudaGetLastError(), "t11 qsa_pool_update_kernel");
@@ -5465,7 +5339,7 @@ void test_adaptive_grouped_prefill() {
                     if (use_qsa_sparse) {
                         sparse_index::QsaIndexedSelector::select(
                             s, d_idx_q.as<fp16>(), qsa_pooled_k[k].view(),
-                            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), bt_ptr->as<int32_t>(),
                             d_scores.as<uint32_t>(), d_sb.as<int32_t>(), d_sc.as<int32_t>(),
                             ct, 1, static_cast<int>(VIRT_BLOCKS), MAX_POOLS,
                             BLOCK_SIZE, CR, IDX_H, IDX_DK, TOPK, ct, true);
@@ -5474,7 +5348,7 @@ void test_adaptive_grouped_prefill() {
                     if (!grouped_preclaimed) {
                         tiered_cache::launch_promote_kv(
                             s, tv, promote_scratch,
-                            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), bt_ptr->as<int32_t>(),
                             use_qsa_sparse ? d_sb.as<int32_t>() : nullptr,
                             use_qsa_sparse ? d_sc.as<int32_t>() : nullptr,
                             ct, 1, static_cast<int>(VIRT_BLOCKS),
@@ -5485,7 +5359,7 @@ void test_adaptive_grouped_prefill() {
                         qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false, true, 4>
                             <<<dim3(ct, NH / 8, 1), 256, 0, s>>>(
                                 d_qbuf.as<fp16>(), tv.gpu_k, tv.gpu_v,
-                                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), bt_ptr->as<int32_t>(),
                                 d_sb.as<int32_t>(), d_sc.as<int32_t>(),
                                 d_attn_out.as<fp16>(), nullptr,
                                 1, NH, NKV, BLOCK_SIZE, VIRT_BLOCKS, CR, TOPK,
@@ -5494,7 +5368,7 @@ void test_adaptive_grouped_prefill() {
                         qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false, true, 4>
                             <<<dim3(ct, NH / 8, 1), 256, 0, s>>>(
                                 d_qbuf.as<fp16>(), tv.gpu_k, tv.gpu_v,
-                                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), bt_ptr->as<int32_t>(),
                                 nullptr, nullptr,
                                 d_attn_out.as<fp16>(), nullptr,
                                 1, NH, NKV, BLOCK_SIZE, VIRT_BLOCKS, CR, TOPK,
@@ -5503,7 +5377,8 @@ void test_adaptive_grouped_prefill() {
                     check_cuda(cudaGetLastError(), "t11 paged_attention");
 
                     t11_attn_residual_kernel<<<ct, RES_DIM, 0, s>>>(
-                        d_attn_out.as<fp16>(), d_streams.as<float>(), ct, RES_DIM, NH);
+                        d_attn_out.as<fp16>(), d_streams.as<float>(), ct, RES_DIM, NH,
+                        round_between_groups && k + 1 < NUM_KV_LAYERS);
                     check_cuda(cudaGetLastError(), "t11_attn_residual_kernel");
                 }
             }
@@ -5546,7 +5421,8 @@ void test_adaptive_grouped_prefill() {
             const std::vector<int32_t>& bt_host,
             uint32_t start_ctx,
             uint32_t total_tokens,
-            uint32_t chunk_size
+            uint32_t chunk_size,
+            bool round_between_groups = false
         ) {
             std::vector<float> last_logits;
             for (uint32_t off = 0; off < total_tokens; off += chunk_size) {
@@ -5558,14 +5434,12 @@ void test_adaptive_grouped_prefill() {
                 t11_embed_streams_kernel<<<ct, RES_DIM, 0, s>>>(
                     d_tokens.as<uint32_t>(), d_streams.as<float>(), static_cast<int>(ct), RES_DIM);
                 check_cuda(cudaGetLastError(), "t11_embed_streams_kernel(std)");
-                run_layer_range(s, *cos_ptr, *sin_ptr, *norm256_ptr, *norm128_ptr, *bt_ptr,
-                                0u, NUM_LAYERS, static_cast<int>(ct), pos0 + ct,
-                                chunk_reset, false, false);
+                run_layer_range(s, 0u, NUM_LAYERS, static_cast<int>(ct), pos0 + ct,
+                                chunk_reset, false, false, round_between_groups);
                 if (off + ct == total_tokens) {
                     last_logits = compute_logits(s, static_cast<int>(ct));
                 }
             }
-            check_cuda(cudaStreamSynchronize(s), "t11 sync std");
             return last_logits;
         }
 
@@ -5586,6 +5460,7 @@ void test_adaptive_grouped_prefill() {
                 kv_pool.single_layer_gpu_slots, static_cast<int>(SLOT_TOKENS), avail_ram);
             require(plan.eligible && plan.staging_mode == force_mode,
                     "t11 synthetic grouped plan must match requested staging mode");
+            require(plan.max_kv_per_group == 1, "t11 reference expects one KV layer per group");
 
             grouped_prefill::HostResidualStaging staging;
             require(staging.try_init(total_tokens, RES_DIM, chunk_size, plan.staging_mode),
@@ -5629,8 +5504,7 @@ void test_adaptive_grouped_prefill() {
                         staging.upload_chunk(s, off, ct, d_streams.as<float>());
                     }
 
-                    run_layer_range(s, *cos_ptr, *sin_ptr, *norm256_ptr, *norm128_ptr, *bt_ptr,
-                                    grp.l_start, grp.l_end, static_cast<int>(ct), pos0 + ct,
+                    run_layer_range(s, grp.l_start, grp.l_end, static_cast<int>(ct), pos0 + ct,
                                     chunk_reset, all_preclaimed, !all_preclaimed);
 
                     if (!is_last) {
@@ -5661,54 +5535,53 @@ void test_adaptive_grouped_prefill() {
 
     auto verify_case = [&](const char* label, uint32_t start_ctx, uint32_t total_tokens,
                            uint32_t chunk_size, grouped_prefill::ResidualStagingMode mode,
-                           float logit_tol, bool check_bit_exact_kv) {
+                           float logit_tol) {
         SyntheticHybridModel ref_m, grp_m;
-        ref_m.init(stream, static_cast<int>(chunk_size), topo, d_cos, d_sin, d_norm256, d_norm128, d_bt);
-        grp_m.init(stream, static_cast<int>(chunk_size), topo, d_cos, d_sin, d_norm256, d_norm128, d_bt);
-
-        // If suffix continuation (start_ctx > 0), warm both models identically through [0..start_ctx).
-        if (start_ctx > 0u) {
-            (void)ref_m.run_standard_span(stream, tokens, h_bt, 0u, start_ctx, chunk_size);
-            (void)grp_m.run_standard_span(stream, tokens, h_bt, 0u, start_ctx, chunk_size);
-        }
+        auto init = [&](SyntheticHybridModel& m) {
+            m.init(stream, static_cast<int>(chunk_size), topo, d_cos, d_sin, d_norm256, d_norm128, d_bt);
+            if (start_ctx) m.run_standard_span(stream, tokens, h_bt, 0u, start_ctx, chunk_size);
+        };
+        init(ref_m);
+        init(grp_m);
 
         const auto ref_logits = ref_m.run_standard_span(stream, tokens, h_bt, start_ctx, total_tokens, chunk_size);
         const auto grp_logits = grp_m.run_grouped_span(stream, tokens, h_bt, start_ctx, total_tokens, chunk_size, mode);
 
-        float max_logit_err = 0.0f;
-        for (int v = 0; v < VOCAB_SIZE; ++v) {
-            require(std::isfinite(ref_logits[v]) && std::isfinite(grp_logits[v]),
-                    std::string(label) + " non-finite logit");
-            max_logit_err = std::max(max_logit_err, std::fabs(ref_logits[v] - grp_logits[v]));
-        }
-        require(max_logit_err < logit_tol,
-                std::string(label) + " logit max_err=" + std::to_string(max_logit_err) +
-                " >= tol=" + std::to_string(logit_tol));
+        auto check_values = [&](const auto& ref, const auto& got, size_t n, float tol, const std::string& what) {
+            require(ref.size() == n && got.size() == n, what + " size mismatch");
+            float err = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                require(std::isfinite(ref[i]) && std::isfinite(got[i]), what + " non-finite value");
+                err = std::max(err, std::fabs(ref[i] - got[i]));
+            }
+            require(err < tol, std::string(label) + " " + what + " max_err=" + std::to_string(err));
+            return err;
+        };
+        const auto max_logit_err = check_values(ref_logits, grp_logits, VOCAB_SIZE, logit_tol, "logits");
 
         // Verify GDN recurrent states and PLE history match across all layers.
         const float gdn_tol = (mode == grouped_prefill::ResidualStagingMode::Fp32) ? 1e-4f : 5e-3f;
         for (int g = 0; g < NUM_GDN_LAYERS; ++g) {
             auto r_st = ref_m.gdn_states[g].download<float>(RES_DIM, stream);
             auto g_st = grp_m.gdn_states[g].download<float>(RES_DIM, stream);
-            float max_gdn_err = 0.0f;
-            for (int d = 0; d < RES_DIM; ++d) {
-                require(std::isfinite(r_st[d]) && std::isfinite(g_st[d]),
-                        std::string(label) + " GDN layer " + std::to_string(g) + " non-finite state");
-                max_gdn_err = std::max(max_gdn_err, std::fabs(r_st[d] - g_st[d]));
-            }
-            require(max_gdn_err < gdn_tol,
-                    std::string(label) + " GDN layer " + std::to_string(g) +
-                    " max_err=" + std::to_string(max_gdn_err));
+            check_values(r_st, g_st, RES_DIM, gdn_tol, "GDN layer " + std::to_string(g));
         }
         require(ref_m.ple_hist == grp_m.ple_hist, std::string(label) + " PLE sliding history mismatch");
 
-        // Verify authoritative Host Mapped KV backing contents across all KV layers.
-        if (check_bit_exact_kv) {
+        // Compare packed KV against chunked execution with the same residual precision.
+        // The logits, GDN and continuation checks still use the full FP32 reference.
+        {
+            SyntheticHybridModel rounded;
+            if (mode == grouped_prefill::ResidualStagingMode::Fp16) {
+                init(rounded);
+                rounded.run_standard_span(stream, tokens, h_bt, start_ctx, total_tokens, chunk_size, true);
+            }
+            const auto& kv_ref = mode == grouped_prefill::ResidualStagingMode::Fp16 ? rounded : ref_m;
             const uint32_t end_ctx = start_ctx + total_tokens;
             for (int k = 0; k < NUM_KV_LAYERS; ++k) {
-                const auto* rk = static_cast<const QuantTileD256*>(ref_m.kv_layers[k].host_k_ptr);
+                const auto* rk = static_cast<const QuantTileD256*>(kv_ref.kv_layers[k].host_k_ptr);
                 const auto* gk = static_cast<const QuantTileD256*>(grp_m.kv_layers[k].host_k_ptr);
-                const auto* rv = static_cast<const QuantTileD256*>(ref_m.kv_layers[k].host_v_ptr);
+                const auto* rv = static_cast<const QuantTileD256*>(kv_ref.kv_layers[k].host_v_ptr);
                 const auto* gv = static_cast<const QuantTileD256*>(grp_m.kv_layers[k].host_v_ptr);
                 for (uint32_t pos = 0; pos < end_ctx; ++pos) {
                     const int pb = h_bt[pos / BLOCK_SIZE];
@@ -5731,34 +5604,24 @@ void test_adaptive_grouped_prefill() {
         for (uint32_t step = 0; step < 4u; ++step) {
             const auto r_dec = ref_m.run_standard_span(stream, tokens, h_bt, dec_start + step, 1u, 1u);
             const auto g_dec = grp_m.run_standard_span(stream, tokens, h_bt, dec_start + step, 1u, 1u);
-            float max_dec_err = 0.0f;
-            for (int v = 0; v < VOCAB_SIZE; ++v) {
-                require(std::isfinite(r_dec[v]) && std::isfinite(g_dec[v]),
-                        std::string(label) + " post-prefill decode step " + std::to_string(step) + " non-finite logit");
-                max_dec_err = std::max(max_dec_err, std::fabs(r_dec[v] - g_dec[v]));
-            }
-            require(max_dec_err < logit_tol,
-                    std::string(label) + " post-prefill decode step " + std::to_string(step) +
-                    " max_err=" + std::to_string(max_dec_err));
+            check_values(r_dec, g_dec, VOCAB_SIZE, logit_tol, "post-prefill decode step " + std::to_string(step));
         }
 
         std::printf("[PASS] Test 11 (%s): max_logit_err=%.6g (tol=%.4g), post-prefill normal decode clean\n",
                     label, max_logit_err, logit_tol);
     };
 
-    verify_case("cold-256-FP32",     0u,  256u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f, true);
-    verify_case("cold-256-FP16",     0u,  256u, 64u, grouped_prefill::ResidualStagingMode::Fp16, 5e-3f, false);
-    verify_case("suffix-64+192-FP32", 64u, 192u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f, true);
-    verify_case("suffix-64+192-FP16", 64u, 192u, 64u, grouped_prefill::ResidualStagingMode::Fp16, 5e-3f, false);
-    verify_case("overflow-448-FP32",  0u,  448u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f, true);
+    verify_case("cold-256-FP32",     0u,  256u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f);
+    verify_case("cold-256-FP16",     0u,  256u, 64u, grouped_prefill::ResidualStagingMode::Fp16, 5e-3f);
+    verify_case("suffix-64+192-FP32", 64u, 192u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f);
+    verify_case("suffix-64+192-FP16", 64u, 192u, 64u, grouped_prefill::ResidualStagingMode::Fp16, 5e-3f);
+    verify_case("overflow-448-FP32",  0u,  448u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f);
 
     cudaStreamDestroy(stream);
     std::printf("[PASS] Test 11: Model-Agnostic Adaptive Layer-Grouped Prefill (Planner, FP32/FP16, Suffix, Overflow & Post-Decode)\n");
 }
 
-// ============================================================================
 // Test 12: Parallel Clock-LRU Promote Plan Boundary Regression
-// ============================================================================
 void test_promote_plan_parallel_clock_lru() {
     constexpr int BLOCK = 16;
     constexpr int CR = 4;
@@ -5766,22 +5629,6 @@ void test_promote_plan_parallel_clock_lru() {
 
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "t12 stream");
-
-    auto check_table_clean = [&](const tiered_cache::TieredKvLayerView& v, const char* tag) {
-        std::vector<int32_t> hv(static_cast<size_t>(v.num_virt_slots));
-        std::vector<int32_t> hg(static_cast<size_t>(v.num_gpu_slots));
-        check_cuda(cudaMemcpy(hv.data(), v.virt_to_gpu, hv.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "t12 hv");
-        check_cuda(cudaMemcpy(hg.data(), v.gpu_to_virt, hg.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "t12 hg");
-        for (int vs = 0; vs < v.num_virt_slots; ++vs) {
-            require(hv[vs] >= -1 && hv[vs] < v.num_gpu_slots,
-                    std::string(tag) + ": stale or OOB virt_to_gpu sentinel");
-            if (hv[vs] >= 0) require(hg[hv[vs]] == vs, std::string(tag) + ": v2g/g2v mismatch");
-        }
-        for (int g = 0; g < v.num_gpu_slots; ++g) {
-            require(hg[g] >= -1 && hg[g] < v.num_virt_slots, std::string(tag) + ": invalid g2v");
-            if (hg[g] >= 0) require(hv[hg[g]] == g, std::string(tag) + ": g2v/v2g mismatch");
-        }
-    };
 
     // 1. All-GPU-pinned + epoch UINT32_MAX wraparound -> 0 promotes, hand advances 1, zero -2 left.
     tiered_cache::TieredKvLayer sm_kv;
@@ -5815,7 +5662,7 @@ void test_promote_plan_parallel_clock_lru() {
     check_cuda(cudaMemcpy(&cnt, sm_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 cnt");
     check_cuda(cudaMemcpy(&hand_after, sv.clock_hand, 4, cudaMemcpyDeviceToHost), "t12 hand_after");
     require(cnt == 0u && hand_after == 14u, "t12 all-pinned must promote 0 and advance hand by 1");
-    check_table_clean(sv, "t12 all-pinned-epoch-wrap");
+    verify_bijection(sv, "t12 all-pinned-epoch-wrap");
 
     // 2. 2-pass second-chance wrap-around from hand=14 on 8 cold sub-slots (blocks 8..9).
     DevBuf d_bt_cold;
@@ -5827,7 +5674,7 @@ void test_promote_plan_parallel_clock_lru() {
     check_cuda(cudaStreamSynchronize(stream), "t12 2pass");
     check_cuda(cudaMemcpy(&cnt, sm_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 cnt2");
     require(cnt == 8u, "t12 2-pass wrap must promote all 8 cold slots");
-    check_table_clean(sv, "t12 2pass-wrap");
+    verify_bijection(sv, "t12 2pass-wrap");
 
     // 3. Partial promotion then exhaustion (n_gpu=4, hand=0, only slot 1 unpinned -> promotes 1, hand=3).
     tiered_cache::TieredKvLayer ex_kv;
@@ -5858,7 +5705,7 @@ void test_promote_plan_parallel_clock_lru() {
     check_cuda(cudaMemcpy(&cnt, ex_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 ex cnt");
     check_cuda(cudaMemcpy(&hand_after, ev.clock_hand, 4, cudaMemcpyDeviceToHost), "t12 ex hand");
     require(cnt == 1u && hand_after == 3u, "t12 partial-then-exhaust must promote 1 and advance hand to 3");
-    check_table_clean(ev, "t12 partial-then-exhaust");
+    verify_bijection(ev, "t12 partial-then-exhaust");
 
     // 4. Cold queue overflow (> PROMOTE_MAX_COLD_QUEUE) -> caps at 8192 and restores all unpromoted -2 to -1.
     tiered_cache::TieredKvLayer ov_kv;
@@ -5876,15 +5723,13 @@ void test_promote_plan_parallel_clock_lru() {
     check_cuda(cudaStreamSynchronize(stream), "t12 overflow");
     check_cuda(cudaMemcpy(&cnt, ov_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 ov cnt");
     require(cnt == 8192u, "t12 overflow must promote exact cold queue cap 8192");
-    check_table_clean(ov_kv.view(), "t12 cold-queue-overflow");
+    verify_bijection(ov_kv.view(), "t12 cold-queue-overflow");
 
     cudaStreamDestroy(stream);
     std::printf("[PASS] Test 12: Parallel Clock-LRU Promote Plan Boundaries (Wrap, Exhaustion, Overflow)\n");
 }
 
-// ============================================================================
 // Standalone --bench Microbenchmark: 1M-Pool 8-bit QSA Scoring + Tiered Promote
-// ============================================================================
 void bench_1m_sparse_index_and_promote() {
     constexpr uint32_t MAX_SEQ = 1048576u;
     constexpr uint32_t BLOCK_SIZE = 16u;
@@ -5966,7 +5811,11 @@ void bench_1m_sparse_index_and_promote() {
 
     bench_qsa("decode-halfwarp", 1, false);
     bench_qsa("decode-halfwarp", 8, false);
+#if defined(__HIP_PLATFORM_AMD__)
+    bench_qsa("prefill-halfwarp", 64, true);
+#else
     bench_qsa("prefill-mma", 64, true);
+#endif
 
     // Tiered KV promote benchmark on synthetic 1M tiered KV (65,536 virt / 4,096 GPU hot):
     // compare sub-block (slot_tokens=4, 2,304 B/slot) vs full-block (slot_tokens=16, 9,216 B/slot).

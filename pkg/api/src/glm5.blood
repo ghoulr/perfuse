@@ -74,6 +74,11 @@ priv struct Glm5Stream {
     first: bool = true
 }
 
+priv fn take_glm5_field(mut state: OutputState) -> str {
+    state.buffer.push(state.decoder.flush())
+    std.mem.replace(mut state.buffer, "")
+}
+
 // GLM emits each structural marker as one added token. Buffer just the
 // current name, key or value until its type and boundary are known.
 priv fn Glm5Stream.push(
@@ -89,11 +94,13 @@ priv fn Glm5Stream.push(
             delta.reasoning = state.decoder.push_piece(vocab, id)
         }
     } else if p.parse_tools && piece == b"<tool_call>" {
-        if !(p.phase is .Content) {
+        let tail = state.decoder.flush()
+        if p.phase is .Content {
+            delta.content = tail
+        } else {
             state.incomplete_tool_call = true
             if !p.name.is_empty() { p.index += 1 }
         }
-        delta.content = state.decoder.flush()
         p.phase = .Name
         p.name = ""
         p.first = true
@@ -102,8 +109,7 @@ priv fn Glm5Stream.push(
         if p.index == 0 { delta.content = state.decoder.push_piece(vocab, id) }
     } else if piece == b"</tool_call>" || piece == b"<arg_key>" {
         if p.phase is .Name {
-            p.name = state.buffer.trim()
-            state.buffer = ""
+            p.name = take_glm5_field(mut state).trim()
             if !p.name.is_empty() {
                 delta.tool_calls.push(ToolCallDelta {
                     index: p.index, id: .Some("call_${state.req_seq}_${p.index}"), name: .Some(p.name.clone()),
@@ -122,21 +128,20 @@ priv fn Glm5Stream.push(
             p.phase = .Content
         }
     } else if p.phase is .Key && piece == b"</arg_key>" {
-        p.key = std.mem.replace(mut state.buffer, "")
+        p.key = take_glm5_field(mut state)
         p.phase = .BeforeValue
     } else if p.phase is .BeforeValue && piece == b"<arg_value>" {
         p.phase = .Value
     } else if p.phase is .Value && piece == b"</arg_value>" {
         let (kind, nullable) = lookup_param_schema(tools, p.name, p.key)
-        let value = format_typed_param_json(state.buffer, kind, nullable)
+        let value = format_typed_param_json(take_glm5_field(mut state), kind, nullable)
         let sep = if p.first { "{" } else { "," }
         push_arg_fragment(mut delta, p.index, "$sep${json_encode_string(p.key)}:$value")
-        state.buffer = ""
         p.first = false
         p.phase = .AfterValue
     } else if p.phase is .Name | .Key | .Value {
         state.buffer.push(state.decoder.push_piece(vocab, id))
-    } else if !state.decoder.push_piece(vocab, id).trim().is_empty() {
+    } else if !vocab.is_special_token(id) && !std.text.from_utf8_lossy(piece).trim().is_empty() {
         p.phase = .Invalid
     }
     delta

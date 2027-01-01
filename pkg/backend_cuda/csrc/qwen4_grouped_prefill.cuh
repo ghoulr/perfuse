@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,11 +14,7 @@ namespace qwen4 {
 
 namespace grouped_prefill {
 
-inline void check_grouped_cuda(cudaError_t err, const char* msg) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
-    }
-}
+using tiered_cache::check_tiered_cuda;
 
 constexpr size_t ALIGN_BYTES = 256;
 constexpr uint32_t DEFAULT_MACRO_CHUNK_TOKENS = 16384u;
@@ -70,21 +65,16 @@ struct LayerGroupPlan {
 
     static LayerGroupPlan build(
         const std::vector<size_t>& layer_bytes,
-        size_t budget_bytes,
-        uint32_t max_layers_per_group = 0
+        size_t budget_bytes
     ) {
         LayerGroupPlan plan;
         const size_t n = layer_bytes.size();
         if (n == 0 || budget_bytes == 0) return plan;
 
         plan.layer_offsets.assign(n, 0);
-        size_t cur_bytes = 0;
-        uint32_t cur_start = 0;
-        bool has_cur = false;
-
         for (size_t l = 0; l < n; ++l) {
             const size_t raw = layer_bytes[l];
-            const size_t aligned = raw > 0 ? align_up(raw) : 0;
+            const size_t aligned = align_up(raw);
             if (aligned > budget_bytes) {
                 return LayerGroupPlan{};
             }
@@ -93,22 +83,14 @@ struct LayerGroupPlan {
             }
             plan.total_expert_bytes += raw;
 
-            const uint32_t cur_len = has_cur ? (static_cast<uint32_t>(l) - cur_start) : 0u;
-            const bool fits_budget = has_cur && (aligned <= budget_bytes - cur_bytes);
-            const bool fits_cap = (max_layers_per_group == 0) || (cur_len < max_layers_per_group);
-            if (fits_budget && fits_cap) {
-                plan.layer_offsets[l] = cur_bytes;
-                cur_bytes += aligned;
-                plan.groups.back().layer_end = static_cast<uint32_t>(l + 1);
-                plan.groups.back().total_bytes = cur_bytes;
-            } else {
-                cur_start = static_cast<uint32_t>(l);
-                plan.layer_offsets[l] = 0;
-                cur_bytes = aligned;
-                plan.groups.push_back(LayerGroup{cur_start, static_cast<uint32_t>(l + 1), cur_bytes});
-                has_cur = true;
+            if (plan.groups.empty() || aligned > budget_bytes - plan.groups.back().total_bytes) {
+                plan.groups.push_back(LayerGroup{static_cast<uint32_t>(l)});
             }
-            plan.peak_group_bytes = std::max(plan.peak_group_bytes, cur_bytes);
+            auto& group = plan.groups.back();
+            plan.layer_offsets[l] = group.total_bytes;
+            group.total_bytes += aligned;
+            group.layer_end = static_cast<uint32_t>(l + 1);
+            plan.peak_group_bytes = std::max(plan.peak_group_bytes, group.total_bytes);
         }
         return plan;
     }
@@ -146,13 +128,9 @@ struct HostStreamsPool {
         }
         if (ptr && capacity_bytes >= needed_bytes) return;
 
-        // Check host memory budget for the net additional pinned allocation before pinning.
-        const size_t check_bytes = needed_bytes > capacity_bytes ? needed_bytes : 0;
-        if (check_bytes > 0) {
-            tiered_cache::check_host_pinned_budget(check_bytes);
-        }
+        tiered_cache::check_host_pinned_budget(needed_bytes);
         reset();
-        check_grouped_cuda(cudaHostAlloc(&ptr, needed_bytes, cudaHostAllocDefault),
+        check_tiered_cuda(cudaHostAlloc(&ptr, needed_bytes, cudaHostAllocDefault),
                            "alloc grouped prefill host streams");
         capacity_bytes = needed_bytes;
     }
@@ -202,7 +180,7 @@ struct GroupedPrefillState {
     size_t d_trellis_bytes = 0;
     const void* cached_staging_base = nullptr;
     size_t cached_staging_bytes = 0;
-    LayerGroupPlan cached_plan;
+    std::vector<size_t> cached_layer_offsets;
 
     // Double-buffered per-step micro-chunk headers (16 bytes per chunk).
     ChunkMetaHeader* h_chunk_hdrs[2] = {nullptr, nullptr};
@@ -229,8 +207,7 @@ struct GroupedPrefillState {
     GroupedPrefillState(const GroupedPrefillState&) = delete;
     GroupedPrefillState& operator=(const GroupedPrefillState&) = delete;
 
-    void release_transient_vram() {
-        if (inflight_count > 0) return;
+    void release_dynamic_staging() {
         if (dynamic_staging_ptr) {
             cudaFree(dynamic_staging_ptr);
             dynamic_staging_ptr = nullptr;
@@ -238,6 +215,11 @@ struct GroupedPrefillState {
             cached_staging_base = nullptr;
             cached_staging_bytes = 0;
         }
+    }
+
+    void release_transient_vram() {
+        if (inflight_count > 0) return;
+        release_dynamic_staging();
         if (alt_streams_ptr) {
             cudaFree(alt_streams_ptr);
             alt_streams_ptr = nullptr;
@@ -249,6 +231,7 @@ struct GroupedPrefillState {
         inflight_count = 0;
         slot_active[0] = slot_active[1] = false;
         release_transient_vram();
+        cached_staging_base = nullptr;
         host_streams.reset();
         if (h_trellis_ptrs) { cudaFreeHost(h_trellis_ptrs); h_trellis_ptrs = nullptr; h_trellis_bytes = 0; }
         if (d_trellis_ptrs) { cudaFree(d_trellis_ptrs); d_trellis_ptrs = nullptr; d_trellis_bytes = 0; }
@@ -257,7 +240,7 @@ struct GroupedPrefillState {
             if (d_chunk_hdrs[i]) { cudaFree(d_chunk_hdrs[i]); d_chunk_hdrs[i] = nullptr; d_chunk_hdr_cap[i] = 0; }
         }
         if (d_reset_flags) { cudaFree(d_reset_flags); d_reset_flags = nullptr; }
-        for (auto& ev : layer_ready) { if (ev) cudaEventDestroy(ev); }
+        for (auto ev : layer_ready) cudaEventDestroy(ev);
         layer_ready.clear();
         if (group_done) { cudaEventDestroy(group_done); group_done = nullptr; }
         for (int i = 0; i < 2; ++i) {
@@ -269,36 +252,34 @@ struct GroupedPrefillState {
 
     void ensure_events_and_flags(size_t num_layers, cudaStream_t stream) {
         if (!d_reset_flags) {
-            check_grouped_cuda(cudaMalloc(&d_reset_flags, 2), "alloc grouped reset flags");
-            const uint8_t flags[2] = {0u, 1u};
-            check_grouped_cuda(cudaMemcpyAsync(d_reset_flags, flags, 2, cudaMemcpyHostToDevice, stream),
-                               "init grouped reset flags");
+            static constexpr uint8_t flags[] = {0u, 1u};
+            uint8_t* ptr = nullptr;
+            check_tiered_cuda(cudaMalloc(&ptr, sizeof(flags)), "alloc grouped reset flags");
+            const auto rc = cudaMemcpyAsync(ptr, flags, sizeof(flags), cudaMemcpyHostToDevice, stream);
+            if (rc != cudaSuccess) cudaFree(ptr);
+            check_tiered_cuda(rc, "init grouped reset flags");
+            d_reset_flags = ptr;
         }
-        if (!group_done) {
-            check_grouped_cuda(cudaEventCreateWithFlags(&group_done, cudaEventDisableTiming),
-                               "create grouped group_done event");
-        }
+        auto create_event = [](const char* what) {
+            cudaEvent_t event = nullptr;
+            check_tiered_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), what);
+            return event;
+        };
+        if (!group_done) group_done = create_event("create grouped group_done event");
         for (int i = 0; i < 2; ++i) {
             if (!streams_compute_done[i]) {
-                check_grouped_cuda(cudaEventCreateWithFlags(&streams_compute_done[i], cudaEventDisableTiming),
-                                   "create grouped streams_compute_done event");
+                streams_compute_done[i] = create_event("create grouped streams_compute_done event");
             }
             if (!streams_d2h_done[i]) {
-                check_grouped_cuda(cudaEventCreateWithFlags(&streams_d2h_done[i], cudaEventDisableTiming),
-                                   "create grouped streams_d2h_done event");
+                streams_d2h_done[i] = create_event("create grouped streams_d2h_done event");
             }
             if (!streams_h2d_done[i]) {
-                check_grouped_cuda(cudaEventCreateWithFlags(&streams_h2d_done[i], cudaEventDisableTiming),
-                                   "create grouped streams_h2d_done event");
+                streams_h2d_done[i] = create_event("create grouped streams_h2d_done event");
             }
         }
-        if (layer_ready.size() < num_layers) {
-            const size_t old_n = layer_ready.size();
-            layer_ready.resize(num_layers, nullptr);
-            for (size_t i = old_n; i < num_layers; ++i) {
-                check_grouped_cuda(cudaEventCreateWithFlags(&layer_ready[i], cudaEventDisableTiming),
-                                   "create grouped layer_ready event");
-            }
+        layer_ready.reserve(num_layers);
+        while (layer_ready.size() < num_layers) {
+            layer_ready.push_back(create_event("create grouped layer_ready event"));
         }
     }
 
@@ -312,7 +293,7 @@ struct GroupedPrefillState {
             if (h_chunk_hdrs[slot_idx]) cudaFreeHost(h_chunk_hdrs[slot_idx]);
             h_chunk_hdrs[slot_idx] = nullptr;
             h_chunk_hdr_cap[slot_idx] = 0;
-            check_grouped_cuda(cudaHostAlloc(&h_chunk_hdrs[slot_idx], count * sizeof(ChunkMetaHeader), cudaHostAllocDefault),
+            check_tiered_cuda(cudaHostAlloc(&h_chunk_hdrs[slot_idx], count * sizeof(ChunkMetaHeader), cudaHostAllocDefault),
                                "alloc grouped host chunk headers");
             h_chunk_hdr_cap[slot_idx] = count;
         }
@@ -320,7 +301,7 @@ struct GroupedPrefillState {
             if (d_chunk_hdrs[slot_idx]) cudaFree(d_chunk_hdrs[slot_idx]);
             d_chunk_hdrs[slot_idx] = nullptr;
             d_chunk_hdr_cap[slot_idx] = 0;
-            check_grouped_cuda(cudaMalloc(&d_chunk_hdrs[slot_idx], count * sizeof(ChunkMetaHeader)),
+            check_tiered_cuda(cudaMalloc(&d_chunk_hdrs[slot_idx], count * sizeof(ChunkMetaHeader)),
                                "alloc grouped device chunk headers");
             d_chunk_hdr_cap[slot_idx] = count;
         }
@@ -333,7 +314,7 @@ struct GroupedPrefillState {
             if (h_trellis_ptrs) cudaFreeHost(h_trellis_ptrs);
             h_trellis_ptrs = nullptr;
             h_trellis_bytes = 0;
-            check_grouped_cuda(cudaHostAlloc(&h_trellis_ptrs, need, cudaHostAllocDefault),
+            check_tiered_cuda(cudaHostAlloc(&h_trellis_ptrs, need, cudaHostAllocDefault),
                                "alloc grouped host trellis ptrs");
             h_trellis_bytes = need;
         }
@@ -341,7 +322,7 @@ struct GroupedPrefillState {
             if (d_trellis_ptrs) cudaFree(d_trellis_ptrs);
             d_trellis_ptrs = nullptr;
             d_trellis_bytes = 0;
-            check_grouped_cuda(cudaMalloc(&d_trellis_ptrs, need),
+            check_tiered_cuda(cudaMalloc(&d_trellis_ptrs, need),
                                "alloc grouped device trellis ptrs");
             d_trellis_bytes = need;
         }
@@ -379,6 +360,23 @@ struct GroupedPrefillState {
         return (raw / micro_chunk) * micro_chunk;
     }
 
+    static size_t available_staging_bytes() {
+        size_t free_bytes, total_bytes;
+        check_tiered_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "query grouped prefill VRAM");
+        return free_bytes > DYNAMIC_STAGING_VRAM_RESERVE ? free_bytes - DYNAMIC_STAGING_VRAM_RESERVE : 0;
+    }
+
+    static void* try_alloc(size_t bytes, const char* what) {
+        void* ptr = nullptr;
+        const auto rc = cudaMalloc(&ptr, bytes);
+        if (rc == cudaErrorMemoryAllocation) {
+            if (cudaPeekAtLastError() == rc) (void)cudaGetLastError();
+            return nullptr;
+        }
+        check_tiered_cuda(rc, what);
+        return ptr;
+    }
+
     // Selects staging buffer and builds the LayerGroupPlan.
     // Reuses existing dynamic_staging while another grouped step is in flight.
     // Otherwise opportunistically expands staging up to TARGET_LAYERS_PER_GROUP (capped at
@@ -397,16 +395,18 @@ struct GroupedPrefillState {
         size_t max_layer_aligned = 0;
         size_t total_aligned = 0;
         for (size_t b : layer_bytes) {
-            const size_t a = b > 0 ? align_up(b) : 0;
+            const size_t a = align_up(b);
             max_layer_aligned = std::max(max_layer_aligned, a);
+            if (a > SIZE_MAX - total_aligned) {
+                throw std::runtime_error("grouped prefill aligned expert bytes overflow");
+            }
             total_aligned += a;
         }
-        if (total_aligned == 0 || max_layer_aligned == 0) return false;
+        if (total_aligned == 0) return false;
 
         // Explicit budget override (used by tests to verify 1-layer, 4-layer, 8-layer, etc. plans).
         if (config.staging_budget_override > 0) {
             const size_t req = static_cast<size_t>(config.staging_budget_override);
-            if (req < max_layer_aligned) return false;
             out_plan = LayerGroupPlan::build(layer_bytes, req);
             if (!out_plan.valid()) return false;
             if (out_plan.peak_group_bytes <= base_staging_bytes) {
@@ -414,20 +414,16 @@ struct GroupedPrefillState {
                 out_staging_bytes = out_plan.peak_group_bytes;
                 return true;
             }
-            if (inflight_count == 0) {
-                if (dynamic_staging_bytes < out_plan.peak_group_bytes) {
-                    release_transient_vram();
-                    check_grouped_cuda(cudaMalloc(&dynamic_staging_ptr, out_plan.peak_group_bytes),
-                                       "alloc overridden grouped staging");
-                    dynamic_staging_bytes = out_plan.peak_group_bytes;
-                }
+            if (dynamic_staging_bytes < out_plan.peak_group_bytes) {
+                if (inflight_count > 0) return false;
+                release_transient_vram();
+                check_tiered_cuda(cudaMalloc(&dynamic_staging_ptr, out_plan.peak_group_bytes),
+                                  "alloc overridden grouped staging");
+                dynamic_staging_bytes = out_plan.peak_group_bytes;
             }
-            if (dynamic_staging_ptr && dynamic_staging_bytes >= out_plan.peak_group_bytes) {
-                out_staging_ptr = dynamic_staging_ptr;
-                out_staging_bytes = out_plan.peak_group_bytes;
-                return true;
-            }
-            return false;
+            out_staging_ptr = dynamic_staging_ptr;
+            out_staging_bytes = out_plan.peak_group_bytes;
+            return true;
         }
 
         // Reuse active dynamic staging while another grouped step is in flight.
@@ -442,44 +438,24 @@ struct GroupedPrefillState {
 
         // Opportunistic dynamic expansion when idle and free VRAM has comfortable headroom.
         if (inflight_count == 0) {
-            const size_t target_cap = std::min<size_t>(
-                total_aligned,
-                std::min<size_t>(static_cast<size_t>(TARGET_LAYERS_PER_GROUP) * max_layer_aligned,
-                                 MAX_DYNAMIC_STAGING_BYTES));
-            if (target_cap > base_staging_bytes) {
-                size_t free_vram = 0, total_vram = 0;
-                if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
-                    free_vram > DYNAMIC_STAGING_VRAM_RESERVE) {
-                    const size_t usable = (free_vram - DYNAMIC_STAGING_VRAM_RESERVE) / 2;
-                    const size_t desired = std::min(target_cap, usable);
-                    if (desired > base_staging_bytes) {
-                        LayerGroupPlan expanded = LayerGroupPlan::build(layer_bytes, desired);
-                        if (expanded.valid() && expanded.peak_group_bytes > base_staging_bytes) {
-                            if (dynamic_staging_ptr && dynamic_staging_bytes >= expanded.peak_group_bytes) {
-                                out_plan = std::move(expanded);
-                                out_staging_ptr = dynamic_staging_ptr;
-                                out_staging_bytes = dynamic_staging_bytes;
-                                return true;
-                            }
-                            if (dynamic_staging_ptr) {
-                                cudaFree(dynamic_staging_ptr);
-                                dynamic_staging_ptr = nullptr;
-                                dynamic_staging_bytes = 0;
-                                cached_staging_base = nullptr;
-                                cached_staging_bytes = 0;
-                            }
-                            void* ptr = nullptr;
-                            cudaError_t rc = cudaMalloc(&ptr, expanded.peak_group_bytes);
-                            if (rc == cudaSuccess) {
-                                dynamic_staging_ptr = ptr;
-                                dynamic_staging_bytes = expanded.peak_group_bytes;
-                                out_plan = std::move(expanded);
-                                out_staging_ptr = dynamic_staging_ptr;
-                                out_staging_bytes = dynamic_staging_bytes;
-                                return true;
-                            }
-                            (void)cudaGetLastError(); // clear OOM and fall back to base_staging
-                        }
+            size_t desired = std::min({total_aligned, MAX_DYNAMIC_STAGING_BYTES,
+                                       TARGET_LAYERS_PER_GROUP * max_layer_aligned});
+            if (desired > base_staging_bytes) {
+                desired = std::min(desired, available_staging_bytes() / 2);
+            }
+            if (desired > base_staging_bytes) {
+                out_plan = LayerGroupPlan::build(layer_bytes, desired);
+                const size_t need = out_plan.peak_group_bytes;
+                if (need > base_staging_bytes) {
+                    if (dynamic_staging_bytes < need) {
+                        release_dynamic_staging();
+                        dynamic_staging_ptr = try_alloc(need, "alloc grouped dynamic staging");
+                        if (dynamic_staging_ptr) dynamic_staging_bytes = need;
+                    }
+                    if (dynamic_staging_ptr) {
+                        out_staging_ptr = dynamic_staging_ptr;
+                        out_staging_bytes = dynamic_staging_bytes;
+                        return true;
                     }
                 }
             }
@@ -500,24 +476,14 @@ struct GroupedPrefillState {
         if (alt_streams_ptr && alt_streams_bytes >= streams_bytes) {
             return static_cast<float*>(alt_streams_ptr);
         }
-        if (inflight_count > 0) return nullptr;
-        size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess ||
-            free_vram <= DYNAMIC_STAGING_VRAM_RESERVE + streams_bytes) {
-            return nullptr;
-        }
+        if (inflight_count > 0 || available_staging_bytes() <= streams_bytes) return nullptr;
         if (alt_streams_ptr) {
             cudaFree(alt_streams_ptr);
             alt_streams_ptr = nullptr;
             alt_streams_bytes = 0;
         }
-        void* ptr = nullptr;
-        if (cudaMalloc(&ptr, streams_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return nullptr;
-        }
-        alt_streams_ptr = ptr;
-        alt_streams_bytes = streams_bytes;
+        alt_streams_ptr = try_alloc(streams_bytes, "alloc grouped alternate streams");
+        if (alt_streams_ptr) alt_streams_bytes = streams_bytes;
         return static_cast<float*>(alt_streams_ptr);
     }
 #ifdef PERFUSE_QWEN4_GROUPED_EXEC
@@ -547,19 +513,14 @@ struct GroupedPrefillState {
         const uint32_t micro = resolve_micro_chunk(offload->max_batch_tokens);
         if (T <= micro) return false;
 
-        std::vector<size_t> layer_bytes(eng.model_cfg.num_hidden_layers);
-        size_t max_aligned = 0, total_aligned = 0;
+        size_t max_aligned = 0;
         for (uint32_t l = 0; l < eng.model_cfg.num_hidden_layers; ++l) {
-            layer_bytes[l] = offload->layers[l].bytes;
-            const size_t a = layer_bytes[l] > 0 ? align_up(layer_bytes[l]) : 0;
-            max_aligned = std::max(max_aligned, a);
-            total_aligned += a;
+            max_aligned = std::max(max_aligned, align_up(offload->layers[l].bytes));
         }
-        if (total_aligned == 0 || max_aligned == 0) return false;
         const size_t min_budget = config.staging_budget_override > 0
             ? static_cast<size_t>(config.staging_budget_override)
             : offload->expert_staging.bytes;
-        if (max_aligned > min_budget) return false;
+        if (max_aligned == 0 || max_aligned > min_budget) return false;
 
         out_micro_chunk = micro;
         return true;
@@ -630,11 +591,12 @@ inline void run_layer_grouped_prefill(
     // Rebuild per-layer grouped trellis pointer tables only when staging layout changes.
     const bool plan_changed = (gs.cached_staging_base != staging_ptr) ||
         (gs.cached_staging_bytes != staging_bytes) ||
-        (gs.cached_plan.layer_offsets != plan.layer_offsets);
+        (gs.cached_layer_offsets != plan.layer_offsets);
     if (plan_changed) {
         if (gs.inflight_count > 0) {
-            check_grouped_cuda(cudaStreamSynchronize(st.stream), "sync before rebuilding grouped trellis ptrs");
+            check_tiered_cuda(cudaStreamSynchronize(st.stream), "sync before rebuilding grouped trellis ptrs");
         }
+        gs.cached_staging_base = nullptr;
         const size_t total_ptrs = num_layers * 3u * static_cast<size_t>(E);
         gs.ensure_trellis_table_storage(total_ptrs);
         auto* h_ptrs = static_cast<const uint32_t**>(gs.h_trellis_ptrs);
@@ -668,14 +630,14 @@ inline void run_layer_grouped_prefill(
             fill_proj(ly.exp_up, 1);
             fill_proj(ly.exp_down, 2);
         }
-        check_grouped_cuda(
+        check_tiered_cuda(
             cudaMemcpyAsync(gs.d_trellis_ptrs, gs.h_trellis_ptrs,
                             total_ptrs * sizeof(const uint32_t*),
                             cudaMemcpyHostToDevice, st.stream),
             "upload grouped trellis ptrs");
-        gs.cached_staging_base = staging_ptr;
+        gs.cached_layer_offsets = plan.layer_offsets;
         gs.cached_staging_bytes = staging_bytes;
-        gs.cached_plan = plan;
+        gs.cached_staging_base = staging_ptr;
     }
 
     // Allocate pinned host streams pool only when more than 1 layer group is needed.
@@ -683,27 +645,22 @@ inline void run_layer_grouped_prefill(
         const size_t needed_host_bytes = max_macro_tokens * stream_row_bytes;
         const size_t max_host_bytes = static_cast<size_t>(macro_chunk) * stream_row_bytes;
         if (gs.inflight_count > 0 && gs.host_streams.capacity_bytes < needed_host_bytes) {
-            check_grouped_cuda(cudaStreamSynchronize(st.copy_stream),
+            check_tiered_cuda(cudaStreamSynchronize(st.copy_stream),
                                "sync copy_stream before growing grouped host streams");
         }
         gs.host_streams.ensure(needed_host_bytes, max_host_bytes);
     }
 
-    // Pre-build chunk metadata headers using the exact same macro/micro partitioning as execution.
-    std::vector<ChunkMetaHeader> chunk_hdrs_tmp;
-    for (int m_start = 0; m_start < T_total; m_start += static_cast<int>(macro_chunk)) {
-        const int m_len = std::min<int>(static_cast<int>(macro_chunk), T_total - m_start);
-        for (int local_t0 = 0; local_t0 < m_len; local_t0 += static_cast<int>(micro_chunk)) {
-            const uint32_t ct = static_cast<uint32_t>(std::min<int>(static_cast<int>(micro_chunk), m_len - local_t0));
-            const uint32_t global_end = static_cast<uint32_t>(m_start + local_t0) + ct;
-            chunk_hdrs_tmp.push_back(ChunkMetaHeader{{0u, ct}, seq_start_pos + global_end, 0u});
-        }
-    }
-    const size_t total_micro_chunks = chunk_hdrs_tmp.size();
+    // Macro chunks are multiples of micro_chunk, so only the final header can be short.
+    const size_t total_micro_chunks = (static_cast<size_t>(T_total) + micro_chunk - 1) / micro_chunk;
     gs.ensure_chunk_headers(slot_idx, total_micro_chunks);
-    std::memcpy(gs.h_chunk_hdrs[slot_idx], chunk_hdrs_tmp.data(),
-                total_micro_chunks * sizeof(ChunkMetaHeader));
-    check_grouped_cuda(
+    uint32_t context = seq_start_pos;
+    for (size_t i = 0; i < total_micro_chunks; ++i) {
+        const uint32_t ct = std::min(micro_chunk, final_ctx_len - context);
+        context += ct;
+        gs.h_chunk_hdrs[slot_idx][i] = ChunkMetaHeader{{0u, ct}, context, 0u};
+    }
+    check_tiered_cuda(
         cudaMemcpyAsync(gs.d_chunk_hdrs[slot_idx], gs.h_chunk_hdrs[slot_idx],
                         total_micro_chunks * sizeof(ChunkMetaHeader),
                         cudaMemcpyHostToDevice, st.stream),
@@ -770,8 +727,8 @@ inline void run_layer_grouped_prefill(
 
             // Synchronize copy_stream after previous compute (previous step, group, or macro-chunk)
             // before overwriting staging_ptr or streams_slots[0..1].
-            check_grouped_cuda(cudaEventRecord(gs.group_done, st.stream), "record grouped group_done");
-            check_grouped_cuda(cudaStreamWaitEvent(st.copy_stream, gs.group_done, 0), "copy wait group_done");
+            check_tiered_cuda(cudaEventRecord(gs.group_done, st.stream), "record grouped group_done");
+            check_tiered_cuda(cudaStreamWaitEvent(st.copy_stream, gs.group_done, 0), "copy wait group_done");
 
             // Stage layer[l_start] first, then chunk 0's host streams (if g > 0), then
             // layers[l_start+1 .. l_end-1] so chunk 0 starts computing immediately while
@@ -782,7 +739,7 @@ inline void run_layer_grouped_prefill(
                 if (off_l.bytes == 0 && !has_cache) return;
                 if (off_l.bytes > 0) {
                     uint8_t* dst = static_cast<uint8_t*>(staging_ptr) + plan.layer_offsets[l];
-                    check_grouped_cuda(
+                    check_tiered_cuda(
                         cudaMemcpyAsync(dst, off_l.base.host, off_l.bytes,
                                         cudaMemcpyHostToDevice, st.copy_stream),
                         "grouped prefill H2D expert layer");
@@ -791,18 +748,18 @@ inline void run_layer_grouped_prefill(
                 if (has_cache) {
                     eng.layers[l].expert_cache.restore_initial_async(st.copy_stream, eng.moe_cache_scratch);
                 }
-                check_grouped_cuda(cudaEventRecord(gs.layer_ready[l], st.copy_stream),
+                check_tiered_cuda(cudaEventRecord(gs.layer_ready[l], st.copy_stream),
                                    "record grouped layer_ready");
             };
 
             enqueue_layer_h2d(grp.layer_start);
             if (!is_first_group) {
                 const size_t c0_tokens = std::min<size_t>(micro_chunk, static_cast<size_t>(m_len));
-                check_grouped_cuda(
+                check_tiered_cuda(
                     cudaMemcpyAsync(streams_slots[0], gs.host_streams.row_ptr(0, stream_row_floats),
                                     c0_tokens * stream_row_bytes, cudaMemcpyHostToDevice, st.copy_stream),
                     "grouped prefill H2D streams chunk 0");
-                check_grouped_cuda(cudaEventRecord(gs.streams_h2d_done[0], st.copy_stream),
+                check_tiered_cuda(cudaEventRecord(gs.streams_h2d_done[0], st.copy_stream),
                                    "record grouped streams_h2d_done[0]");
             }
             for (uint32_t l = grp.layer_start + 1; l < grp.layer_end; ++l) {
@@ -833,56 +790,56 @@ inline void run_layer_grouped_prefill(
 
                 if (is_first_group) {
                     if (macro_double && c >= 2) {
-                        check_grouped_cuda(cudaStreamWaitEvent(st.stream, gs.streams_d2h_done[s_slot], 0),
+                        check_tiered_cuda(cudaStreamWaitEvent(st.stream, gs.streams_d2h_done[s_slot], 0),
                                            "wait streams D2H before reuse");
                     }
                     expand_streams_kernel<<<ct, 256, 0, st.stream>>>(
                         st.embed_tokens.template as<fp16>(), chunk_meta.tokens, prev_tokens_dev,
                         cur_streams, HC, H,
                         st.embed_tokens_q.template as<uint8_t>(), st.embed_tokens_scales.template as<fp16>());
-                    check_grouped_cuda(cudaGetLastError(), "expand_streams_kernel(grouped)");
+                    check_tiered_cuda(cudaGetLastError(), "expand_streams_kernel(grouped)");
                     if (eng.qsa_pos_cache.ptr) {
                         qwen4_kv::qsa_record_positions_kernel<<<(ct + 255) / 256, 256, 0, st.stream>>>(
                             eng.qsa_pos_cache.template as<QsaRopePos>(), chunk_meta.slots, chunk_meta.positions,
                             nullptr, ct, static_cast<int>(eng.cfg.indexer_compress_ratio));
-                        check_grouped_cuda(cudaGetLastError(), "qsa_record_positions_kernel(grouped)");
+                        check_tiered_cuda(cudaGetLastError(), "qsa_record_positions_kernel(grouped)");
                     }
                 } else {
                     if (macro_double) {
-                        check_grouped_cuda(cudaStreamWaitEvent(st.stream, gs.streams_h2d_done[s_slot], 0),
+                        check_tiered_cuda(cudaStreamWaitEvent(st.stream, gs.streams_h2d_done[s_slot], 0),
                                            "wait streams H2D");
                         if (c + 1 < num_chunks) {
                             const int next_slot = static_cast<int>((c + 1) & 1);
                             const size_t next_local_t0 = (c + 1) * micro_chunk;
                             const size_t next_ct = std::min<size_t>(micro_chunk, static_cast<size_t>(m_len) - next_local_t0);
                             if (c + 1 >= 2) {
-                                check_grouped_cuda(
+                                check_tiered_cuda(
                                     cudaStreamWaitEvent(st.copy_stream, gs.streams_compute_done[next_slot], 0),
                                     "copy wait compute before H2D prefetch");
                             }
-                            check_grouped_cuda(
+                            check_tiered_cuda(
                                 cudaMemcpyAsync(streams_slots[next_slot],
                                                 gs.host_streams.row_ptr(next_local_t0, stream_row_floats),
                                                 next_ct * stream_row_bytes, cudaMemcpyHostToDevice, st.copy_stream),
                                 "grouped prefill H2D streams prefetch");
-                            check_grouped_cuda(cudaEventRecord(gs.streams_h2d_done[next_slot], st.copy_stream),
+                            check_tiered_cuda(cudaEventRecord(gs.streams_h2d_done[next_slot], st.copy_stream),
                                                "record grouped streams_h2d_done");
                         }
                     } else {
                         if (c > 0) {
-                            check_grouped_cuda(
+                            check_tiered_cuda(
                                 cudaStreamWaitEvent(st.copy_stream, gs.streams_compute_done[0], 0),
                                 "copy wait compute before single-buf H2D");
-                            check_grouped_cuda(
+                            check_tiered_cuda(
                                 cudaMemcpyAsync(streams_slots[0],
                                                 gs.host_streams.row_ptr(static_cast<size_t>(local_t0), stream_row_floats),
                                                 static_cast<size_t>(ct) * stream_row_bytes,
                                                 cudaMemcpyHostToDevice, st.copy_stream),
                                 "grouped prefill H2D streams");
-                            check_grouped_cuda(cudaEventRecord(gs.streams_h2d_done[0], st.copy_stream),
+                            check_tiered_cuda(cudaEventRecord(gs.streams_h2d_done[0], st.copy_stream),
                                                "record grouped streams_h2d_done[0]");
                         }
-                        check_grouped_cuda(cudaStreamWaitEvent(st.stream, gs.streams_h2d_done[0], 0),
+                        check_tiered_cuda(cudaStreamWaitEvent(st.stream, gs.streams_h2d_done[0], 0),
                                            "wait streams H2D single-buf");
                     }
                 }
@@ -909,7 +866,7 @@ inline void run_layer_grouped_prefill(
                     // PLE injection ahead of ple_layer_idx.
                     if (eng.has_ple && static_cast<int32_t>(l) == eng.cfg.ple_layer_idx) {
                         if (!ple_waited) {
-                            check_grouped_cuda(cudaStreamWaitEvent(st.stream, eng.ple_ready[slot_idx], 0),
+                            check_tiered_cuda(cudaStreamWaitEvent(st.stream, eng.ple_ready[slot_idx], 0),
                                                "wait ple ready (grouped)");
                             ple_waited = true;
                         }
@@ -927,7 +884,7 @@ inline void run_layer_grouped_prefill(
                             eng.ple_w.norm_conv.template as<fp16>(),
                             ple.gate_scalar, ple.key,
                             HC, H, eps, 1.0f / std::sqrt(static_cast<float>(H)));
-                        check_grouped_cuda(cudaGetLastError(), "ple_norm_gate_kernel(grouped)");
+                        check_tiered_cuda(cudaGetLastError(), "ple_norm_gate_kernel(grouped)");
 
                         const unsigned tiles = std::min(
                             128u, (static_cast<uint32_t>(ct) + PLE_MAX_HISTORY - 1) / PLE_MAX_HISTORY);
@@ -936,7 +893,7 @@ inline void run_layer_grouped_prefill(
                             eng.ple_w.conv1d.template as<fp16>(), eng.ple_conv_state.template as<fp16>(),
                             chunk_meta.starts, seq_slots_dev, chunk_resets_dev,
                             HC, H, static_cast<int>(eng.cfg.ple_conv_kernel_size), static_cast<int>(eng.cfg.ngram_size));
-                        check_grouped_cuda(cudaGetLastError(), "ple_dilated_conv_add_kernel(grouped)");
+                        check_tiered_cuda(cudaGetLastError(), "ple_dilated_conv_add_kernel(grouped)");
                     }
 
                     const auto& ly = eng.layers[l];
@@ -964,19 +921,19 @@ inline void run_layer_grouped_prefill(
                 }
 
                 if (!is_last_group) {
-                    check_grouped_cuda(cudaEventRecord(gs.streams_compute_done[s_slot], st.stream),
+                    check_tiered_cuda(cudaEventRecord(gs.streams_compute_done[s_slot], st.stream),
                                        "record grouped streams_compute_done");
-                    check_grouped_cuda(cudaStreamWaitEvent(st.copy_stream, gs.streams_compute_done[s_slot], 0),
+                    check_tiered_cuda(cudaStreamWaitEvent(st.copy_stream, gs.streams_compute_done[s_slot], 0),
                                        "copy wait streams_compute_done");
-                    check_grouped_cuda(
+                    check_tiered_cuda(
                         cudaMemcpyAsync(gs.host_streams.row_ptr(static_cast<size_t>(local_t0), stream_row_floats),
                                         cur_streams, static_cast<size_t>(ct) * stream_row_bytes,
                                         cudaMemcpyDeviceToHost, st.copy_stream),
                         "grouped prefill D2H streams");
-                    check_grouped_cuda(cudaEventRecord(gs.streams_d2h_done[s_slot], st.copy_stream),
+                    check_tiered_cuda(cudaEventRecord(gs.streams_d2h_done[s_slot], st.copy_stream),
                                        "record grouped streams_d2h_done");
                     if (!macro_double && is_first_group) {
-                        check_grouped_cuda(cudaStreamWaitEvent(st.stream, gs.streams_d2h_done[0], 0),
+                        check_tiered_cuda(cudaStreamWaitEvent(st.stream, gs.streams_d2h_done[0], 0),
                                            "wait single-buf streams D2H");
                     }
                 } else {
@@ -984,7 +941,7 @@ inline void run_layer_grouped_prefill(
                         for (int si = 0; si < NS; ++si) {
                             const int idx = static_cast<int>(sample_token_indices_host[si]);
                             if (idx >= global_t0 && idx < global_t0 + ct) {
-                                check_grouped_cuda(
+                                check_tiered_cuda(
                                     cudaMemcpyAsync(
                                         eng.sample_streams.template as<float>() + static_cast<size_t>(si) * stream_row_floats,
                                         cur_streams + static_cast<size_t>(idx - global_t0) * stream_row_floats,
@@ -994,7 +951,7 @@ inline void run_layer_grouped_prefill(
                         }
                     }
                     if (c + 1 < num_chunks) {
-                        check_grouped_cuda(cudaEventRecord(gs.streams_compute_done[s_slot], st.stream),
+                        check_tiered_cuda(cudaEventRecord(gs.streams_compute_done[s_slot], st.stream),
                                            "record grouped last-group streams_compute_done");
                     }
                 }
@@ -1018,7 +975,7 @@ inline void run_layer_grouped_prefill(
     sample_logits_kernel<<<NS, 256, 0, st.stream>>>(
         st.logits_buf.template as<fp16>(), full_meta.sampling,
         st.out_tokens_dev.template as<uint32_t>(), NS, V);
-    check_grouped_cuda(cudaGetLastError(), "sample_logits_kernel(qwen4 grouped)");
+    check_tiered_cuda(cudaGetLastError(), "sample_logits_kernel(qwen4 grouped)");
 }
 
 #endif // PERFUSE_QWEN4_GROUPED_EXEC

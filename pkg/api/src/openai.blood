@@ -134,6 +134,10 @@ priv struct RequestFields {
     reasoning_effort: Option<JsonSpan> = .None
     preserve_thinking: Option<JsonSpan> = .None
     chat_template_kwargs: Option<JsonSpan> = .None
+    input: Option<JsonSpan> = .None
+    dimensions: Option<JsonSpan> = .None
+    encoding_format: Option<JsonSpan> = .None
+    add_generation_prompt: Option<JsonSpan> = .None
 }
 
 priv fn scan_request_fields(body: [u8], invalid_msg: str) -> RequestFields fails { std.json.Bad, Error } {
@@ -178,6 +182,10 @@ priv fn scan_request_fields(body: [u8], invalid_msg: str) -> RequestFields fails
             "reasoning_effort" => keep_first_span(mut fields.reasoning_effort, span)
             "preserve_thinking" => keep_first_span(mut fields.preserve_thinking, span)
             "chat_template_kwargs" => keep_first_span(mut fields.chat_template_kwargs, span)
+            "input" => keep_first_span(mut fields.input, span)
+            "dimensions" => keep_first_span(mut fields.dimensions, span)
+            "encoding_format" => keep_first_span(mut fields.encoding_format, span)
+            "add_generation_prompt" => keep_first_span(mut fields.add_generation_prompt, span)
             _ => ()
         }
     }

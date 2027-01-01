@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu_compat.cuh"
+#include "mma.cuh"
 
 #include <algorithm>
 #include <cstddef>
@@ -186,6 +187,24 @@ __device__ __forceinline__ void decode_subblock_scale_min(
     dmin_mn = dmin * static_cast<float>(mn);
 }
 
+template<class Fn>
+__device__ __forceinline__ void decode_block_pairs(const Block& blk, int lane, Fn consume) {
+    float d, dmin;
+    uint32_t s0, s1, s2;
+    load_block_header(blk, d, dmin, s0, s1, s2);
+    const uint8_t qh = blk.qh[lane];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float d0, m0, d1, m1;
+        decode_subblock_scale_min(2 * c, d, dmin, s0, s1, s2, d0, m0);
+        decode_subblock_scale_min(2 * c + 1, d, dmin, s0, s1, s2, d1, m1);
+        const uint8_t qs = blk.qs[c * 32 + lane];
+        const int q0 = (qs & 0x0fu) | (((qh >> (2 * c)) & 1u) << 4);
+        const int q1 = (qs >> 4) | (((qh >> (2 * c + 1)) & 1u) << 4);
+        consume(c * 64 + lane, fmaf(d0, static_cast<float>(q0), -m0), fmaf(d1, static_cast<float>(q1), -m1));
+    }
+}
+
 inline constexpr int ceil_div(int a, int b) noexcept {
     return 1 + (a - 1) / b;
 }
@@ -236,41 +255,13 @@ __global__ void q5k_gemv_kernel(
     const int k_warp = warp % WarpsPerRow;
     const int out_col = blockIdx.x * kRowsPerBlock + local_row;
 
-    float acc[BM];
-    #pragma unroll
-    for (int m = 0; m < BM; ++m) {
-        acc[m] = 0.0f;
-    }
+    float acc[BM] = {};
 
     if (out_col < outputs) {
         const Block* row_blocks = blocks + static_cast<size_t>(out_col) * nb;
         for (int b = k_warp; b < nb; b += WarpsPerRow) {
-            const Block& blk = row_blocks[b];
-            float d = 0.0f;
-            float dmin = 0.0f;
-            uint32_t s0 = 0;
-            uint32_t s1 = 0;
-            uint32_t s2 = 0;
-            load_block_header(blk, d, dmin, s0, s1, s2);
-
-            const uint8_t qh_byte = blk.qh[lane];
-            const int k_block_base = b * kBlockElements;
-
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                float d0 = 0.0f, m0 = 0.0f, d1 = 0.0f, m1 = 0.0f;
-                decode_subblock_scale_min(2 * c, d, dmin, s0, s1, s2, d0, m0);
-                decode_subblock_scale_min(2 * c + 1, d, dmin, s0, s1, s2, d1, m1);
-
-                const uint8_t qs_byte = blk.qs[c * 32 + lane];
-                const int q0 = static_cast<int>(qs_byte & 0x0fu) |
-                               (static_cast<int>((qh_byte >> (2 * c)) & 1u) << 4);
-                const int q1 = static_cast<int>(qs_byte >> 4) |
-                               (static_cast<int>((qh_byte >> (2 * c + 1)) & 1u) << 4);
-                const float w0 = fmaf(d0, static_cast<float>(q0), -m0);
-                const float w1 = fmaf(d1, static_cast<float>(q1), -m1);
-
-                const int k0 = k_block_base + c * 64 + lane;
+            decode_block_pairs(row_blocks[b], lane, [&](int offset, float w0, float w1) {
+                const int k0 = b * kBlockElements + offset;
                 const int k1 = k0 + 32;
 
                 #pragma unroll
@@ -281,7 +272,7 @@ __global__ void q5k_gemv_kernel(
                         acc[m] = fmaf(w1, to_float(xm[k1]), acc[m]);
                     }
                 }
-            }
+            });
         }
     }
 
@@ -376,14 +367,7 @@ __global__ void q5k_gemm_kernel(
         ? static_cast<int>((static_cast<int64_t>(nb) * (blockIdx.z + 1)) / gridDim.z)
         : nb;
 
-    float acc[kTM][kTN];
-    #pragma unroll
-    for (int i = 0; i < kTM; ++i) {
-        #pragma unroll
-        for (int j = 0; j < kTN; ++j) {
-            acc[i][j] = 0.0f;
-        }
-    }
+    float acc[kTM][kTN] = {};
 
     constexpr int kARowsPerWarp = BM / kWarps;  // 8 or 16
     constexpr int kBRowsPerWarp = kBN / kWarps; // 16
@@ -534,24 +518,6 @@ __device__ __forceinline__ uint32_t pack_mma2(float a, float b) {
     return out;
 }
 
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t& r0,
-    uint32_t& r1,
-    uint32_t& r2,
-    uint32_t& r3,
-    const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
-#else
-    (void)smem_ptr;
-    r0 = r1 = r2 = r3 = 0u;
-#endif
-}
-
 __device__ __forceinline__ void mma_m16n8k16_f32(
     float* c,
     const uint32_t* a,
@@ -648,17 +614,7 @@ void q5k_gemm_tc_kernel(
         ? static_cast<int>((static_cast<int64_t>(nb) * (blockIdx.z + 1)) / gridDim.z)
         : nb;
 
-    float acc[kMmaM][kMmaN][4];
-    #pragma unroll
-    for (int mi = 0; mi < kMmaM; ++mi) {
-        #pragma unroll
-        for (int ni = 0; ni < kMmaN; ++ni) {
-            acc[mi][ni][0] = 0.0f;
-            acc[mi][ni][1] = 0.0f;
-            acc[mi][ni][2] = 0.0f;
-            acc[mi][ni][3] = 0.0f;
-        }
-    }
+    float acc[kMmaM][kMmaN][4] = {};
 
     const int hi = lane >> 4; // 0..1: dual-row float4 selector for sA
     const int p = lane & 15;  // 0..15: float4 index along BK=64
@@ -780,7 +736,7 @@ void q5k_gemm_tc_kernel(
                 for (int mi = 0; mi < kMmaM; ++mi) {
                     const int a_row = warp_m * kWarpM + mi * 16 + (lane & 15);
                     const int a_col = k_base + ((lane >> 4) * 8);
-                    ldmatrix_x4(
+                    cuda_mma::ldmatrix_x4(
                         a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
                         &sA[a_row][a_col]);
                 }
@@ -790,7 +746,7 @@ void q5k_gemm_tc_kernel(
                     const int b_row = warp_n * kWarpN + np * 16 + ((lane >> 4) * 8) + (lane & 7);
                     const int b_col = k_base + (((lane >> 3) & 1) * 8);
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4(b0, b1, b2, b3, &sB[b_row][b_col]);
+                    cuda_mma::ldmatrix_x4(b0, b1, b2, b3, &sB[b_row][b_col]);
                     #pragma unroll
                     for (int mi = 0; mi < kMmaM; ++mi) {
                         mma_m16n8k16_f32(acc[mi][np * 2],     a_frag[mi], b0, b1);
@@ -903,34 +859,11 @@ __global__ void q5k_reduce_split_k_kernel(
 }
 
 template <typename OutT>
-__device__ __forceinline__ void dequantize_block(
-    const Block& blk,
-    int lane,
-    OutT* __restrict__ dst) {
-    float d = 0.0f;
-    float dmin = 0.0f;
-    uint32_t s0 = 0;
-    uint32_t s1 = 0;
-    uint32_t s2 = 0;
-    load_block_header(blk, d, dmin, s0, s1, s2);
-
-    const uint8_t qh_byte = blk.qh[lane];
-
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        float d0 = 0.0f, m0 = 0.0f, d1 = 0.0f, m1 = 0.0f;
-        decode_subblock_scale_min(2 * c, d, dmin, s0, s1, s2, d0, m0);
-        decode_subblock_scale_min(2 * c + 1, d, dmin, s0, s1, s2, d1, m1);
-
-        const uint8_t qs_byte = blk.qs[c * 32 + lane];
-        const int q0 = static_cast<int>(qs_byte & 0x0fu) |
-                       (static_cast<int>((qh_byte >> (2 * c)) & 1u) << 4);
-        const int q1 = static_cast<int>(qs_byte >> 4) |
-                       (static_cast<int>((qh_byte >> (2 * c + 1)) & 1u) << 4);
-
-        dst[c * 64 + lane] = from_float<OutT>(fmaf(d0, static_cast<float>(q0), -m0));
-        dst[c * 64 + 32 + lane] = from_float<OutT>(fmaf(d1, static_cast<float>(q1), -m1));
-    }
+__device__ __forceinline__ void dequantize_block(const Block& blk, int lane, OutT* __restrict__ dst) {
+    decode_block_pairs(blk, lane, [&](int offset, float w0, float w1) {
+        dst[offset] = from_float<OutT>(w0);
+        dst[offset + 32] = from_float<OutT>(w1);
+    });
 }
 
 template <typename InT, typename OutT, int BM>
@@ -948,22 +881,14 @@ cudaError_t launch_gemv(
     const int outputs = weight.outputs;
     constexpr int kThreads = 128;
 
-    if (nb >= 8 && outputs <= 256) {
-        constexpr int kWarpsPerRow = 4;
-        const dim3 grid(outputs, 1, 1);
-        q5k_gemv_kernel<InT, OutT, BM, kWarpsPerRow><<<grid, kThreads, 0, stream>>>(
+    auto launch = [&](auto warps) {
+        constexpr int per_row = decltype(warps)::value;
+        q5k_gemv_kernel<InT, OutT, BM, per_row><<<ceil_div(outputs, 4 / per_row), kThreads, 0, stream>>>(
             weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, bias, add_residual);
-    } else if (nb >= 4 && outputs <= 1280) {
-        constexpr int kWarpsPerRow = 2;
-        const dim3 grid(ceil_div(outputs, 2), 1, 1);
-        q5k_gemv_kernel<InT, OutT, BM, kWarpsPerRow><<<grid, kThreads, 0, stream>>>(
-            weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, bias, add_residual);
-    } else {
-        constexpr int kWarpsPerRow = 1;
-        const dim3 grid(ceil_div(outputs, 4), 1, 1);
-        q5k_gemv_kernel<InT, OutT, BM, kWarpsPerRow><<<grid, kThreads, 0, stream>>>(
-            weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, bias, add_residual);
-    }
+    };
+    if (nb >= 8 && outputs <= 256) launch(std::integral_constant<int, 4>{});
+    else if (nb >= 4 && outputs <= 1280) launch(std::integral_constant<int, 2>{});
+    else launch(std::integral_constant<int, 1>{});
     return cudaGetLastError();
 }
 
@@ -986,20 +911,9 @@ cudaError_t launch_gemm_chunk(
     const int outputs = weight.outputs;
     const dim3 grid(ceil_div(outputs, kBN), ceil_div(rows, BM), split_k);
 
-    if (split_k > 1) {
-        q5k_gemm_kernel<InT, OutT, BM, true><<<grid, kThreads, 0, stream>>>(
-            weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, split_partial, bias, add_residual);
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return err;
-        }
-        const dim3 red_grid(ceil_div(outputs, 256), rows, 1);
-        q5k_reduce_split_k_kernel<OutT><<<red_grid, 256, 0, stream>>>(
-            split_partial, split_k, rows, outputs, y, y_stride, bias, add_residual);
-    } else {
-        q5k_gemm_kernel<InT, OutT, BM, false><<<grid, kThreads, 0, stream>>>(
-            weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, nullptr, bias, add_residual);
-    }
+    auto kernel = split_k > 1 ? q5k_gemm_kernel<InT, OutT, BM, true> : q5k_gemm_kernel<InT, OutT, BM, false>;
+    kernel<<<grid, kThreads, 0, stream>>>(
+        weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, split_partial, bias, add_residual);
     return cudaGetLastError();
 }
 
@@ -1045,30 +959,15 @@ cudaError_t launch_gemm_tc_chunk(
         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
         ((x_stride & 3) == 0);
 
-    if (split_k > 1) {
-        if (vec4_x) {
-            q5k_gemm_tc_kernel<InT, OutT, BM, BN, WarpsM, WarpsN, true, true><<<grid, kThreads, 0, stream>>>(
-                weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, split_partial, bias, add_residual);
-        } else {
-            q5k_gemm_tc_kernel<InT, OutT, BM, BN, WarpsM, WarpsN, true, false><<<grid, kThreads, 0, stream>>>(
-                weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, split_partial, bias, add_residual);
-        }
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return err;
-        }
-        const dim3 red_grid(ceil_div(outputs, 256), rows, 1);
-        q5k_reduce_split_k_kernel<OutT><<<red_grid, 256, 0, stream>>>(
-            split_partial, split_k, rows, outputs, y, y_stride, bias, add_residual);
-    } else {
-        if (vec4_x) {
-            q5k_gemm_tc_kernel<InT, OutT, BM, BN, WarpsM, WarpsN, false, true><<<grid, kThreads, 0, stream>>>(
-                weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, nullptr, bias, add_residual);
-        } else {
-            q5k_gemm_tc_kernel<InT, OutT, BM, BN, WarpsM, WarpsN, false, false><<<grid, kThreads, 0, stream>>>(
-                weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, nullptr, bias, add_residual);
-        }
-    }
+    auto launch = [&](auto split) {
+        constexpr bool sk = decltype(split)::value;
+        auto kernel = vec4_x ? q5k_gemm_tc_kernel<InT, OutT, BM, BN, WarpsM, WarpsN, sk, true>
+                             : q5k_gemm_tc_kernel<InT, OutT, BM, BN, WarpsM, WarpsN, sk, false>;
+        kernel<<<grid, kThreads, 0, stream>>>(
+            weight.blocks, nb, outputs, rows, x, x_stride, y, y_stride, split_partial, bias, add_residual);
+    };
+    if (split_k > 1) launch(std::true_type{});
+    else launch(std::false_type{});
     return cudaGetLastError();
 }
 
@@ -1116,8 +1015,7 @@ inline size_t recommended_workspace_bytes(int rows, int inputs, int outputs) noe
     if (split_k <= 1) {
         return 0;
     }
-    const int chunk_rows = std::min(rows, kMaxSplitKChunkRows);
-    return static_cast<size_t>(split_k) * static_cast<size_t>(chunk_rows) *
+    return static_cast<size_t>(split_k) * static_cast<size_t>(rows) *
            static_cast<size_t>(outputs) * sizeof(float);
 }
 
@@ -1188,12 +1086,11 @@ cudaError_t project(
     const int bm = use_tensor_core ? detail::choose_tc_bm(rows) : detail::choose_gemm_bm(rows);
     int split_k = use_tensor_core ? detail::desired_tc_split_k(rows, nb, weight.outputs, bm, 64)
                                   : detail::desired_split_k(rows, nb, weight.outputs);
-    int chunk_limit = 65535 * bm;
+    const int chunk_limit = 65535 * bm;
     if (split_k > 1) {
         const size_t bytes = static_cast<size_t>(rows) * weight.outputs * sizeof(float);
         const int fit = static_cast<int>(std::min<size_t>(split_k, opts.workspace.bytes / bytes));
         split_k = fit < 2 ? 1 : (use_tensor_core ? detail::snap_split_k(nb, fit) : fit);
-        if (split_k > 1 && !use_tensor_core) chunk_limit = kMaxSplitKChunkRows;
     }
 
     int row_offset = 0;
@@ -1223,6 +1120,13 @@ cudaError_t project(
         }
         if (err != cudaSuccess) {
             return err;
+        }
+        if (split_k > 1) {
+            const dim3 grid(detail::ceil_div(weight.outputs, 256), chunk_rows);
+            detail::q5k_reduce_split_k_kernel<OutT><<<grid, 256, 0, stream>>>(
+                partial, split_k, chunk_rows, weight.outputs, y_chunk, y_stride, opts.bias, opts.add_residual);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) return err;
         }
         row_offset += chunk_rows;
     }

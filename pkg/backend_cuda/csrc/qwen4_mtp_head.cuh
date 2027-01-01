@@ -6,10 +6,6 @@ namespace qwen4_mtp {
 
 using fp16 = __half;
 
-// ============================================================================
-// Dynamic Vocab-Block EXL3 / FITQ Draft Head (MTP Rounds Only)
-// ============================================================================
-//
 // Accelerates autoregressive MTP draft candidate generation by evaluating only
 // a dynamically selected subset of 128-token output blocks (`M` of `N128`)
 // ranked per sequence on GPU from recent exact target verification logits and
@@ -483,13 +479,11 @@ struct DraftHeadState {
         vocab_size = st.lm_head.outputs;
         n128 = vocab_size >> 7;
         mask_words = (n128 + 31) >> 5;
-        const bool exl3_ok = !st.lm_head.quantized.empty()
-            && st.lm_head.quantized.size() == 1
+        const bool exl3_ok = st.lm_head.quantized.size() == 1
             && st.lm_head.quantized[0].parts() == 1
             && st.lm_head.quantized[0].codebook == 2
             && exl3::is_mul1_dense(st.lm_head.quantized[0].rate2);
-        const bool fitq_ok = !st.lm_head.quantized.empty()
-            && st.lm_head.quantized.size() == 1
+        const bool fitq_ok = st.lm_head.quantized.size() == 1
             && fitq_mtp_head::is_supported_head(
                 st.lm_head.quantized[0].fitq, st.lm_head.inputs, vocab_size);
         enabled = (exl3_ok || fitq_ok)

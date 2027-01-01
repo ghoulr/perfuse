@@ -26,7 +26,6 @@ struct OffloadPool {
     PerfuseCudaMemoryInfo placement{};
     uint64_t remaining_bytes = 0;
     uint64_t remaining_vision_bytes = 0;
-    uint64_t dynamic_host_bytes = 0;
     uint32_t vocab_size = 0;
     uint32_t hidden_size = 0;
     uint32_t moe_intermediate = 0;
@@ -327,9 +326,7 @@ struct OffloadPool {
         if (nbytes == 0 || (nbytes % 16) != 0) {
             throw std::runtime_error("dynamic expert weight must be non-zero and 16B-aligned");
         }
-        Allocation view = allocate(nbytes, layer_remaining);
-        dynamic_host_bytes = checked_add_u64(dynamic_host_bytes, nbytes, "dynamic host byte sum overflow");
-        return view;
+        return allocate(nbytes, layer_remaining);
     }
 
     // Attempts to load a Qwen4 weight directly into pinned host memory.

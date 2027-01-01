@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" int32_t perfuse_cuda_qwen4_test_configure_hidden_export(uint64_t, uint64_t);
@@ -66,6 +67,12 @@ struct DevBuf {
     ~DevBuf() { reset(); }
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
+    DevBuf(DevBuf&& other) noexcept { *this = std::move(other); }
+    DevBuf& operator=(DevBuf&& other) noexcept {
+        std::swap(ptr, other.ptr);
+        std::swap(bytes, other.bytes);
+        return *this;
+    }
     void reset() {
         if (ptr) { (void)cudaFree(ptr); ptr = nullptr; bytes = 0; }
     }
@@ -73,10 +80,11 @@ struct DevBuf {
         reset();
         if (n > 0) { check_cuda(cudaMalloc(&ptr, n), "cudaMalloc"); bytes = n; }
     }
+    void ensure(size_t n) { if (n > bytes) alloc(n); }
     template <typename T>
     void upload(const std::vector<T>& v, cudaStream_t s = nullptr) {
         size_t n = v.size() * sizeof(T);
-        if (n > bytes) alloc(n);
+        ensure(n);
         if (n > 0) check_cuda(cudaMemcpyAsync(ptr, v.data(), n, cudaMemcpyHostToDevice, s), "upload");
     }
     template <typename T>
@@ -202,5 +210,26 @@ inline void load_synthetic_exl3_weight(
         "load_exl3 mul1 " + name);
 }
 #endif
+
+} // namespace perfuse_test
+
+namespace perfuse_test {
+
+struct MappedPinnedBuf {
+    void* host = nullptr;
+    void* dev = nullptr;
+
+    MappedPinnedBuf() = default;
+    ~MappedPinnedBuf() { if (host) cudaFreeHost(host); }
+    MappedPinnedBuf(const MappedPinnedBuf&) = delete;
+    MappedPinnedBuf& operator=(const MappedPinnedBuf&) = delete;
+
+    void alloc(size_t bytes) {
+        require(!host, "mapped buffer already allocated");
+        if (!bytes) return;
+        check_cuda(cudaHostAlloc(&host, bytes, cudaHostAllocMapped), "cudaHostAllocMapped");
+        check_cuda(cudaHostGetDevicePointer(&dev, host, 0), "cudaHostGetDevicePointer");
+    }
+};
 
 } // namespace perfuse_test

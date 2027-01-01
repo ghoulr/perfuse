@@ -268,38 +268,6 @@ test "GPU L1 to Host L2 demotion pins blocks during async offload, preserves top
     cache.release_lease(move hit_a)
 }
 
-test "tight L2 (2 GPU blocks + 1 Host slot + P->C) preserves topology and never duplicates host slots" {
-    let cache = RadixStateCache.new(RadixCacheConfig {
-        total_gpu_blocks: 2u32,
-        total_host_slots: 1u32,
-        block_size: 2u32,
-    })
-    let fx = EvictedResources {}
-    let chain = text_units([1u32, 2u32, 3u32, 4u32])
-    let l0 = cache.match_prefix(chain.view_of(), false)
-    let .Some(b) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
-    let (node_c, _) = cache.commit_exact_end(move l0, chain.view_of(), b.view_of(), .None)
-
-    // Step 1: offload leaf C to the single Host slot 0.
-    let ops_c = cache.plan_gpu_offloads(1u64, mut fx)
-    assert ops_c.len() == 1u64 && ops_c[0].node_id == node_c && ops_c[0].host_slot == 0u32
-    assert cache.complete_kv_offload(node_c, true).is_some()
-    assert cache.node_residency(node_c) == .Some(Residency.Host)
-
-    // Step 2: offload parent P. Host L2 has only 1 slot, so alloc_host_slot evicts Host leaf C first,
-    // detaching C from P.children. P must NOT resurrect C in P.children!
-    let fx2 = EvictedResources {}
-    let ops_p = cache.plan_gpu_offloads(2u64, mut fx2)
-    assert ops_p.len() == 1u64
-    let node_p = ops_p[0].node_id
-    assert node_p != node_c && ops_p[0].host_slot == 0u32
-    assert cache.complete_kv_offload(node_p, true).is_some()
-    // C is gone and P has NO dangling child reference to deleted C.
-    assert cache.node_residency(node_c).is_none()
-    assert cache.node_residency(node_p) == .Some(Residency.Host)
-    assert cache.node_children(node_p).is_empty()
-}
-
 test "tail_writer lock prevents partial-leaf layout reinterpretation, and cold dedup never frees active checkpoint" {
     let cache = RadixStateCache.new(RadixCacheConfig {
         total_gpu_blocks: 16u32,
@@ -1283,7 +1251,7 @@ test "retired checkpoints accept only an outstanding offload and consume failure
     assert cache.gpu_checkpoint_count() == 1 && cache.host_checkpoint_count() == 0
 }
 
-test "B5 regression: pending GPU offload is excluded from evictable leaves and fast-path available blocks" {
+priv fn check_single_host_slot_offload(requested: u64) {
     let cache = RadixStateCache.new(RadixCacheConfig {
         total_gpu_blocks: 2u32,
         total_host_slots: 1u32,
@@ -1301,10 +1269,10 @@ test "B5 regression: pending GPU offload is excluded from evictable leaves and f
     assert cache.complete_kv_offload(node_c, true).is_some()
     assert cache.node_residency(node_c) == .Some(Residency.Host)
 
-    // Step 2: plan 1 offload for parent P. alloc_host_slot evicts Host child C (detaching C from P),
+    // Step 2: alloc_host_slot evicts Host child C (detaching C from P),
     // which must NOT leave pending P in evictable GPU leaf queues or inflate fast-path availability.
     let fx2 = EvictedResources {}
-    let ops_p = cache.plan_gpu_offloads(1u64, mut fx2)
+    let ops_p = cache.plan_gpu_offloads(requested, mut fx2)
     assert ops_p.len() == 1u64
     let node_p = ops_p[0].node_id
     assert node_p != node_c && ops_p[0].host_slot == 0u32
@@ -1337,8 +1305,13 @@ test "B5 regression: pending GPU offload is excluded from evictable leaves and f
     assert cache.evictable_gpu_leaves() == 1u64
     assert cache.available_gpu_blocks_at_least(2u64) == 2u64
     cache.release_lease(move pin_host)
+}
 
-    // Step 4: mixed P(GPU) -> C(Host) -> G(GPU, pending): fast-path must not count GPU ancestor P.
+test "single Host slot reuse detaches evicted children and excludes pending GPU blocks" {
+    for requested in [1u64, 2] { check_single_host_slot_offload(requested) }
+}
+
+test "pending GPU grandchild below a Host node keeps its GPU ancestor unavailable" {
     let mixed = RadixStateCache.new(RadixCacheConfig {
         total_gpu_blocks: 2u32,
         total_host_slots: 2u32,
@@ -2266,6 +2239,43 @@ test "CoW partial-tail continuation marks linear predecessor superseded without 
     cache.release_lease(move l_e32)
     let .Some(ck22_e) = cache.node_checkpoint(n22_e) else { assert false; return }
     assert ck22_e.superseded
+}
+
+test "recurrent cold paths share a key but report the longest physical KV prefix" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 6, block_size: 2, requires_checkpoint: true,
+    })
+    let fx = EvictedResources {}
+    let a = text_units([1, 2, 3, 4, 5, 6])
+    let b = text_units([1, 2, 7, 8, 9, 10])
+    let fork = text_units([1, 2, 7, 8, 11, 12])
+    let .Some(pages) = cache.alloc_gpu_blocks(6, mut fx) else { assert false; return }
+    let _ = cache.commit_exact_end(PrefixLease.empty(), a.view_of(), pages.view_of()[0..3], .Some(1))
+    let _ = cache.commit_exact_end(PrefixLease.empty(), b.view_of(), pages.view_of()[3..6], .Some(2))
+    assert check_idle_invariants(cache).is_none()
+    let probe = cache.probe_checkpoint_prefix(fork.view_of())
+    assert probe.kv_lcp_tokens == 4 && probe.matched_tokens == 0
+    let miss = cache.match_prefix(fork.view_of(), true)
+    assert miss.kv_lcp_tokens == 4 && miss.matched_tokens == 0 && miss.nodes.is_empty()
+    cache.release_lease(move miss)
+    let raw = cache.match_prefix(fork.view_of(), false)
+    assert raw.matched_tokens == 4 && raw.gpu_blocks == [pages[3], pages[4]]
+    cache.release_lease(move raw)
+    let partial = text_units([1, 2, 7, 8, 9, 11])
+    assert cache.has_diverging_partial_child(0, 0, partial.view_of(), 4, 5)
+    assert !cache.has_diverging_partial_child(0, 0, partial.view_of(), 4, 5, 1)
+
+    // The first path can be invalidated and reclaimed while the second stays indexed.
+    let first = cache.match_prefix(a.view_of(), true)
+    assert first.checkpoint_id == .Some(1)
+    cache.invalidate_host_subtree(first.nodes[0], mut fx)
+    assert cache.peek_matched_tokens(fork.view_of(), false) == 4
+    cache.release_lease(move first)
+    assert cache.peek_matched_tokens(a.view_of(), false) == 2
+    let other = cache.match_prefix(b.view_of(), true)
+    assert other.checkpoint_id == .Some(2) && other.gpu_blocks.view_of() == pages.view_of()[3..6]
+    cache.release_lease(move other)
+    assert check_idle_invariants(cache).is_none()
 }
 
 test "recurrent checkpoints retain their own pages across cold collisions and Host offload" {

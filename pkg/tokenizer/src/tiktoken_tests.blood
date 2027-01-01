@@ -1,11 +1,15 @@
 namespace tokenizer
 
-priv fn make_tiktoken_model(extra: [(u64, str)], crlf: bool = false) -> Vec<u8> {
+priv fn make_tiktoken_model(extra: [(u64, str)], crlf: bool = false, base: u32 = 256) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4096u64)
     let nl = if crlf { "\r\n" } else { "\n" }
     for b in 0u64..256u64 {
         let single: [u8; 1] = [b.to_u8()]
         out.push_str("${std.enc.base64_str(single, .Standard)} $b$nl")
+    }
+    for rank in 256u32..base {
+        let piece = "$rank"
+        out.push_str("${std.enc.base64_str(piece, .Standard)} $rank$nl")
     }
     for entry in extra {
         let raw: [u8] = entry.1
@@ -33,34 +37,6 @@ priv fn make_tiktoken_cfg(
     w.end_object()
     if pretokenize_regex is .Some(rx) { w.field_str("pretokenize_regex", rx) }
     if tokenizer_class is .Some(cls) { w.field_str("tokenizer_class", cls) }
-    w.end_object()
-    std.bytes.of_str(w.finish())
-}
-
-priv fn make_minimal_tokenizer_json(special_id: u64, special_tok: str) -> Vec<u8> {
-    let w = std.json.Writer.with_capacity(4096u64)
-    w.begin_object()
-    w.key("added_tokens")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("id", special_id)
-    w.field_str("content", special_tok)
-    w.field_bool("special", true)
-    w.end_object()
-    w.end_array()
-    w.key("model")
-    w.begin_object()
-    w.key("vocab")
-    w.begin_object()
-    for b in 0u64..256u64 {
-        let single: [u8; 1] = [b.to_u8()]
-        w.field_u64(encode_byte_level_bytes_test(single), b)
-    }
-    w.end_object()
-    w.key("merges")
-    w.begin_array()
-    w.end_array()
-    w.end_object()
     w.end_object()
     std.bytes.of_str(w.finish())
 }
@@ -123,12 +99,13 @@ test "Tokenizer.from_dir enforces tokenizer.json priority and matches real Qwen4
 
         // Empty dir and tiktoken-without-config fail cleanly.
         assert (try Tokenizer.from_dir(root)).is_err()
-        std.sys.Fs.write(tt_path, b"IQ== 0\n")?
+        std.sys.Fs.write(tt_path, make_tiktoken_model([], false, QWEN4_BASE_VOCAB_SIZE))?
         assert (try Tokenizer.from_dir(root)).is_err()
 
         // tokenizer.json takes strict priority over tiktoken.model + tokenizer_config.json and fails fast when corrupt.
         std.sys.Fs.write(cfg_path, make_tiktoken_cfg([]))?
-        std.sys.Fs.write(json_path, make_minimal_tokenizer_json(301u64, "<|json_only|>"))?
+        assert Tokenizer.from_dir(root)?.vocab_size() == 248320
+        std.sys.write_text(json_path, test_tokenizer_json([(301, "<|json_only|>")]))?
         let tok_pri = Tokenizer.from_dir(root)?
         assert tok_pri.added_token_id("<|json_only|>") == .Some(301u32)
         std.sys.Fs.write(json_path, b"{broken")?
@@ -196,7 +173,7 @@ test "tiktoken loader rejects malformed entries, bad counts/ranks, and non-Qwen4
     assert (try parse_qwen4_tiktoken_bytes(valid_model.view_of(), valid_cfg.view_of())).is_err()
     assert (try parse_qwen4_tiktoken_bytes(b"", valid_cfg.view_of(), 256u32, 4u32)).is_err()
     assert (try parse_qwen4_tiktoken_bytes(make_tiktoken_model([(257u64, "ab")]).view_of(), valid_cfg.view_of(), 257u32, 4u32)).is_err()
-    assert (try parse_qwen4_tiktoken_bytes(make_tiktoken_model([(0u64, "ab")]).view_of(), valid_cfg.view_of(), 256u32, 4u32)).is_err()
+    assert (try parse_qwen4_tiktoken_bytes(make_tiktoken_model([(0u64, "ab")]).view_of(), valid_cfg.view_of(), 257u32, 4u32)).is_err()
     assert (try parse_qwen4_tiktoken_bytes(make_tiktoken_model([(256u64, "ab"), (257u64, "ab")]).view_of(), valid_cfg.view_of(), 258u32, 4u32)).is_err()
 
     let bad_b64 = valid_model.clone()

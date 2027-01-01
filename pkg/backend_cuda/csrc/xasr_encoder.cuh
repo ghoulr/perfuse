@@ -250,7 +250,7 @@ __global__ void attention_weights(const float* qkp, const float* position, float
 
 __global__ void nonlinear_gate(float* x, int d) {
     int i = blockIdx.x * 3 * d + threadIdx.x;
-    if (threadIdx.x < d) x[i] = tanhf(x[i]) * x[i + d];
+    x[i] = tanhf(x[i]) * x[i + d];
 }
 
 template<bool nonlinear>

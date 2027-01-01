@@ -22,6 +22,15 @@ constexpr size_t kMaxGridY = 65535;
 constexpr int kSplitkMinBaseCtas = 128;
 constexpr int kSplitkTargetCtas = 256;
 
+template<class T>
+inline bool aligned4(const T* p) {
+    return (reinterpret_cast<uintptr_t>(p) & (4 * sizeof(T) - 1)) == 0;
+}
+
+inline size_t a8_bytes(size_t rows, int dim) {
+    return rows * (static_cast<size_t>(dim) + static_cast<size_t>(dim >> 7) * sizeof(float2));
+}
+
 __device__ __forceinline__ int32_t dp4a_s8(uint32_t a, uint32_t b, int32_t c) {
 #if defined(__HIP_PLATFORM_AMD__)
     char4 ca, cb;
@@ -169,6 +178,19 @@ __device__ __forceinline__ void quantize_block128(
     meta = make_float2(scale, scale * static_cast<float>(sum));
 }
 
+__device__ __forceinline__ float2 quantize_a8_warp(
+    const __half* x_row, const uint32_t* in_signs, int b, int lane, uint32_t* dst
+) {
+    const int col = b * 128 + lane * 4;
+    float v[4];
+    load_half4_f32(x_row + col, v);
+    uint32_t packed;
+    float2 meta;
+    quantize_block128(v, in_signs, col, lane, packed, meta);
+    dst[lane] = packed;
+    return meta;
+}
+
 __device__ __forceinline__ float fadd_rn(float a, float b) {
 #if defined(__HIP_PLATFORM_AMD__)
     #pragma clang fp contract(off)
@@ -224,23 +246,31 @@ __device__ __forceinline__ void store_out4(Out* dst, const float (&v)[4], bool r
     }
 }
 
-template<bool Routed, int W>
-__device__ __forceinline__ void decode_pair(
-    const uint32_t* st, int w, int base_i, uint32_t& w0, uint32_t& w1
+template<int RM>
+__device__ __forceinline__ void accum_k128_plain8(
+    const uint8_t* weights, int lk_half, const uint32_t (*a)[32], int32_t (&acc)[RM]
 ) {
-    decode8(st, W > 0 ? W : w, base_i, w0, w1);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int off = j * 4 + lk_half * 2;
+        const uint2 w = *reinterpret_cast<const uint2*>(weights + off * 4);
+        #pragma unroll
+        for (int rm = 0; rm < RM; ++rm) {
+            acc[rm] = dp4a_s8(w.x ^ 0x80808080u, a[rm][off], acc[rm]);
+            acc[rm] = dp4a_s8(w.y ^ 0x80808080u, a[rm][off + 1], acc[rm]);
+        }
+    }
 }
 
 // Software-pipelined 2-ahead tile decode + dp4a over one 128-element K-block (8 k16 tiles).
 // Keeps 2 tiles in flight from global memory with 1 __syncwarp() per tile and pure scalar registers.
-template<bool Routed, int RM, int W>
+template<int RM, int W>
 __device__ __forceinline__ void accum_k128_packed(
     const uint32_t* __restrict__ streams, int n_tiles, int n_tile, int b, int words_rt,
     int lane, int base_i, int lk_half,
-    uint32_t (&stile)[2][48], const uint32_t (&s_a)[RM][32], int32_t (&acc)[RM]
+    uint32_t (&stile)[2][48], const uint32_t (*s_a)[32], int32_t (&acc)[RM]
 ) {
     const int w = W > 0 ? W : words_rt;
-    const bool needs_xor = (W > 0) ? (W >= 40) : (w >= 40);
     const size_t tile_stride = static_cast<size_t>(n_tiles) * w;
     const uint32_t* g_base = streams + (static_cast<size_t>(b * 8) * n_tiles + n_tile) * w;
 
@@ -259,8 +289,8 @@ __device__ __forceinline__ void accum_k128_packed(
     };
     auto step_tile = [&](int slot, int j) __attribute__((always_inline)) {
         uint32_t w0, w1;
-        decode_pair<Routed, W>(stile[slot], w, base_i, w0, w1);
-        if (needs_xor) {
+        decode8(stile[slot], w, base_i, w0, w1);
+        if (w >= 40) {
             w0 ^= 0x80808080u;
             w1 ^= 0x80808080u;
         }
@@ -333,13 +363,8 @@ __global__ void quantize_a8_kernel(
     const uint32_t* in_signs = Routed ? matrices[indices[gr]].in_signs : dense_in_signs;
 
     const int b = static_cast<int>(blockIdx.x);
-    const int col = b * 128 + lane * 4;
-    float v[4];
-    load_half4_f32(x_row + col, v);
-    uint32_t packed;
-    float2 meta;
-    quantize_block128(v, in_signs, col, lane, packed, meta);
-    *reinterpret_cast<uint32_t*>(a_out + static_cast<size_t>(r) * inputs + col) = packed;
+    auto* dst = reinterpret_cast<uint32_t*>(a_out + static_cast<size_t>(r) * inputs + b * 128);
+    const float2 meta = quantize_a8_warp(x_row, in_signs, b, lane, dst);
     if (lane == 0) meta_out[static_cast<size_t>(r) * (inputs >> 7) + b] = meta;
 }
 
@@ -393,8 +418,6 @@ void project_a8_dp4a_kernel(
 
     const View m = Routed ? matrices[indices[row_offset + r0]] : dense_view;
     const int words = FixedW > 0 ? FixedW : m.words;
-    const bool is_plain8 = (FixedW == 64) || (FixedW == 0 && words == 64);
-    const bool needs_xor = (FixedW > 0) ? (FixedW >= 40) : (words >= 40);
     const int ln = lane >> 1;
     const int lk_half = lane & 1;
     const int out_n = n_tile * 16 + ln;
@@ -440,23 +463,10 @@ void project_a8_dp4a_kernel(
         __syncthreads();
 
         int32_t acc[RM] = {};
-        if (is_plain8) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int k_tile = b * 8 + j;
-                const uint2 w2 = *reinterpret_cast<const uint2*>(
-                    plain_w + static_cast<size_t>(out_n) * inputs + k_tile * 16 + lk_half * 8);
-                const uint32_t w0 = w2.x ^ 0x80808080u;
-                const uint32_t w1 = w2.y ^ 0x80808080u;
-                const int a_off = j * 4 + lk_half * 2;
-                #pragma unroll
-                for (int rm = 0; rm < RM; ++rm) {
-                    acc[rm] = dp4a_s8(w0, smem.work.a[rm][a_off], acc[rm]);
-                    acc[rm] = dp4a_s8(w1, smem.work.a[rm][a_off + 1], acc[rm]);
-                }
-            }
+        if (words == 64) {
+            accum_k128_plain8(plain_w + static_cast<size_t>(out_n) * inputs + k_base, lk_half, smem.work.a, acc);
         } else {
-            accum_k128_packed<Routed, RM, FixedW>(streams, n_tiles, n_tile, b, words, lane, base_i, lk_half, smem.work.tile[wid], smem.work.a, acc);
+            accum_k128_packed<RM, FixedW>(streams, n_tiles, n_tile, b, words, lane, base_i, lk_half, smem.work.tile[wid], smem.work.a, acc);
         }
 
         if constexpr (SplitK) {
@@ -484,7 +494,7 @@ void project_a8_dp4a_kernel(
     if constexpr (SplitK) return;
 
     __syncthreads();
-    const float c_eff = needs_xor ? (centre(words) - 128.0f) : centre(words);
+    const float c_eff = words >= 40 ? (centre(words) - 128.0f) : centre(words);
     const float scale_unit = m.scales[out_n] * m.unit;
 
     if (m.rot_out == 1) {
@@ -692,8 +702,7 @@ inline size_t max_a8_rows(void* scratch, size_t scratch_bytes, int inputs) {
     if ((reinterpret_cast<uintptr_t>(scratch) & 7u) != 0u) {
         throw std::runtime_error("FITQ scratch buffer must be 8-byte aligned");
     }
-    const size_t per_row = static_cast<size_t>(inputs) + static_cast<size_t>(inputs >> 7) * sizeof(float2);
-    const size_t fit = scratch_bytes / per_row;
+    const size_t fit = scratch_bytes / a8_bytes(1, inputs);
     if (fit == 0) {
         throw std::runtime_error("FITQ scratch buffer smaller than one A8 row");
     }
@@ -718,7 +727,8 @@ inline bool project_pair(cudaStream_t stream, View a, View b, int rows, int stri
         a.outputs != 512 || b.outputs != a.outputs || a.words != b.words || a.in_signs != b.in_signs ||
         !proj_detail::small_detail::supports(a) || !a.in_signs || !a.scales || !b.scales ||
         a.rot_in != 128 || b.rot_in != 128 || a.rot_out != 128 || b.rot_out != 128 ||
-        !a.out_signs || !b.out_signs || stride < a.outputs || stride % 4 || !x || !y) return false;
+        !a.out_signs || !b.out_signs || stride < a.outputs || stride % 4 || !x || !y ||
+        !proj_detail::aligned4(x) || !proj_detail::aligned4(y) || !proj_detail::aligned4(z)) return false;
     const size_t blocks = static_cast<size_t>(rows) * (a.inputs >> 7);
     if (!scratch || !partial || (reinterpret_cast<uintptr_t>(scratch) & 7u) ||
         (reinterpret_cast<uintptr_t>(partial) & 15u) || blocks * sizeof(float2) > bytes ||
@@ -764,31 +774,31 @@ inline void project(cudaStream_t stream, View m, int rows, int stride, const __h
     if (rows == 0) return;
     if (!x || !y) throw std::runtime_error("FITQ projection null input or output pointer");
 
-    if (head_detail::try_project(stream, m, rows, stride, x, y, scratch, scratch_bytes, residual)) {
-        return;
+    const bool aligned_y = proj_detail::aligned4(y);
+    if (!proj_detail::aligned4(x) || (m.rot_out == 128 && !aligned_y)) {
+        throw std::runtime_error("FITQ input and rotated output must be aligned to four elements");
+    }
+    if (reinterpret_cast<uintptr_t>(m.data) & (m.words == 64 ? 7u : 3u)) {
+        throw std::runtime_error("FITQ projection misaligned weight data");
     }
 
     const size_t max_rows = proj_detail::max_a8_rows(scratch, scratch_bytes, m.inputs);
     const int n_blocks = m.inputs >> 7;
     const int n_blocks_x = m.outputs >> 7;
-    const bool allow_splitk = (m.rot_out == 128) ||
-        ((reinterpret_cast<uintptr_t>(y) & (sizeof(Out) * 4 - 1)) == 0u);
+    const bool head = head_detail::can_use(m, rows);
     int8_t* a_buf = static_cast<int8_t*>(scratch);
 
     for (int r0 = 0; r0 < rows;) {
         const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(rows - r0), max_rows));
         const __half* x_ptr = x + static_cast<size_t>(r0) * m.inputs;
         Out* y_ptr = y + static_cast<size_t>(r0) * stride;
-        const size_t a_bytes = static_cast<size_t>(chunk) * m.inputs;
-        const size_t meta_bytes = static_cast<size_t>(chunk) * n_blocks * sizeof(float2);
-        float2* meta_buf = reinterpret_cast<float2*>(a_buf + a_bytes);
-        void* tail_ptr = a_buf + a_bytes + meta_bytes;
-        const size_t tail_bytes = scratch_bytes - (a_bytes + meta_bytes);
+        float2* meta_buf = reinterpret_cast<float2*>(a_buf + static_cast<size_t>(chunk) * m.inputs);
+        const size_t used = proj_detail::a8_bytes(chunk, m.inputs);
 
         const int grid_y = chunk > 8 ? ((chunk + 31) >> 5) : 1;
-        const auto sk = allow_splitk
+        const auto sk = aligned_y && !head
             ? proj_detail::plan_splitk(static_cast<size_t>(n_blocks_x) * grid_y, chunk, m.outputs, n_blocks,
-                                       partial, partial_bytes, tail_ptr, tail_bytes, chunk > 8)
+                                       partial, partial_bytes, a_buf + used, scratch_bytes - used, chunk > 8)
             : proj_detail::PartialBuf{};
         if (chunk <= 8 && n_blocks <= 65535 && sk.ptr && proj_detail::small_detail::supports(m)) {
             proj_detail::small_detail::launch(stream, m, chunk, x_ptr, meta_buf, sk.ptr);
@@ -819,7 +829,8 @@ inline void project(cudaStream_t stream, View m, int rows, int stride, const __h
                     proj_detail::launch_dense_dp4a<8, SK>(stream, grid, a_buf, meta_buf, m, chunk, stride, y_ptr, sk.ptr, residual);
                 }
             };
-            if (sk.ptr) launch(std::true_type{});
+            if (head) head_detail::launch(stream, a_buf, meta_buf, m, chunk, stride, y_ptr, residual);
+            else if (sk.ptr) launch(std::true_type{});
             else launch(std::false_type{});
         }
         if (sk.ptr) {
@@ -853,6 +864,9 @@ inline void project_routed(cudaStream_t stream, const View* matrices, const int3
     if (!matrices || !indices || !x || !y) {
         throw std::runtime_error("FITQ routed projection null device pointer");
     }
+    if (!proj_detail::aligned4(x) || !proj_detail::aligned4(y)) {
+        throw std::runtime_error("FITQ routed input and output must be aligned to four elements");
+    }
 
     const size_t max_rows = proj_detail::max_a8_rows(scratch, scratch_bytes, inputs);
     const int n_blocks = inputs >> 7;
@@ -862,11 +876,8 @@ inline void project_routed(cudaStream_t stream, const View* matrices, const int3
 
     for (int r0 = 0; r0 < rows;) {
         const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(rows - r0), max_rows));
-        const size_t a_bytes = static_cast<size_t>(chunk) * inputs;
-        const size_t meta_bytes = static_cast<size_t>(chunk) * n_blocks * sizeof(float2);
-        float2* meta_buf = reinterpret_cast<float2*>(a_buf + a_bytes);
-        void* tail_ptr = a_buf + a_bytes + meta_bytes;
-        const size_t tail_bytes = scratch_bytes - (a_bytes + meta_bytes);
+        float2* meta_buf = reinterpret_cast<float2*>(a_buf + static_cast<size_t>(chunk) * inputs);
+        const size_t used = proj_detail::a8_bytes(chunk, inputs);
         Out* y_ptr = y + static_cast<size_t>(r0) * outputs;
 
         proj_detail::quantize_a8_kernel<true><<<dim3(n_blocks, (chunk + 3) >> 2), 128, 0, stream>>>(
@@ -874,7 +885,7 @@ inline void project_routed(cudaStream_t stream, const View* matrices, const int3
         check_cuda(cudaGetLastError(), "fitq quantize_a8_kernel(routed)");
 
         const auto sk = proj_detail::plan_splitk(
-            static_cast<size_t>(n_blocks_x) * chunk, chunk, outputs, n_blocks, nullptr, 0, tail_ptr, tail_bytes);
+            static_cast<size_t>(n_blocks_x) * chunk, chunk, outputs, n_blocks, nullptr, 0, a_buf + used, scratch_bytes - used);
         if (sk.splits > 1) {
             proj_detail::project_a8_dp4a_kernel<true, 1, 0, true, Out>
                 <<<dim3(n_blocks_x, chunk, sk.splits), 256, 0, stream>>>(

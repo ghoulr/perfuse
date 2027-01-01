@@ -17,11 +17,11 @@ Build and run from repository root:
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 extern "C" {
@@ -198,6 +198,7 @@ SyntheticSpec offload_spec(bool int8_prefill = false) {
     sp.num_heads = 16;
     sp.num_kv_heads = 2;
     sp.max_seq_len = 4096;
+    sp.num_kv_blocks = 8 * (sp.max_seq_len / sp.block_size);
     sp.hc_lowrank = 256;
     sp.linear_nv = 4;
     sp.num_experts = 16;
@@ -218,7 +219,7 @@ SyntheticSpec offload_spec(bool int8_prefill = false) {
 }
 
 struct PrefillOutputs {
-    uint32_t sampled_token = 0;
+    uint32_t sampled_token = UINT32_MAX;
     std::vector<uint16_t> logits_f16;
     std::vector<uint16_t> gdn_conv;
     std::vector<float> gdn_rec;
@@ -232,6 +233,37 @@ struct PrefillOutputs {
     uint32_t last_chunks = 0;
 };
 
+// Give each run its own KV and QSA pages so missing writes cannot reuse the reference.
+std::vector<int32_t> block_table_for(const SyntheticSpec& sp, uint64_t seq_id, size_t tokens) {
+    const size_t first = (seq_id - 1) * (sp.max_seq_len / sp.block_size);
+    std::vector<int32_t> blocks((tokens + sp.block_size - 1) / sp.block_size);
+    require(first + blocks.size() <= sp.num_kv_blocks, "prefill sequence exceeds KV capacity");
+    std::iota(blocks.begin(), blocks.end(), static_cast<int32_t>(first));
+    return blocks;
+}
+
+uint32_t submit_range(const SyntheticQwen4& m, uint64_t seq_id, const std::vector<uint32_t>& tokens,
+                      const std::vector<int32_t>& blocks, uint32_t pos, uint32_t count) {
+    std::vector<uint32_t> positions(count);
+    std::vector<int32_t> slots(count);
+    std::iota(positions.begin(), positions.end(), pos);
+    std::iota(slots.begin(), slots.end(), blocks.front() * m.spec.block_size + pos);
+    const uint32_t starts[] = {0, count};
+    const uint32_t context = pos + count;
+    const uint32_t sample_idx = count - 1;
+    const bool sample = context == tokens.size();
+    PerfuseCudaSamplingParams greedy{};
+    greedy.top_p = greedy.repetition_penalty = 1.0f;
+    uint32_t slot = 0;
+    require_api(perfuse_cuda_submit_step(
+        m.handle, tokens.data() + pos, count, nullptr, 0,
+        positions.data(), count, slots.data(), count, starts, 2, &context, 1, &seq_id, 1,
+        blocks.data(), blocks.size(), blocks.size(),
+        sample ? &sample_idx : nullptr, sample, sample ? &seq_id : nullptr, sample,
+        sample ? &greedy : nullptr, sample, nullptr, 0, &slot), "submit prefill range");
+    return slot;
+}
+
 PrefillOutputs run_prefill_sequence(
     const SyntheticQwen4& m,
     uint64_t seq_id,
@@ -241,61 +273,20 @@ PrefillOutputs run_prefill_sequence(
 ) {
     const uint32_t T = static_cast<uint32_t>(tokens.size());
     const uint32_t bs = m.spec.block_size;
-    const uint32_t total_blocks = (T + bs - 1) / bs;
-    std::vector<int32_t> block_table(total_blocks);
-    std::iota(block_table.begin(), block_table.end(), 0);
-
-    auto run_range = [&](uint32_t start, uint32_t end, uint32_t chunk_sz, bool sample_last) -> uint32_t {
-        uint32_t sampled = 0;
+    const auto blocks = block_table_for(m.spec, seq_id, T);
+    PrefillOutputs out;
+    auto run_range = [&](uint32_t start, uint32_t end, uint32_t chunk_sz) {
         for (uint32_t pos = start; pos < end; pos += chunk_sz) {
             const uint32_t ct = std::min(chunk_sz, end - pos);
-            const bool is_final = sample_last && (pos + ct == end);
-            std::vector<uint32_t> step_toks(tokens.begin() + pos, tokens.begin() + pos + ct);
-            std::vector<uint32_t> step_pos(ct);
-            std::vector<int32_t> step_slots(ct);
-            for (uint32_t i = 0; i < ct; ++i) {
-                step_pos[i] = pos + i;
-                step_slots[i] = static_cast<int32_t>(pos + i); // identity block mapping
-            }
-            const uint32_t qstarts[2] = {0u, ct};
-            const uint32_t ctx_len = pos + ct;
-            const uint32_t sample_idx = ct - 1;
-            PerfuseCudaSamplingParams sp{};
-            sp.temperature = 0.0f;
-            sp.top_p = 1.0f;
-            sp.top_k = 0;
-            sp.seed = 0;
-            sp.repetition_penalty = 1.0f;
-
-            uint32_t slot = 0;
-            require_api(perfuse_cuda_submit_step(
-                m.handle,
-                step_toks.data(), ct,
-                nullptr, 0,
-                step_pos.data(), ct,
-                step_slots.data(), ct,
-                qstarts, 2,
-                &ctx_len, 1,
-                &seq_id, 1,
-                block_table.data(), total_blocks, total_blocks,
-                is_final ? &sample_idx : nullptr, is_final ? 1u : 0u,
-                is_final ? &seq_id : nullptr, is_final ? 1u : 0u,
-                is_final ? &sp : nullptr, is_final ? 1u : 0u,
-                nullptr, 0,
-                &slot), "submit_step");
+            const bool is_final = pos + ct == T;
+            const auto slot = submit_range(m, seq_id, tokens, blocks, pos, ct);
             require_api(perfuse_cuda_collect_step(
-                m.handle, slot, is_final ? &sampled : nullptr, is_final ? 1u : 0u), "collect_step");
+                m.handle, slot, is_final ? &out.sampled_token : nullptr, is_final), "collect_step");
         }
-        return sampled;
     };
-
-    PrefillOutputs out;
-    if (prefix_split > 0 && prefix_split < T) {
-        (void)run_range(0, prefix_split, m.spec.max_batched_tokens, false);
-        out.sampled_token = run_range(prefix_split, T, step_chunk_size, true);
-    } else {
-        out.sampled_token = run_range(0, T, step_chunk_size, true);
-    }
+    run_range(0, prefix_split, m.spec.max_batched_tokens);
+    run_range(prefix_split, T, step_chunk_size);
+    require(out.sampled_token < m.spec.vocab_size, "invalid sampled token");
 
     const size_t num_gdn = m.spec.num_layers - __builtin_popcountll(m.spec.full_mask);
     const size_t num_full = __builtin_popcountll(m.spec.full_mask);
@@ -303,19 +294,19 @@ PrefillOutputs run_prefill_sequence(
     const size_t conv_slot_elems = fdim_qkv * (m.qcfg.linear_conv_kernel_dim - 1);
     const size_t rec_slot_elems = static_cast<size_t>(m.spec.linear_nv) * 128 * 128;
     const size_t written_pools = T / m.spec.indexer_cr;
-    const size_t qsa_layer_elems = static_cast<size_t>(m.spec.num_kv_blocks) *
-        (m.spec.block_size / m.spec.indexer_cr) * m.qcfg.indexer_head_dim;
-    const size_t kv_block_bytes = static_cast<size_t>(m.spec.num_kv_heads) *
-        m.spec.block_size * m.spec.head_dim * sizeof(uint16_t);
+    const size_t qsa_block_elems = (bs / m.spec.indexer_cr) * m.qcfg.indexer_head_dim;
+    const size_t qsa_layer_elems = m.spec.num_kv_blocks * qsa_block_elems;
+    const size_t head_bytes = m.spec.head_dim * sizeof(uint16_t);
+    const size_t kv_block_bytes = m.spec.num_kv_heads * bs * head_bytes;
     const size_t kv_layer_bytes = static_cast<size_t>(m.spec.num_kv_blocks) * kv_block_bytes;
 
-    std::vector<uint16_t> full_qsa(num_full * qsa_layer_elems);
-    std::vector<uint8_t> full_kv_k(num_full * kv_layer_bytes);
-    std::vector<uint8_t> full_kv_v(num_full * kv_layer_bytes);
+    std::vector<uint16_t> full_qsa(num_full * qsa_layer_elems, 0x7e00);
+    std::vector<uint8_t> full_kv_k(num_full * kv_layer_bytes, seq_id);
+    std::vector<uint8_t> full_kv_v(num_full * kv_layer_bytes, seq_id);
 
-    out.logits_f16.resize(m.spec.vocab_size);
-    out.gdn_conv.resize(num_gdn * conv_slot_elems);
-    out.gdn_rec.resize(num_gdn * rec_slot_elems);
+    out.logits_f16.resize(m.spec.vocab_size, 0x7e00);
+    out.gdn_conv.resize(num_gdn * conv_slot_elems, 0x7e00);
+    out.gdn_rec.resize(num_gdn * rec_slot_elems, NAN);
 
     require_api(perfuse_cuda_qwen4_test_copy_logits(m.handle, out.logits_f16.data(), out.logits_f16.size()), "copy logits");
     require_api(perfuse_cuda_qwen4_test_copy_seq_state(
@@ -326,22 +317,21 @@ PrefillOutputs run_prefill_sequence(
         full_kv_k.data(), full_kv_k.size(),
         full_kv_v.data(), full_kv_v.size()), "copy seq state");
 
-    // Extract only the written prefix blocks/pools (avoiding unallocated tail garbage in VRAM).
+    // FP16 KV layout is [block, head, token, dim]; each head has its own unwritten tail.
     const size_t written_qsa_elems = written_pools * m.qcfg.indexer_head_dim;
-    const size_t written_kv_bytes = static_cast<size_t>(total_blocks) * kv_block_bytes;
-    out.qsa_pooled_k.resize(num_full * written_qsa_elems);
-    out.kv_k.resize(num_full * written_kv_bytes);
-    out.kv_v.resize(num_full * written_kv_bytes);
+    out.kv_k.reserve(num_full * T * m.spec.num_kv_heads * head_bytes);
+    out.kv_v.reserve(num_full * T * m.spec.num_kv_heads * head_bytes);
     for (size_t f = 0; f < num_full; ++f) {
-        std::memcpy(out.qsa_pooled_k.data() + f * written_qsa_elems,
-                    full_qsa.data() + f * qsa_layer_elems,
-                    written_qsa_elems * sizeof(uint16_t));
-        std::memcpy(out.kv_k.data() + f * written_kv_bytes,
-                    full_kv_k.data() + f * kv_layer_bytes,
-                    written_kv_bytes);
-        std::memcpy(out.kv_v.data() + f * written_kv_bytes,
-                    full_kv_v.data() + f * kv_layer_bytes,
-                    written_kv_bytes);
+        const auto qsa = full_qsa.begin() + f * qsa_layer_elems + blocks.front() * qsa_block_elems;
+        out.qsa_pooled_k.insert(out.qsa_pooled_k.end(), qsa, qsa + written_qsa_elems);
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            const size_t bytes = std::min<size_t>(bs, T - b * bs) * head_bytes;
+            for (size_t h = 0; h < m.spec.num_kv_heads; ++h) {
+                const size_t off = f * kv_layer_bytes + blocks[b] * kv_block_bytes + h * bs * head_bytes;
+                out.kv_k.insert(out.kv_k.end(), full_kv_k.begin() + off, full_kv_k.begin() + off + bytes);
+                out.kv_v.insert(out.kv_v.end(), full_kv_v.begin() + off, full_kv_v.begin() + off + bytes);
+            }
+        }
     }
     require_api(perfuse_cuda_qwen4_test_grouped_prefill_stats(
         m.handle, &out.grouped_calls, &out.grouped_h2d, &out.standard_h2d,
@@ -402,7 +392,7 @@ void test_grouped_vs_column_major_equivalence() {
 
     const auto sp = offload_spec();
 
-    // 3200 tokens = 4 chunks (1024 + 1024 + 1024 + 128), crossing QSA sparse threshold (> 259)!
+    // 3200 tokens = 1024 + 1024 + 1024 + 128, crossing the QSA sparse threshold.
     std::vector<uint32_t> prompt(3200);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 131 + 17) % sp.vocab_size);
 
@@ -412,8 +402,8 @@ void test_grouped_vs_column_major_equivalence() {
     const uint64_t one_layer_bytes = model.max_layer_expert_bytes;
     const uint64_t all_layer_bytes = model.total_offloaded_expert_bytes;
 
-    auto delta_stats = [&](uint64_t& prev_calls, uint64_t& prev_gh2d, uint64_t& prev_sh2d,
-                           const PrefillOutputs& out) {
+    uint64_t prev_calls = 0, prev_gh2d = 0, prev_sh2d = 0;
+    auto delta_stats = [&](const PrefillOutputs& out) {
         uint64_t dc = out.grouped_calls - prev_calls;
         uint64_t dg = out.grouped_h2d - prev_gh2d;
         uint64_t ds = out.standard_h2d - prev_sh2d;
@@ -422,12 +412,11 @@ void test_grouped_vs_column_major_equivalence() {
         prev_sh2d = out.standard_h2d;
         return std::tuple<uint64_t, uint64_t, uint64_t>{dc, dg, ds};
     };
-    uint64_t p_calls = 0, p_gh2d = 0, p_sh2d = 0;
 
     require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(model.handle, 0, 0, 0, -1), "disable grouped");
     PrefillOutputs ref = run_prefill_sequence(model, 1, prompt, 1024);
     {
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, ref);
+        auto [dc, dg, ds] = delta_stats(ref);
         require(dc == 0 && dg == 0, "baseline must not run grouped prefill");
         // Chunks 0, 1, 2 have T=1024 >= PREFETCH_ROWS(1024); chunk 3 has T=128 < PREFETCH_ROWS -> 3 full H2D passes.
         require(ds == 3ULL * all_layer_bytes,
@@ -442,7 +431,7 @@ void test_grouped_vs_column_major_equivalence() {
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 16384, budget_g4, 1), "cfg G=4");
         PrefillOutputs got = run_prefill_sequence(model, 2, prompt, 3200);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        auto [dc, dg, ds] = delta_stats(got);
         require(dc == 1 && got.last_groups == 1 && got.last_chunks == 4, "G=4 stats");
         require(dg == all_layer_bytes && ds == 0, "G=4 single H2D pass");
         compare_outputs_exact(ref, got, "FP16 G=4 (1 group)");
@@ -456,44 +445,21 @@ void test_grouped_vs_column_major_equivalence() {
         const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 16384, budget_g2, 1), "cfg dual-slot async");
-        const uint32_t bs = sp.block_size;
-        const uint32_t total_blocks = static_cast<uint32_t>((prompt.size() + bs - 1) / bs);
-        std::vector<int32_t> bt(total_blocks);
-        std::iota(bt.begin(), bt.end(), 0);
         const uint64_t sid = 3;
-        auto submit_range = [&](uint32_t pos, uint32_t ct, bool sample_last) -> uint32_t {
-            std::vector<uint32_t> toks(prompt.begin() + pos, prompt.begin() + pos + ct);
-            std::vector<uint32_t> poss(ct);
-            std::vector<int32_t> slots(ct);
-            for (uint32_t i = 0; i < ct; ++i) { poss[i] = pos + i; slots[i] = static_cast<int32_t>(pos + i); }
-            const uint32_t qs[2] = {0u, ct};
-            const uint32_t ctx = pos + ct;
-            const uint32_t sidx = ct - 1;
-            PerfuseCudaSamplingParams sparams{};
-            sparams.temperature = 0.0f; sparams.top_p = 1.0f; sparams.repetition_penalty = 1.0f;
-            uint32_t slot = 0;
-            require_api(perfuse_cuda_submit_step(
-                model.handle, toks.data(), ct, nullptr, 0,
-                poss.data(), ct, slots.data(), ct, qs, 2, &ctx, 1, &sid, 1,
-                bt.data(), total_blocks, total_blocks,
-                sample_last ? &sidx : nullptr, sample_last ? 1u : 0u,
-                sample_last ? &sid : nullptr, sample_last ? 1u : 0u,
-                sample_last ? &sparams : nullptr, sample_last ? 1u : 0u,
-                nullptr, 0, &slot), "async dual-slot submit");
-            return slot;
-        };
+        const auto blocks = block_table_for(sp, sid, prompt.size());
         // Submit BOTH grouped steps asynchronously before collecting either!
-        uint32_t s0 = submit_range(0, 1536, false);
-        uint32_t s1 = submit_range(1536, 1664, true);
-        uint32_t sampled = 0;
+        uint32_t s0 = submit_range(model, sid, prompt, blocks, 0, 1536);
+        uint32_t s1 = submit_range(model, sid, prompt, blocks, 1536, 1664);
+        require(s0 != s1, "concurrent submissions reused a slot");
+        uint32_t sampled = UINT32_MAX;
         require_api(perfuse_cuda_collect_step(model.handle, s0, nullptr, 0), "collect s0");
         require_api(perfuse_cuda_collect_step(model.handle, s1, &sampled, 1), "collect s1");
-        uint64_t gcalls = 0, gh2d = 0, sh2d = 0;
+        PrefillOutputs got;
         require_api(perfuse_cuda_qwen4_test_grouped_prefill_stats(
-            model.handle, &gcalls, &gh2d, &sh2d, nullptr, nullptr), "dual-slot stats");
-        require(gcalls - p_calls == 2 && gh2d - p_gh2d == 2ULL * all_layer_bytes && sh2d - p_sh2d == 0,
+            model.handle, &got.grouped_calls, &got.grouped_h2d, &got.standard_h2d, nullptr, nullptr), "dual-slot stats");
+        auto [dc, dg, ds] = delta_stats(got);
+        require(dc == 2 && dg == 2ULL * all_layer_bytes && ds == 0,
                 "both back-to-back async steps must run grouped");
-        p_calls = gcalls; p_gh2d = gh2d; p_sh2d = sh2d;
         require(sampled == ref.sampled_token, "dual-slot async sampled token mismatch");
         std::printf("  [FP16 dual-slot async (1536+1664)] tok=%u/%u\n", ref.sampled_token, sampled);
     }
@@ -504,7 +470,7 @@ void test_grouped_vs_column_major_equivalence() {
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 16384, budget_g1, 1), "cfg G=1");
         PrefillOutputs got = run_prefill_sequence(model, 4, prompt, 3200);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        auto [dc, dg, ds] = delta_stats(got);
         require(dc == 1 && got.last_groups == 4 && got.last_chunks == 4, "G=1 stats");
         require(dg == all_layer_bytes, "G=1 must transfer each layer's cold experts exactly once");
         require(ds == 0, "G=1 must not run standard prefetch");
@@ -517,7 +483,7 @@ void test_grouped_vs_column_major_equivalence() {
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 2500, budget_g2, 1), "cfg multi-macro non-divisible");
         PrefillOutputs got = run_prefill_sequence(model, 5, prompt, 3200);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        auto [dc, dg, ds] = delta_stats(got);
         require(dc == 1 && got.last_groups == 2 && got.last_chunks == 4, "multi-macro stats");
         require(dg == 2ULL * all_layer_bytes && ds == 0,
                 "2 macro-chunks must transfer 2x expert passes (vs 3x standard)");
@@ -530,7 +496,7 @@ void test_grouped_vs_column_major_equivalence() {
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 16384, budget_g2, 1), "cfg prefix-cont");
         PrefillOutputs got = run_prefill_sequence(model, 6, prompt, 2176, 1024);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        auto [dc, dg, ds] = delta_stats(got);
         require(dc == 1 && got.last_groups == 2 && got.last_chunks == 3, "prefix-cont stats");
         require(ds == all_layer_bytes, "prefix chunk 1x standard H2D");
         require(dg == all_layer_bytes, "suffix grouped 1x H2D");
@@ -542,12 +508,14 @@ void test_grouped_vs_column_major_equivalence() {
         std::vector<uint32_t> prompt_tail1(prompt.begin(), prompt.begin() + 2049);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(model.handle, 0, 0, 0, -1), "disable grouped t1");
         PrefillOutputs r1 = run_prefill_sequence(model, 7, prompt_tail1, 1024);
-        (void)delta_stats(p_calls, p_gh2d, p_sh2d, r1);
+        const auto baseline = delta_stats(r1);
+        require(baseline == std::make_tuple(0u, 0u, 2ULL * all_layer_bytes), "tail=1 baseline stats");
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
             model.handle, 1024, 16384, 2ULL * align_up(one_layer_bytes), 1), "cfg tail=1");
         PrefillOutputs g1 = run_prefill_sequence(model, 8, prompt_tail1, 2049);
-        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, g1);
-        require(dc == 1 && ds == 0 && g1.last_chunks == 3, "tail=1 stats");
+        auto [dc, dg, ds] = delta_stats(g1);
+        require(dc == 1 && dg == all_layer_bytes && ds == 0 && g1.last_groups == 2 && g1.last_chunks == 3,
+                "tail=1 stats");
         compare_outputs_exact(r1, g1, "FP16 tail=1 (2049 tokens)");
     }
     std::printf("  PASS: Layer-Grouped vs Column-Major FP16 equivalence\n");

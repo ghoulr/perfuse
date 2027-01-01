@@ -91,8 +91,6 @@ __global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadat
         if (!extend) tree->parent[lane] = lane-1;
     }
 }
-#endif
-
 // A long continuation has no branches. Reuse ordinary causal prefill
 // over a private page table, copying just the unfinished prefix page.
 __global__ void prepare_chain(StepMetadata real, StepMetadata check, int scratch, int max_pos,
@@ -228,6 +226,8 @@ __global__ void advance(Tree* trees, uint32_t* relay) {
         tree->tokens[i] = tree->tokens[i+1];
     }
 }
+
+#endif
 
 struct Decoder {
     DeviceBuf tree, metadata, caches, paths;

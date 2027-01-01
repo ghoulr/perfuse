@@ -6,8 +6,6 @@
 #include <filesystem>
 
 namespace {
-#include "glm5_moe.cuh"
-
 using namespace glm5::moe;
 using perfuse_test::require;
 
@@ -16,6 +14,17 @@ std::vector<T> read_gpu(const T* data, size_t n) {
     std::vector<T> result(n);
     check_cuda(cudaMemcpy(result.data(), data, n * sizeof(T), cudaMemcpyDeviceToHost), "read test output");
     return result;
+}
+
+template<class T>
+double relative_l2(const std::vector<float>& ref, const T* got) {
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float diff = ref[i] - float(got[i]);
+        err += diff * diff;
+        norm += ref[i] * ref[i];
+    }
+    return std::sqrt(err / norm);
 }
 
 struct TestState {
@@ -47,7 +56,7 @@ struct TestState {
         scratch.ensure(stream, 128 * DenseI, 128 * DenseI);
     }
 
-    DeviceBuf take_weight(const std::string& name, std::vector<int64_t> shape, int dtype) {
+    DeviceBuf take_weight(const std::string& name, std::vector<int64_t> shape, uint32_t dtype) {
         auto& w = weights.at(name);
         require(w.dtype == dtype && w.shape == shape, name);
         return std::move(w.buf);
@@ -143,16 +152,10 @@ void verify_prefill(TestState& st, const glm5::Ffn& f) {
         qwen4::launch_moe_grouped_down_slice(st.stream, x, groups, table, y,
             qwen4::moe_grouped_max_tiles(count, E), inputs, outputs, 0, outputs);
         auto ref = read_gpu(y, count * outputs);
-        check_cuda(cudaMemsetAsync(y, 0, count * outputs * sizeof(float), st.stream), "clear prefill output");
+        check_cuda(cudaMemsetAsync(y, 0xff, count * outputs * sizeof(float), st.stream), "poison prefill output");
         launch_prefill(st.stream, x, groups, table, y, count, inputs, outputs);
         auto got = read_gpu(y, count * outputs);
-        double err = 0, norm = 0;
-        for (size_t i = 0; i < ref.size(); ++i) {
-            const float diff = ref[i] - got[i];
-            err += diff * diff;
-            norm += ref[i] * ref[i];
-        }
-        const double rel = std::sqrt(err / norm);
+        const double rel = relative_l2(ref, got.data());
         std::printf("prefill rows=%d %d->%d relative_l2=%.6g\n", Chunk, inputs, outputs, rel);
         require(rel < 0.0001, "grouped prefill mismatch");
     };
@@ -182,18 +185,12 @@ void verify(TestState& st, int layer) {
     auto second = reference(st, f, x.as<__half>() + H);
     for (int rows : {1, 2, 9, 65, 289}) {
         if (rows > max_rows) continue;
+        check_cuda(cudaMemsetAsync(y.ptr, 0xff, rows * H * sizeof(__half), st.stream), "poison FFN output");
         f.forward(st, x.as<__half>(), y.as<__half>(), rows, 0, 0);
         auto output = read_gpu(y.as<__half>(), rows * H);
         for (int t : {0, 1, 64, 288}) {
             if (t >= rows) continue;
-            auto& ref = t == 1 ? second : first;
-            double err = 0, norm = 0;
-            for (int i = 0; i < H; ++i) {
-                float diff = ref[i] - float(output[t * H + i]);
-                err += diff * diff;
-                norm += ref[i] * ref[i];
-            }
-            const double rel = std::sqrt(err / norm);
+            const double rel = relative_l2(t == 1 ? second : first, output.data() + t * H);
             std::printf("layer=%d rows=%d token=%d relative_l2=%.6g\n", layer, rows, t, rel);
             require(rel < 0.003, "GLM5 FFN output mismatch");
         }

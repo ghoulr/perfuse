@@ -77,7 +77,7 @@ struct MaskedVerify {
     template<class State>
     void stage(State& st, cudaEvent_t proposed, cudaEvent_t ready, void* host, const void* device,
                size_t drafts, size_t rows, int vocab) {
-        const size_t bytes = rows * ((vocab + 31) / 32) * sizeof(uint32_t);
+        const size_t bytes = rows * ((vocab + 31u) / 32u) * sizeof(uint32_t);
         st.slots[0].logit_masks.ensure(bytes);
         st.d_logit_masks.ensure(bytes);
         check_cuda(cudaStreamWaitEvent(st.copy_stream, proposed, 0), "wait for proposals");
@@ -86,16 +86,33 @@ struct MaskedVerify {
         check_cuda(cudaEventRecord(ready, st.copy_stream), "record proposal copy");
     }
 
+    template<class Seq>
+    static void validate_first_rows(const std::vector<Seq>& seqs, const uint32_t* masks, uint32_t vocab) {
+        const size_t stride = (vocab + 31u) / 32u;
+        const uint32_t tail_mask = UINT32_MAX >> (stride * 32u - vocab);
+        // After a rejected proposal the remaining rows can be empty.
+        for (const auto& seq : seqs) {
+            if (!(masks[stride - 1] & tail_mask) &&
+                std::none_of(masks, masks + stride - 1, [](uint32_t word) { return word != 0; })) {
+                throw std::runtime_error("speculative mask first row has zero allowed tokens");
+            }
+            masks += stride * (seq.drafts + 1u);
+        }
+    }
+
     template<class Scalar = __half, class State>
     void resume(State& st, const uint32_t* masks, size_t words, int rows, int vocab, bool& poisoned) {
         if (!finish && !words) return;
-        if (!finish || !masks || words != static_cast<size_t>(rows) * ((vocab + 31) / 32)) {
+        if (!finish || !masks || words != static_cast<size_t>(rows) * ((vocab + 31u) / 32u)) {
             throw std::runtime_error("speculative mask shape mismatch");
         }
+        if (st.eagle_rounds) validate_first_rows(st.eagle_rounds->seqs, masks, vocab);
+        else if (st.qwen4_dflash2_rounds) validate_first_rows(st.qwen4_dflash2_rounds->pending_seqs, masks, vocab);
+        else validate_first_rows(st.qwen4_mtp_rounds->pending_seqs, masks, vocab);
         const size_t bytes = words * sizeof(uint32_t);
         auto& slot = st.slots[0];
         std::memcpy(slot.logit_masks.ptr, masks, bytes);
-        // Shape errors above can be retried. A partially launched verifier cannot.
+        // Mask errors above can be retried. A partially launched verifier cannot.
         try {
             // The proposal download is complete. Upload masks while the target is still running.
             check_cuda(cudaMemcpyAsync(st.d_logit_masks.ptr, slot.logit_masks.ptr, bytes, cudaMemcpyHostToDevice,
@@ -579,8 +596,6 @@ inline void stage_batch_ple_async(
         pw.draft_widths[s] = infos[s].drafts;
         pw.query_starts[s] = infos[s].query_start;
     }
-    pw.failed = false;
-
     check_cuda(cudaStreamWaitEvent(q4.ple_stream, ev_draft_done, 0), "ple wait batch draft");
     check_cuda(cudaMemcpyAsync(h_drafts_ple.ptr, d_drafts_ptr,
                                total_drafts * sizeof(uint32_t),
@@ -661,18 +676,10 @@ inline void copy_round_outputs(
     size_t out_suffix_ready_len
 ) {
     const size_t B = metas.size();
-    for (size_t s = 0; s < B; ++s) {
-        const auto& m = metas[s];
-        const uint32_t A = h_cnts[s];
-        const uint32_t width = m.drafts + 1u;
-        std::memcpy(out_tokens + m.query_start, h_toks + m.query_start,
-                    static_cast<size_t>(A) * sizeof(uint32_t));
-        if (A < width) {
-            std::memset(out_tokens + m.query_start + A, 0,
-                        static_cast<size_t>(width - A) * sizeof(uint32_t));
-        }
-        out_counts[s] = A;
-    }
+    // Both verifiers zero the unused tail of each packed sequence on device.
+    const auto& last = metas.back();
+    std::copy_n(h_toks, last.query_start + last.drafts + 1u, out_tokens);
+    std::copy_n(h_cnts, B, out_counts);
     if (out_suffix_ready_len > 0) {
         for (size_t s = 0; s < B; ++s) {
             out_suffix_ready[s] = (h_pers && h_pers[s] != 0u) ? 1u : 0u;
@@ -974,7 +981,6 @@ struct BlockProposer {
         uint32_t block_size
     ) {
         const size_t Bb = block_seq_indices.size();
-        if (Bb == 0) return;
         StepMetadata hm(h_uv.blk_meta, Bb, 0, Bb);
         std::memset(hm.tables, 0, Bb * static_cast<size_t>(bt_stride) * sizeof(int32_t));
         for (size_t i = 0; i < Bb; ++i) {
@@ -1002,7 +1008,6 @@ struct BlockProposer {
         size_t Bb,
         uint32_t bt_stride
     ) {
-        if (Bb == 0) return;
         StepMetadata dm(d_uv.blk_meta, Bb, 0, Bb);
         mtp.run_layer_forward_explicit(
             st, q4, dm, d_uv.blk_slots,
@@ -1016,6 +1021,13 @@ struct BlockProposer {
 // projection (S = active_blocks * 128), and both greedy (T <= 0) and lossless
 // stochastic (T > 0) sampling with zero H2D copies inside the launch path.
 struct MtpProposer {
+    // Draft widths are sorted descending. Only the tail can leave the active batch.
+    static size_t active_count(const std::vector<ProposalSeqInfo>& seqs,
+                               const std::vector<int>& order, size_t count, uint32_t step) {
+        while (count > 1 && seqs[order[count - 1]].drafts <= step) --count;
+        return count;
+    }
+
     static void stage_steps_host(
         BatchUploadView& h_uv,
         const BatchUploadLayout& layout,
@@ -1028,8 +1040,6 @@ struct MtpProposer {
         bool mtp_separate_tables
     ) {
         const size_t B_mtp = mtp_order.size();
-        if (B_mtp == 0 || max_mtp_drafts == 0) return;
-
         if (h_uv.draft_params) {
             const size_t total_mtp_slots = static_cast<size_t>(max_mtp_drafts) * B_mtp;
             for (size_t i = 0; i < total_mtp_slots; ++i) {
@@ -1050,10 +1060,9 @@ struct MtpProposer {
             }
         }
 
+        size_t Bk = B_mtp;
         for (uint32_t k = 0; k < max_mtp_drafts; ++k) {
-            size_t Bk = 0;
-            while (Bk < B_mtp && k < seqs[mtp_order[Bk]].drafts) ++Bk;
-            if (Bk == 0) break;
+            Bk = active_count(seqs, mtp_order, Bk, k);
 
             uint8_t* stage = h_uv.mtp_step_meta + static_cast<size_t>(k) * layout.mtp_step_meta_stride;
             StepMetadata hm(stage, Bk, Bk, Bk);
@@ -1108,20 +1117,18 @@ struct MtpProposer {
         bool sparse,
         const qwen4_mtp::DraftHeadView* draft_head,
         const SamplingWorkspaceView& sample_ws,
-        fp16* draft_logits_dev = nullptr
+        fp16* draft_logits_dev
     ) {
         const size_t B_mtp = mtp_order.size();
-        if (B_mtp == 0 || max_mtp_drafts == 0) return;
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
         const size_t logit_stride = (draft_head && draft_head->active_blocks > 0)
             ? static_cast<size_t>(draft_head->active_blocks * 128)
             : static_cast<size_t>(V);
         fp16* draft_logits_base = draft_logits_dev ? draft_logits_dev : ws.d_draft_logits.as<fp16>();
 
+        size_t Bk = B_mtp;
         for (uint32_t k = 0; k < max_mtp_drafts; ++k) {
-            size_t Bk = 0;
-            while (Bk < B_mtp && k < seqs[mtp_order[Bk]].drafts) ++Bk;
-            if (Bk == 0) break;
+            Bk = active_count(seqs, mtp_order, Bk, k);
 
             const uint32_t* prev_toks = (k == 0)
                 ? nullptr

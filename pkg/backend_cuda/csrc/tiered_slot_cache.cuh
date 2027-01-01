@@ -23,16 +23,7 @@
 
 namespace tiered_cache {
 
-using qwen4_kv::tiered_tile_index;
-
-// ============================================================================
-// Reusable GPU-Autonomous 2-Tier Slot Cache (GPU Hot L1 + Host Mapped Pinned L2)
-//
-// Designed as a minimal primitive shared between:
-//   - Milestone N2: Qwen4 INT4 KV 1M-context tiered cache (virtual blocks -> GPU hot slots)
-//   - Future Milestone N4: MoE dynamic expert weight caching (virtual experts -> GPU hot slots)
-//
-// Invariants:
+// Tiered KV cache invariants:
 //   1. Host Mapped Pinned backing (`cudaHostAllocMapped`) holds the authoritative copy of
 //      every virtual slot (write-through on KV writes).
 //   2. Evicting a cold GPU hot slot is O(1) with zero write-back wait.
@@ -43,7 +34,6 @@ using qwen4_kv::tiered_tile_index;
 //      is 100% GPU-autonomous, performs zero CPU synchronization, and is CUDA Graph capturable.
 //   5. `TieredKvInvalidator::invalidate_async` uses an asynchronous host-pinned staging ring
 //      for CoW block copies and Strata L2 reloads and MUST NOT be called during CUDA Graph capture.
-// ============================================================================
 
 constexpr uint32_t MIN_GPU_KV_BLOCKS = 1024u;
 constexpr uint32_t AUTO_TIER_TRIGGER_BLOCKS = 16384u; // > 256K tokens (block_size = 16)
@@ -103,10 +93,6 @@ struct TieredKvLayerView {
 
     __host__ __device__ __forceinline__ int num_gpu_blocks() const {
         return (sub_per_block > 0) ? (num_gpu_slots / sub_per_block) : num_gpu_slots;
-    }
-
-    __host__ __device__ __forceinline__ int num_virt_blocks() const {
-        return (sub_per_block > 0) ? (num_virt_slots / sub_per_block) : num_virt_slots;
     }
 
     __host__ __device__ __forceinline__ TieredSlotTableView table() const {
@@ -650,10 +636,7 @@ __global__ void tiered_kv_promote_plan_kernel(
     }
 }
 
-// Step B: Generic coalesced 128-bit `uint4` H2D copy of promoted slots (Host Mapped -> GPU HBM).
-// Decoupled from KV tile types: operates on 1 or 2 generic 16-byte-aligned planes of `u4_per_plane_slot`
-// uint4 elements per slot (`slot_bytes / 16`). Reusable for both K+V sub-slots and single-plane MoE experts.
-// Grid: fixed (e.g. PROMOTE_COPY_GRID), Block: 256 -> 100% CUDA Graph compatible.
+// Split each 256-thread CTA into warp-aligned halves to copy K and V concurrently.
 __global__ void tiered_kv_promote_copy_kernel(
     const void* __restrict__ host_plane0,
     void* __restrict__ gpu_plane0,
@@ -666,36 +649,16 @@ __global__ void tiered_kv_promote_copy_kernel(
     const uint32_t count = *promote_count;
     if (count == 0u || u4_per_plane_slot <= 0) return;
 
-    const int tid = threadIdx.x;
     const size_t total_u4 = static_cast<size_t>(u4_per_plane_slot);
-    const bool dual_plane = (host_plane1 != nullptr && gpu_plane1 != nullptr);
-
-    if (dual_plane) {
-        // Split 256 threads into two 128-thread warp-aligned halves so plane 0 (K) and plane 1 (V)
-        // stream concurrently with exact 128-byte coalesced warp alignment (e.g. 72 uint4s = 1 pass!).
-        const bool is_p1 = (tid >= 128);
-        const int lt = is_p1 ? (tid - 128) : tid;
-        const uint4* __restrict__ src_base = static_cast<const uint4*>(is_p1 ? host_plane1 : host_plane0);
-        uint4* __restrict__ dst_base = static_cast<uint4*>(is_p1 ? gpu_plane1 : gpu_plane0);
-
-        for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
-            const PromotePair p = promote_list[i];
-            const uint4* __restrict__ src = src_base + static_cast<size_t>(p.virt_slot) * total_u4;
-            uint4* __restrict__ dst = dst_base + static_cast<size_t>(p.gpu_slot) * total_u4;
-            for (size_t u = static_cast<size_t>(lt); u < total_u4; u += 128u) {
-                dst[u] = src[u];
-            }
-        }
-    } else {
-        const uint4* __restrict__ src_base = static_cast<const uint4*>(host_plane0);
-        uint4* __restrict__ dst_base = static_cast<uint4*>(gpu_plane0);
-        for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
-            const PromotePair p = promote_list[i];
-            const uint4* __restrict__ src = src_base + static_cast<size_t>(p.virt_slot) * total_u4;
-            uint4* __restrict__ dst = dst_base + static_cast<size_t>(p.gpu_slot) * total_u4;
-            for (size_t u = static_cast<size_t>(tid); u < total_u4; u += static_cast<size_t>(blockDim.x)) {
-                dst[u] = src[u];
-            }
+    const bool is_v = threadIdx.x >= 128;
+    const uint4* __restrict__ src_base = static_cast<const uint4*>(is_v ? host_plane1 : host_plane0);
+    uint4* __restrict__ dst_base = static_cast<uint4*>(is_v ? gpu_plane1 : gpu_plane0);
+    for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
+        const PromotePair p = promote_list[i];
+        const uint4* __restrict__ src = src_base + static_cast<size_t>(p.virt_slot) * total_u4;
+        uint4* __restrict__ dst = dst_base + static_cast<size_t>(p.gpu_slot) * total_u4;
+        for (size_t u = threadIdx.x & 127u; u < total_u4; u += 128u) {
+            dst[u] = src[u];
         }
     }
 }
@@ -948,7 +911,6 @@ struct TieredKvLayer {
     uint32_t* cur_epoch = nullptr;
     float* cache_bonus = nullptr;
     bool owns_gpu_kv = true;
-    int num_gpu_blocks = 0;
     int num_virt_blocks = 0;
     int num_gpu_slots = 0;
     int num_virt_slots = 0;
@@ -974,7 +936,7 @@ struct TieredKvLayer {
           clock_hand(o.clock_hand), cur_epoch(o.cur_epoch),
           cache_bonus(o.cache_bonus),
           owns_gpu_kv(o.owns_gpu_kv),
-          num_gpu_blocks(o.num_gpu_blocks), num_virt_blocks(o.num_virt_blocks),
+          num_virt_blocks(o.num_virt_blocks),
           num_gpu_slots(o.num_gpu_slots), num_virt_slots(o.num_virt_slots),
           block_size(o.block_size), slot_tokens(o.slot_tokens),
           sub_per_block(o.sub_per_block), slot_bytes(o.slot_bytes),
@@ -996,7 +958,6 @@ struct TieredKvLayer {
         o.cur_epoch = nullptr;
         o.cache_bonus = nullptr;
         o.owns_gpu_kv = true;
-        o.num_gpu_blocks = 0;
         o.num_virt_blocks = 0;
         o.num_gpu_slots = 0;
         o.num_virt_slots = 0;
@@ -1035,7 +996,6 @@ struct TieredKvLayer {
         if (clock_hand) { cudaFree(clock_hand); clock_hand = nullptr; }
         if (cur_epoch) { cudaFree(cur_epoch); cur_epoch = nullptr; }
         if (cache_bonus) { cudaFree(cache_bonus); cache_bonus = nullptr; }
-        num_gpu_blocks = 0;
         num_virt_blocks = 0;
         num_gpu_slots = 0;
         num_virt_slots = 0;
@@ -1115,19 +1075,10 @@ struct TieredKvLayer {
             check_tiered_cuda(cudaMalloc(&cur_epoch, sizeof(uint32_t)), "alloc tiered cur_epoch");
             check_tiered_cuda(cudaMalloc(&cache_bonus, sizeof(float)), "alloc tiered cache_bonus");
 
-            // Initialize mapping tables to -1 (0xFF bytes == -1 for int32_t) and counters/bonus to 0.
-            check_tiered_cuda(cudaMemsetAsync(virt_to_gpu, 0xFF, v2g_bytes, stream), "init virt_to_gpu");
-            check_tiered_cuda(cudaMemsetAsync(gpu_to_virt, 0xFF, g2v_bytes, stream), "init gpu_to_virt");
-            check_tiered_cuda(cudaMemsetAsync(ref_bits, 0, ref_bytes, stream), "init ref_bits");
-            check_tiered_cuda(cudaMemsetAsync(pin_epoch, 0, ep_bytes, stream), "init pin_epoch");
-            check_tiered_cuda(cudaMemsetAsync(clock_hand, 0, sizeof(uint32_t), stream), "init clock_hand");
-            check_tiered_cuda(cudaMemsetAsync(cur_epoch, 0, sizeof(uint32_t), stream), "init cur_epoch");
-            check_tiered_cuda(cudaMemsetAsync(cache_bonus, 0, sizeof(float), stream), "init cache_bonus");
-
-            num_gpu_blocks = static_cast<int>(gpu_blocks);
             num_virt_blocks = static_cast<int>(virt_blocks);
             num_gpu_slots = static_cast<int>(g_slots_64);
             num_virt_slots = static_cast<int>(v_slots_64);
+            clear_gpu_mapping_async(stream);
             block_size = static_cast<int>(blk_size);
             slot_tokens = static_cast<int>(eff_st);
             sub_per_block = static_cast<int>(spb);
@@ -1197,7 +1148,6 @@ struct TieredKvGpuPool {
     int single_layer_gpu_slots = 0;
     int total_gpu_slots = 0;
     size_t slot_tiles = 0;
-    size_t plane_layer_bytes = 0;
 
     TieredKvGpuPool() = default;
     ~TieredKvGpuPool() { reset(); }
@@ -1211,7 +1161,6 @@ struct TieredKvGpuPool {
         single_layer_gpu_slots = 0;
         total_gpu_slots = 0;
         slot_tiles = 0;
-        plane_layer_bytes = 0;
     }
 
     void init(
@@ -1245,7 +1194,6 @@ struct TieredKvGpuPool {
             single_layer_gpu_slots = static_cast<int>(layer_slots_64);
             total_gpu_slots = static_cast<int>(total_slots_64);
             slot_tiles = static_cast<size_t>(nkv) * static_cast<size_t>(eff_st);
-            plane_layer_bytes = per_layer_bytes;
         } catch (...) {
             reset();
             throw;
@@ -1318,56 +1266,86 @@ inline void launch_promote_kv(
     check_tiered_cuda(cudaGetLastError(), "tiered_kv_promote_copy_kernel");
 }
 
-// Ring-buffered async multi-layer GPU-slot invalidator for CoW copy & Strata reload.
-class TieredKvInvalidator {
-public:
-    static constexpr size_t RING_SLOTS = 8;
-
-    struct RingSlot {
-        uint32_t* h_ids = nullptr;
-        uint32_t* d_ids = nullptr;
+// The event guards pinned storage. Device reads and the next upload are ordered
+// on the same compute stream, so reuse need not wait for the consumer kernel.
+template<class T, size_t MinCapacity>
+class DescriptorRing {
+    struct Slot {
+        T* host = nullptr;
+        T* device = nullptr;
         cudaEvent_t h2d_done = nullptr;
         size_t capacity = 0;
-        bool in_flight = false;
 
-        ~RingSlot() { destroy(); }
-        void destroy() {
-            if (in_flight && h2d_done) (void)cudaEventSynchronize(h2d_done);
-            in_flight = false;
-            if (h2d_done) { cudaEventDestroy(h2d_done); h2d_done = nullptr; }
-            if (h_ids) { cudaFreeHost(h_ids); h_ids = nullptr; }
-            if (d_ids) { cudaFree(d_ids); d_ids = nullptr; }
+        void free_buffers() {
+            if (host) { cudaFreeHost(host); host = nullptr; }
+            if (device) { cudaFree(device); device = nullptr; }
             capacity = 0;
         }
         void ensure(size_t need) {
-            if (in_flight && h2d_done) {
-                check_tiered_cuda(cudaEventSynchronize(h2d_done), "wait tiered invalidator H2D");
-                in_flight = false;
-            }
-            if (!h2d_done) {
+            if (h2d_done) {
+                check_tiered_cuda(cudaEventSynchronize(h2d_done), "wait for KV descriptor upload");
+            } else {
                 check_tiered_cuda(cudaEventCreateWithFlags(&h2d_done, cudaEventDisableTiming),
-                                  "create tiered invalidator event");
+                                  "create KV descriptor event");
             }
             if (need <= capacity) return;
-            if (h_ids) { cudaFreeHost(h_ids); h_ids = nullptr; }
-            if (d_ids) { cudaFree(d_ids); d_ids = nullptr; }
-            capacity = 0;
-            const size_t cap = std::max<size_t>(need, 64);
-            check_tiered_cuda(cudaMallocHost(&h_ids, cap * sizeof(uint32_t)), "alloc tiered inv h_ids");
-            cudaError_t err = cudaMalloc(&d_ids, cap * sizeof(uint32_t));
+            free_buffers();
+            const size_t cap = std::max(need, MinCapacity);
+            check_tiered_cuda(cudaMallocHost(&host, cap * sizeof(T)), "alloc pinned KV descriptors");
+            const cudaError_t err = cudaMalloc(&device, cap * sizeof(T));
             if (err != cudaSuccess) {
-                cudaFreeHost(h_ids);
-                h_ids = nullptr;
-                check_tiered_cuda(err, "alloc tiered inv d_ids");
+                free_buffers();
+                check_tiered_cuda(err, "alloc GPU KV descriptors");
             }
             capacity = cap;
         }
     };
 
+public:
+    static constexpr size_t depth = 8;
+    DescriptorRing() = default;
+    ~DescriptorRing() { reset(); }
+    DescriptorRing(const DescriptorRing&) = delete;
+    DescriptorRing& operator=(const DescriptorRing&) = delete;
+
+    void reset() {
+        for (auto& slot : slots) {
+            if (slot.h2d_done) {
+                (void)cudaEventSynchronize(slot.h2d_done);
+                cudaEventDestroy(slot.h2d_done);
+                slot.h2d_done = nullptr;
+            }
+            slot.free_buffers();
+        }
+        cursor = 0;
+    }
+
+    template<class Fill>
+    const T* upload(cudaStream_t stream, size_t count, Fill fill) {
+        Slot& slot = slots[cursor];
+        cursor = (cursor + 1) % depth;
+        slot.ensure(count);
+        fill(slot.host);
+        check_tiered_cuda(cudaMemcpyAsync(slot.device, slot.host, count * sizeof(T),
+                                          cudaMemcpyHostToDevice, stream), "upload KV descriptors");
+        const cudaError_t err = cudaEventRecord(slot.h2d_done, stream);
+        if (err != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
+            check_tiered_cuda(err, "record KV descriptor upload");
+        }
+        return slot.device;
+    }
+
+private:
+    Slot slots[depth];
+    size_t cursor = 0;
+};
+
+class TieredKvInvalidator {
+public:
     TieredKvLayerView* d_views = nullptr;
     int num_layers = 0;
-    RingSlot ring[RING_SLOTS];
-    size_t cursor = 0;
+    DescriptorRing<uint32_t, 64> ring;
 
     TieredKvInvalidator() = default;
     ~TieredKvInvalidator() { destroy(); }
@@ -1375,8 +1353,7 @@ public:
     TieredKvInvalidator& operator=(const TieredKvInvalidator&) = delete;
 
     void destroy() {
-        for (size_t i = 0; i < RING_SLOTS; ++i) ring[i].destroy();
-        cursor = 0;
+        ring.reset();
         if (d_views) { cudaFree(d_views); d_views = nullptr; }
         num_layers = 0;
     }
@@ -1399,33 +1376,18 @@ public:
 
     void invalidate_async(cudaStream_t stream, const uint32_t* virt_blocks, size_t count) {
         if (!active() || count == 0) return;
-        RingSlot& slot = ring[cursor];
-        cursor = (cursor + 1) % RING_SLOTS;
-        slot.ensure(count);
-        for (size_t i = 0; i < count; ++i) slot.h_ids[i] = virt_blocks[i];
-        check_tiered_cuda(cudaMemcpyAsync(slot.d_ids, slot.h_ids, count * sizeof(uint32_t),
-                                          cudaMemcpyHostToDevice, stream),
-                          "upload tiered invalidator block ids");
-        cudaError_t ev_rc = cudaEventRecord(slot.h2d_done, stream);
-        if (ev_rc != cudaSuccess) {
-            // Drain the stream before throwing so slot.h_ids is never overwritten while an async H2D DMA is live.
-            (void)cudaStreamSynchronize(stream);
-            check_tiered_cuda(ev_rc, "record tiered invalidator H2D");
-        }
-        slot.in_flight = true;
+        const auto* ids = ring.upload(stream, count, [&](uint32_t* host) {
+            std::copy_n(virt_blocks, count, host);
+        });
 
         const dim3 grid(static_cast<unsigned>((count + 255) / 256), static_cast<unsigned>(num_layers));
         tiered_kv_invalidate_layers_kernel<<<grid, 256, 0, stream>>>(
-            d_views, num_layers, slot.d_ids, static_cast<int>(count));
+            d_views, num_layers, ids, static_cast<int>(count));
         check_tiered_cuda(cudaGetLastError(), "tiered_kv_invalidate_layers_kernel");
     }
 };
 
-// Shared production CoW block copy with tiered cache coherency:
-// 1. Validate all src/dst virtual block indices (fast-fail before mutating any state).
-// 2. Invalidate destination GPU hot slots FIRST on compute_stream so if invalidation fails,
-//    Host backing remains untouched and consistent with GPU hot slots.
-// 3. Copy authoritative planes on compute_stream.
+// Let the pool validate the entire batch before invalidating any hot slots.
 template <typename KvPool, typename Invalidator = TieredKvInvalidator>
 inline void tiered_cow_copy_blocks(
     cudaStream_t compute_stream,
@@ -1436,22 +1398,9 @@ inline void tiered_cow_copy_blocks(
     const uint32_t* dst_blocks,
     size_t count
 ) {
-    if (count == 0) return;
-    for (size_t i = 0; i < count; ++i) {
-        if (src_blocks[i] >= num_virt_blocks || dst_blocks[i] >= num_virt_blocks) {
-            throw std::runtime_error("copy_kv_blocks block index out of range");
-        }
-    }
-    if (invalidator.active()) {
-        invalidator.invalidate_async(compute_stream, dst_blocks, count);
-    }
-    kv_pool.copy_blocks(compute_stream, src_blocks, dst_blocks, count);
+    kv_pool.copy_blocks(compute_stream, src_blocks, dst_blocks, count, &invalidator, num_virt_blocks);
 }
 
-// Shared production Strata L2 -> L1 reload with tiered cache coherency:
-// 1. Validate all destination virtual block indices (fast-fail before mutating any state).
-// 2. Invalidate destination GPU hot slots FIRST on compute_stream (strictly ordered before io_stream).
-// 3. Enqueue async Strata reload on io_stream ordered after compute_stream.
 template <typename KvPool, typename Invalidator = TieredKvInvalidator>
 inline uint64_t tiered_strata_load_async(
     cudaStream_t compute_stream,
@@ -1463,16 +1412,8 @@ inline uint64_t tiered_strata_load_async(
     const uint32_t* gpu_blocks,
     size_t count
 ) {
-    if (count == 0) throw std::runtime_error("load_kv_pages_async requires count > 0");
-    for (size_t i = 0; i < count; ++i) {
-        if (gpu_blocks[i] >= num_virt_blocks) {
-            throw std::runtime_error("load_kv_pages_async block/slot index out of range");
-        }
-    }
-    if (invalidator.active()) {
-        invalidator.invalidate_async(compute_stream, gpu_blocks, count);
-    }
-    return kv_pool.load_async(compute_stream, host_slots, expected_gens, gpu_blocks, count);
+    return kv_pool.load_async(compute_stream, host_slots, expected_gens, gpu_blocks, count,
+                              &invalidator, num_virt_blocks);
 }
 
 } // namespace tiered_cache

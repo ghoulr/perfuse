@@ -107,13 +107,7 @@ pub struct TensorInfo {
 
 pub linear struct File {
     priv map: std.ReadMap
-    priv version: u32
-    priv alignment: u64
-    priv data_offset: u64
-    priv metadata: Vec<MetadataEntry>
-    priv meta_order: Vec<u64>
-    priv tensors: Vec<TensorInfo>
-    priv tensor_order: Vec<u64>
+    priv index: ParsedIndex
 }
 
 priv struct ParsedIndex {
@@ -493,17 +487,8 @@ priv fn parse_index(raw: [u8]) -> ParsedIndex fails { Error } {
 
 priv fn open_map(move map: std.ReadMap) -> File fails { Error } {
     errdefer close_map(move map)
-    let idx = parse_index(map.view_of())?
-    File {
-        map: move map,
-        version: idx.version,
-        alignment: idx.alignment,
-        data_offset: idx.data_offset,
-        metadata: idx.metadata,
-        meta_order: idx.meta_order,
-        tensors: idx.tensors,
-        tensor_order: idx.tensor_order,
-    }
+    let index = parse_index(map.view_of())?
+    File { map: move map, index }
 }
 
 /// Opens a GGUF v3 file read-only via mmap without copying weight payloads.
@@ -527,22 +512,22 @@ pub fn File.close(move f: File) {
     close_map(move map)
 }
 
-pub fn File.version(f: File) -> u32 { f.version }
-pub fn File.alignment(f: File) -> u64 { f.alignment }
-pub fn File.data_offset(f: File) -> u64 { f.data_offset }
-pub fn File.metadata_count(f: File) -> u64 { f.metadata.len() }
-pub fn File.tensor_count(f: File) -> u64 { f.tensors.len() }
-pub fn File.tensors(f: File) -> [TensorInfo] from { f } { f.tensors.view_of() }
+pub fn File.version(f: File) -> u32 { f.index.version }
+pub fn File.alignment(f: File) -> u64 { f.index.alignment }
+pub fn File.data_offset(f: File) -> u64 { f.index.data_offset }
+pub fn File.metadata_count(f: File) -> u64 { f.index.metadata.len() }
+pub fn File.tensor_count(f: File) -> u64 { f.index.tensors.len() }
+pub fn File.tensors(f: File) -> [TensorInfo] from { f } { f.index.tensors.view_of() }
 
 priv fn find_meta_idx(f: File, key: str) -> Option<u64> {
-    let order = f.meta_order.view_of()
-    let pos = order.binary_search_by { idx => f.metadata[idx].key.cmp(key) } ?? return .None
+    let order = f.index.meta_order.view_of()
+    let pos = order.binary_search_by { idx => f.index.metadata[idx].key.cmp(key) } ?? return .None
     .Some(order[pos])
 }
 
 priv fn find_tensor_idx(f: File, name: str) -> Option<u64> {
-    let order = f.tensor_order.view_of()
-    let pos = order.binary_search_by { idx => f.tensors[idx].name.cmp(name) } ?? return .None
+    let order = f.index.tensor_order.view_of()
+    let pos = order.binary_search_by { idx => f.index.tensors[idx].name.cmp(name) } ?? return .None
     .Some(order[pos])
 }
 
@@ -554,7 +539,7 @@ priv fn require_meta(f: File, key: str, expected: ValueType) -> view MetadataEnt
     let .Some(idx) = find_meta_idx(f, key) else {
         fail Error.MissingMetadata { key: key.clone() }
     }
-    let entry = f.metadata[idx]
+    let entry = f.index.metadata[idx]
     if entry.value_type != expected {
         fail Error.MetadataTypeMismatch {
             key: key.clone(),
@@ -724,18 +709,18 @@ pub fn File.tensor(f: File, name: str) -> view TensorInfo from { f } fails { Err
     let .Some(idx) = find_tensor_idx(f, name) else {
         fail Error.MissingTensor { name: name.clone() }
     }
-    f.tensors[idx]
+    f.index.tensors[idx]
 }
 
 priv fn tensor_byte_range(f: File, info: TensorInfo) -> (u64, u64) fails { Error } {
-    if info.offset % f.alignment != 0u64 {
+    if info.offset % f.index.alignment != 0u64 {
         fail Error.UnalignedTensorOffset {
             name: info.name.clone(),
             offset: info.offset,
-            alignment: f.alignment,
+            alignment: f.index.alignment,
         }
     }
-    let lo = checked_add(f.data_offset, info.offset, "tensor start offset overflow")?
+    let lo = checked_add(f.index.data_offset, info.offset, "tensor start offset overflow")?
     if info.file_offset != lo {
         fail Error.OutOfBounds {
             msg: "tensor ${info.name} file_offset ${info.file_offset} does not match expected $lo"

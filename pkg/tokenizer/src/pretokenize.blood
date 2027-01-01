@@ -21,18 +21,13 @@ priv fn byte_level_char_to_byte(cp: u32) -> Option<u8> {
 /// Converts a GPT-2 ByteLevel-encoded UTF-8 token string into its underlying raw byte sequence.
 pub fn decode_byte_level_token(s: str) -> Vec<u8> fails { core.EngineError } {
     let out: Vec<u8> = Vec.with_capacity(s.len())
-    let pos = 0u64
-    let n = s.len()
-    while pos < n {
-        let dec = std.text.decode_char(s, pos)
-        let cp: u32 = dec.c
+    for cp in s.chars() {
         match byte_level_char_to_byte(cp) {
             .Some(b) => out.push(b)
             .None => fail core.EngineError.InvalidConfig {
                 msg: "unexpected non-ByteLevel codepoint in vocab token: $s"
             }
         }
-        pos = pos + dec.len
     }
     out
 }
@@ -44,18 +39,6 @@ priv enum CharClass {
     Newline
     Whitespace
     Other
-}
-
-priv fn is_non_ascii_ws(cp: u32) -> bool {
-    cp == 0x0085u32
-        || cp == 0x00A0u32
-        || cp == 0x1680u32
-        || (cp >= 0x2000u32 && cp <= 0x200Au32)
-        || cp == 0x2028u32
-        || cp == 0x2029u32
-        || cp == 0x202Fu32
-        || cp == 0x205Fu32
-        || cp == 0x3000u32
 }
 
 priv fn lookup_unicode_cat(cp: u32) -> u64 {
@@ -79,7 +62,7 @@ priv fn lookup_unicode_cat(cp: u32) -> u64 {
     0u64
 }
 
-priv fn classify_char(cp: u32, include_marks: bool) -> CharClass {
+priv fn classify_char(cp: std.text.Char, include_marks: bool) -> CharClass {
     if cp < 128u32 {
         if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
             return .Letter
@@ -90,15 +73,12 @@ priv fn classify_char(cp: u32, include_marks: bool) -> CharClass {
         if cp == 10u32 || cp == 13u32 {
             return .Newline
         }
-        if cp == 32u32 || (cp >= 9u32 && cp <= 12u32) {
-            return .Whitespace
-        }
-        return .Other
+        return if std.text.is_whitespace(cp) { .Whitespace } else { .Other }
     }
     if cp >= 0x4E00u32 && cp <= 0x9FFFu32 {
         return .Letter
     }
-    if is_non_ascii_ws(cp) {
+    if std.text.is_whitespace(cp) {
         return .Whitespace
     }
     let cat = lookup_unicode_cat(cp)
@@ -111,27 +91,19 @@ priv fn classify_char(cp: u32, include_marks: bool) -> CharClass {
     }
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
 /// Checks Qwen2/Qwen3 English contraction prefix: (?i:'s|'t|'re|'ve|'m|'ll|'d).
-priv fn match_contraction(bytes: [u8], pos: u64) -> u64 {
-    let n = bytes.len()
-    if pos + 1u64 >= n || bytes[pos] != 39u8 {
-        return 0u64
+priv fn match_contraction(s: str, pos: u64) -> u64 {
+    if s.byte(pos) != 39 || pos + 1 >= s.len() { return 0 }
+    let first = std.text.decode_char(s, pos + 1)
+    let end = pos + 1 + first.len
+    let letter = std.text.fold_char(first.c)
+    if letter == 's' || letter == 't' || letter == 'm' || letter == 'd' {
+        return end - pos
     }
-    let b1 = ascii_lower_byte(bytes[pos + 1u64])
-    if b1 == 115u8 || b1 == 116u8 || b1 == 109u8 || b1 == 100u8 {
-        return 2u64
-    }
-    if pos + 2u64 < n {
-        let b2 = ascii_lower_byte(bytes[pos + 2u64])
-        if (b1 == 114u8 && b2 == 101u8)
-            || (b1 == 118u8 && b2 == 101u8)
-            || (b1 == 108u8 && b2 == 108u8)
-        {
-            return 3u64
+    if end < s.len() && (letter == 'r' || letter == 'v' || letter == 'l') {
+        let second = std.text.decode_char(s, end)
+        if std.text.fold_char(second.c) == (if letter == 'l' { 'l' } else { 'e' }) {
+            return end + second.len - pos
         }
     }
     0u64
@@ -159,7 +131,7 @@ priv fn split_spans(s: str, include_marks: bool, group_digits: bool) -> Vec<Span
 
     while pos < n {
         // Branch 1: English contractions
-        let clen = match_contraction(bytes, pos)
+        let clen = match_contraction(s, pos)
         if clen > 0u64 {
             spans.push(Span { start: pos, end: pos + clen })
             pos = pos + clen
@@ -167,11 +139,11 @@ priv fn split_spans(s: str, include_marks: bool, group_digits: bool) -> Vec<Span
         }
 
         let d0 = std.text.decode_char(s, pos)
-        let c0: u32 = d0.c
+        let c0 = d0.c
         let cls0 = classify_char(c0, include_marks)
 
-        // Branch 2a: \p{L}+ (or [\p{L}\p{M}]+)
-        if cls0 is .Letter {
+        // Branch 2: optional non-number, non-newline prefix followed by letters.
+        if !(cls0 is .Newline | .Number) {
             let cur = pos + d0.len
             while cur < n {
                 let d = std.text.decode_char(s, cur)
@@ -180,23 +152,7 @@ priv fn split_spans(s: str, include_marks: bool, group_digits: bool) -> Vec<Span
                 }
                 cur = cur + d.len
             }
-            spans.push(Span { start: pos, end: cur })
-            pos = cur
-            continue
-        }
-
-        // Branch 2b: [^\r\n\p{L}\p{N}]\p{L}+ (or [\p{L}\p{M}]+)
-        if !(cls0 is .Newline | .Number) && pos + d0.len < n {
-            let d1 = std.text.decode_char(s, pos + d0.len)
-            if classify_char(d1.c, include_marks) is .Letter {
-                let cur = pos + d0.len + d1.len
-                while cur < n {
-                    let d = std.text.decode_char(s, cur)
-                    if !(classify_char(d.c, include_marks) is .Letter) {
-                        break
-                    }
-                    cur = cur + d.len
-                }
+            if cls0 is .Letter || cur > pos + d0.len {
                 spans.push(Span { start: pos, end: cur })
                 pos = cur
                 continue
@@ -247,10 +203,9 @@ priv fn split_spans(s: str, include_marks: bool, group_digits: bool) -> Vec<Span
         }
 
         // Branches 5, 6, 7: whitespace runs
-        let cur = pos
-        let last_nl_end = 0u64
+        let cur = pos + d0.len
+        let last_nl_end = if cls0 is .Newline { cur } else { 0u64 }
         let prev_ws_start = pos
-        let ws_count = 0u64
         while cur < n {
             let d = std.text.decode_char(s, cur)
             let cls = classify_char(d.c, include_marks)
@@ -259,26 +214,20 @@ priv fn split_spans(s: str, include_marks: bool, group_digits: bool) -> Vec<Span
             }
             prev_ws_start = cur
             cur = cur + d.len
-            ws_count = ws_count + 1u64
             if cls is .Newline {
                 last_nl_end = cur
             }
         }
 
-        if last_nl_end > pos {
-            // Branch 5: \s*[\r\n]+
-            spans.push(Span { start: pos, end: last_nl_end })
-            pos = last_nl_end
-        } else if cur < n && ws_count > 1u64 {
-            // Branch 6: \s+(?!\S)
-            spans.push(Span { start: pos, end: prev_ws_start })
-            pos = prev_ws_start
+        let end = if last_nl_end > pos {
+            last_nl_end
+        } else if cur < n && prev_ws_start > pos {
+            prev_ws_start
         } else {
-            // Branch 6 (at EOF) or Branch 7: \s+
-            let end_pos = if cur > pos { cur } else { pos + d0.len }
-            spans.push(Span { start: pos, end: end_pos })
-            pos = end_pos
+            cur
         }
+        spans.push(Span { start: pos, end })
+        pos = end
     }
 
     spans

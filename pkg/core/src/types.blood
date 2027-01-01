@@ -386,12 +386,7 @@ pub fn ModelMeta.resolve_gpu_kv_blocks(m: ModelMeta, num_kv_blocks: u32) -> u32 
 }
 
 pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {
-    for id in m.eos_token_ids {
-        if id == token_id {
-            return true
-        }
-    }
-    false
+    m.eos_token_ids.contains(token_id)
 }
 
 @derive(Copy, Eq, Show)
