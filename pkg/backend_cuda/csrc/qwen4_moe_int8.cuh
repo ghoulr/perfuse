@@ -78,42 +78,6 @@ __device__ __forceinline__ moe_int8_i8x16 moe_int8_load_i8x16_amd(const void* pt
     return frag;
 }
 
-__device__ __forceinline__ uint32_t moe_int8_shfl_xor_u32_amd(uint32_t u, int bit) {
-    if (bit == 1)      return __builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true);
-    else if (bit == 2) return __builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true);
-    else if (bit == 4) return __builtin_amdgcn_ds_swizzle(u, (0x04 << 10) | 0x1f);
-    else if (bit == 8) return __builtin_amdgcn_ds_swizzle(u, (0x08 << 10) | 0x1f);
-    else               return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
-}
-
-// Bit-exact RDNA 3/3.5 pair had128 using DPP/ds_swizzle/permlanex16 instead of ds_bpermute.
-__device__ __forceinline__ void moe_int8_had128_pair_f32_amd(float (&vg)[4], float (&vu)[4], int lane) {
-    {
-        float a = vg[0] + vg[1], b = vg[0] - vg[1], c = vg[2] + vg[3], d = vg[2] - vg[3];
-        vg[0] = a + c; vg[1] = b + d; vg[2] = a - c; vg[3] = b - d;
-    }
-    {
-        float a = vu[0] + vu[1], b = vu[0] - vu[1], c = vu[2] + vu[3], d = vu[2] - vu[3];
-        vu[0] = a + c; vu[1] = b + d; vu[2] = a - c; vu[3] = b - d;
-    }
-    #pragma unroll
-    for (int bit = 1; bit < 32; bit <<= 1) {
-        const bool hi = (lane & bit) != 0;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float og = __uint_as_float(moe_int8_shfl_xor_u32_amd(__float_as_uint(vg[i]), bit));
-            float ou = __uint_as_float(moe_int8_shfl_xor_u32_amd(__float_as_uint(vu[i]), bit));
-            vg[i] = hi ? og - vg[i] : vg[i] + og;
-            vu[i] = hi ? ou - vu[i] : vu[i] + ou;
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        vg[i] *= 0.08838834764831845f;
-        vu[i] *= 0.08838834764831845f;
-    }
-}
-
 struct alignas(8) MoeInt8Half4Amd { __half2 lo, hi; };
 
 __device__ __forceinline__ MoeInt8Half4Amd moe_int8_load_half4_amd(const fp16* src, int kb, int lane) {
@@ -139,6 +103,17 @@ __device__ __forceinline__ moe_int8_i8x16 moe_int8_pack_b16_amd(
     moe_int8_i8x16 frag;
     __builtin_memcpy(&frag, bw, sizeof(frag));
     return frag;
+}
+
+// Per-lane trellis word index for direct Rate2=6 wave32 WMMA B-fragment decode:
+// lanes 0..7 load u1=3g, 8..15 load u2=3g+1, 16..23 load u0=(3g+23)%24, 24..31 load u3=3g+2.
+__device__ __forceinline__ int moe_int8_rate6_word_amd(int lane) {
+    const int g = lane & 7;
+    const int q = lane >> 3;
+    if (q == 0) return 3 * g;
+    if (q == 1) return 3 * g + 1;
+    if (q == 2) return (g == 0) ? 23 : (3 * g - 1);
+    return 3 * g + 2;
 }
 #else
 __device__ __forceinline__ void moe_int8_mma_m16n8k32(
@@ -200,14 +175,76 @@ __device__ __forceinline__ void moe_int8_decode_mul1(
         moe_int8_mul1(moe_int8_bfe16(p[3], ps)), moe_int8_mul1(p[3] & 0xffffu));
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Direct wave32 16x16x16 WMMA B-fragment decoder for EXL3 Rate2=6 mul1 tiles.
+// Uses 1 ds_swizzle (xor 8) + 3 v_permlanex16_b32 (0 ds_bpermute_b32), bit-identical
+// to moe_int8_decode_mul1<6> + moe_int8_pack_b16_amd.
+__device__ __forceinline__ moe_int8_i8x16 moe_int8_decode_b16_rate6_amd(uint32_t w, int lane) {
+    const bool hi_col = ((lane >> 3) & 1) != 0;
+    const bool lane_hi = ((lane >> 4) & 1) != 0;
+
+    // Distribute per-group words (u0, u1, u2, u3) across the 4 lanes sharing g = lane & 7.
+    const uint32_t w_x8 = __builtin_amdgcn_ds_swizzle(w, (0x08 << 10) | 0x1f);
+    const uint32_t a = hi_col ? w_x8 : w;
+    const uint32_t b = hi_col ? w : w_x8;
+    const uint32_t send = lane_hi ? a : b;
+    const uint32_t recv = __builtin_amdgcn_permlanex16(send, send, 0x76543210u, 0xfedcba98u, false, false);
+
+    // Lanes 0..15 decode t={0,1} (u0=recv, u1=a, u2=b); lanes 16..31 decode t={2,3} (u2=recv, u3=b).
+    const uint32_t h_a = lane_hi ? (hi_col ? recv : 0u) : recv;
+    const uint32_t l_a = lane_hi ? (hi_col ? b : recv) : a;
+    const uint32_t s_a = lane_hi ? (hi_col ? 24u : 4u) : (hi_col ? 8u : 20u);
+    const uint32_t q0_0 = __builtin_amdgcn_alignbit(h_a, l_a, s_a + 6u);
+    const uint32_t q0_1 = __builtin_amdgcn_alignbit(h_a, l_a, s_a);
+
+    const uint32_t h_b1 = lane_hi ? recv : a;
+    const uint32_t h_b0 = (!lane_hi && !hi_col) ? 0u : h_b1;
+    const uint32_t l_b0 = (!lane_hi && !hi_col) ? a : b;
+    const uint32_t s_b0 = lane_hi ? (hi_col ? 6u : 18u) : (hi_col ? 22u : 2u);
+    const uint32_t s_b1 = lane_hi ? (hi_col ? 0u : 12u) : (hi_col ? 16u : 28u);
+    const uint32_t q1_0 = __builtin_amdgcn_alignbit(h_b0, l_b0, s_b0);
+    const uint32_t q1_1 = __builtin_amdgcn_alignbit(h_b1, b, s_b1);
+
+    const uint32_t bw_a = moe_int8_pack4_r(
+        moe_int8_mul1(moe_int8_bfe16(q0_0, 3)), moe_int8_mul1(q0_0 & 0xffffu),
+        moe_int8_mul1(moe_int8_bfe16(q0_1, 3)), moe_int8_mul1(q0_1 & 0xffffu));
+    const uint32_t bw_b = moe_int8_pack4_r(
+        moe_int8_mul1(moe_int8_bfe16(q1_0, 3)), moe_int8_mul1(q1_0 & 0xffffu),
+        moe_int8_mul1(moe_int8_bfe16(q1_1, 3)), moe_int8_mul1(q1_1 & 0xffffu));
+
+    const uint32_t x_a = __builtin_amdgcn_permlanex16(bw_a, bw_a, 0x76543210u, 0xfedcba98u, false, false);
+    const uint32_t x_b = __builtin_amdgcn_permlanex16(bw_b, bw_b, 0x76543210u, 0xfedcba98u, false, false);
+
+    uint32_t bw[4];
+    bw[0] = lane_hi ? x_a : bw_a;
+    bw[1] = lane_hi ? x_b : bw_b;
+    bw[2] = lane_hi ? bw_a : x_a;
+    bw[3] = lane_hi ? bw_b : x_b;
+
+    moe_int8_i8x16 frag;
+    __builtin_memcpy(&frag, bw, sizeof(frag));
+    return frag;
+}
+#endif
+
 __device__ __forceinline__ void moe_int8_had128_h2_local(__half2& a, __half2& b) {
     __half2 s = __hadd2(a, b), d = __hsub2(a, b);
     uint32_t su = *reinterpret_cast<uint32_t*>(&s), du = *reinterpret_cast<uint32_t*>(&d);
+#if defined(__HIP_PLATFORM_AMD__)
+    uint32_t xu = __builtin_amdgcn_perm(du, su, 0x05040100u);
+    uint32_t yu = __builtin_amdgcn_perm(du, su, 0x07060302u);
+#else
     uint32_t xu = __byte_perm(su, du, 0x5410u), yu = __byte_perm(su, du, 0x7632u);
+#endif
     __half2 p = __hadd2(*reinterpret_cast<__half2*>(&xu), *reinterpret_cast<__half2*>(&yu));
     __half2 q = __hsub2(*reinterpret_cast<__half2*>(&xu), *reinterpret_cast<__half2*>(&yu));
     uint32_t pu = *reinterpret_cast<uint32_t*>(&p), qu = *reinterpret_cast<uint32_t*>(&q);
+#if defined(__HIP_PLATFORM_AMD__)
+    uint32_t ao = __builtin_amdgcn_perm(qu, pu, 0x05040100u);
+    uint32_t bo = __builtin_amdgcn_perm(qu, pu, 0x07060302u);
+#else
     uint32_t ao = __byte_perm(pu, qu, 0x5410u), bo = __byte_perm(pu, qu, 0x7632u);
+#endif
     a = *reinterpret_cast<__half2*>(&ao);
     b = *reinterpret_cast<__half2*>(&bo);
 }
@@ -218,21 +255,25 @@ __device__ __forceinline__ void moe_int8_store_input(uint32_t pack, int lane, ui
     // Within each quad [0,1,2,3]: src_a = [0,0,1,1] (0x50), src_a+2 = [2,2,3,3] (0xfa).
     uint32_t va = __builtin_amdgcn_mov_dpp(pack, 0x50, 0xf, 0xf, true);
     uint32_t vb = __builtin_amdgcn_mov_dpp(pack, 0xfa, 0xf, 0xf, true);
+    dst_u32[lane] = __builtin_amdgcn_perm(vb, va, (t & 1) ? 0x07060302u : 0x05040100u);
 #else
     const int src_a = (lane & ~3) + (t >> 1);
     uint32_t va = __shfl_sync(0xffffffffu, pack, src_a);
     uint32_t vb = __shfl_sync(0xffffffffu, pack, src_a + 2);
-#endif
     dst_u32[lane] = (t & 1) ? __byte_perm(va, vb, 0x7632u) : __byte_perm(va, vb, 0x5410u);
+#endif
 }
 
 __device__ __forceinline__ void moe_int8_pack_h2_pi(__half2 a, __half2 b, int lane, uint32_t* dst_u32) {
 #if defined(__HIP_PLATFORM_AMD__)
-    auto clamp_i8 = [](__half h) -> int32_t {
-        return __float2int_rn(fminf(fmaxf(__half2float(h), -127.0f), 127.0f));
-    };
-    uint32_t p01 = __byte_perm(clamp_i8(__low2half(a)), clamp_i8(__high2half(a)), 0x0040u);
-    uint32_t p23 = __byte_perm(clamp_i8(__low2half(b)), clamp_i8(__high2half(b)), 0x0040u);
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    const uint32_t q0 = static_cast<uint32_t>(__float2int_rn(fminf(fmaxf(fa.x, -127.0f), 127.0f)));
+    const uint32_t q1 = static_cast<uint32_t>(__float2int_rn(fminf(fmaxf(fa.y, -127.0f), 127.0f)));
+    const uint32_t q2 = static_cast<uint32_t>(__float2int_rn(fminf(fmaxf(fb.x, -127.0f), 127.0f)));
+    const uint32_t q3 = static_cast<uint32_t>(__float2int_rn(fminf(fmaxf(fb.y, -127.0f), 127.0f)));
+    const uint32_t p01 = __builtin_amdgcn_perm(q1, q0, 0x00000400u);
+    const uint32_t p23 = __builtin_amdgcn_perm(q3, q2, 0x00000400u);
+    const uint32_t pack = __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 #else
     const __half2 hi_lim = __halves2half2(__float2half(127.0f), __float2half(127.0f));
     const __half2 lo_lim = __halves2half2(__float2half(-127.0f), __float2half(-127.0f));
@@ -240,8 +281,8 @@ __device__ __forceinline__ void moe_int8_pack_h2_pi(__half2 a, __half2 b, int la
     b = __hmin2(__hmax2(b, lo_lim), hi_lim);
     uint32_t p01 = __byte_perm(__half2int_rn(__low2half(a)), __half2int_rn(__high2half(a)), 0x0040u);
     uint32_t p23 = __byte_perm(__half2int_rn(__low2half(b)), __half2int_rn(__high2half(b)), 0x0040u);
-#endif
     uint32_t pack = __byte_perm(p01, p23, 0x5410u);
+#endif
     moe_int8_store_input(pack, lane, dst_u32);
 }
 
@@ -254,10 +295,10 @@ __device__ __forceinline__ void moe_int8_had128_pair_h2_quant_pi(
     for (int bit = 1; bit < 32; bit <<= 1) {
         const bool hi = (lane & bit) != 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        uint32_t og0 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g0), bit);
-        uint32_t og1 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g1), bit);
-        uint32_t ou0 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u0), bit);
-        uint32_t ou1 = moe_int8_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u1), bit);
+        uint32_t og0 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g0), bit);
+        uint32_t og1 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&g1), bit);
+        uint32_t ou0 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u0), bit);
+        uint32_t ou1 = moe_grouped_shfl_xor_u32_amd(*reinterpret_cast<uint32_t*>(&u1), bit);
 #else
         uint32_t og0 = __shfl_xor_sync(0xffffffffu, *reinterpret_cast<uint32_t*>(&g0), bit);
         uint32_t og1 = __shfl_xor_sync(0xffffffffu, *reinterpret_cast<uint32_t*>(&g1), bit);
@@ -280,7 +321,13 @@ __device__ __forceinline__ void moe_int8_quant128_fixed_pi(
     int32_t q1 = __float2int_rn(fminf(fmaxf(v[1] * inv_s, -127.0f), 127.0f));
     int32_t q2 = __float2int_rn(fminf(fmaxf(v[2] * inv_s, -127.0f), 127.0f));
     int32_t q3 = __float2int_rn(fminf(fmaxf(v[3] * inv_s, -127.0f), 127.0f));
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t p01 = __builtin_amdgcn_perm(static_cast<uint32_t>(q1), static_cast<uint32_t>(q0), 0x00000400u);
+    const uint32_t p23 = __builtin_amdgcn_perm(static_cast<uint32_t>(q3), static_cast<uint32_t>(q2), 0x00000400u);
+    const uint32_t pack = __builtin_amdgcn_perm(p23, p01, 0x05040100u);
+#else
     uint32_t pack = __byte_perm(__byte_perm(q0, q1, 0x0040u), __byte_perm(q2, q3, 0x0040u), 0x5410u);
+#endif
     moe_int8_store_input(pack, lane, dst_u32);
 }
 
@@ -997,7 +1044,7 @@ __device__ __forceinline__ void moe_int8_gate_up_epilogue_amd(
             float4 pu = *reinterpret_cast<const float4*>(&smem_c[1][wid][lane * 4]);
             float vg[4] = {pg.x, pg.y, pg.z, pg.w};
             float vu[4] = {pu.x, pu.y, pu.z, pu.w};
-            moe_int8_had128_pair_f32_amd(vg, vu, lane);
+            moe_grouped_had128_pair(vg, vu, lane);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float g = vg[i] * __half2float(svg.v[i]);
@@ -1016,7 +1063,7 @@ __device__ __forceinline__ void moe_int8_gate_up_epilogue_amd(
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __uint_as_float(moe_int8_shfl_xor_u32_amd(__float_as_uint(amax), off)));
+            amax = fmaxf(amax, __uint_as_float(moe_grouped_shfl_xor_u32_amd(__float_as_uint(amax), off)));
         }
         const bool ok = isfinite(amax) && amax > MOE_INT8_SCALE_EPS;
         const float inv_s = ok ? (127.0f / amax) : 0.0f;
@@ -1033,11 +1080,12 @@ __device__ __forceinline__ void moe_int8_gate_up_epilogue_amd(
     }
 }
 
-// Shared AMD epilogue for Down INT8 WMMA kernels (NB_CTA = 2 or 4, NT = 2).
-template<int NB_CTA, int TOTAL_WARPS, int CStride>
+// Shared parallel AMD epilogue for Down INT8 WMMA kernels (NB_CTA = 2 or 4, NT = 2).
+// All NB_CTA 128-col groups write independent LDS slices and run had128 in parallel (4 warps/group).
+template<int NB_CTA, int CStride>
 __device__ __forceinline__ void moe_int8_down_epilogue_amd(
     const moe_int8_i32x8 (&acc_w)[2][2],
-    float (&smem_c)[16][CStride],
+    float (&smem_c)[NB_CTA][16][CStride],
     const float (&s_scale)[32],
     const int32_t* __restrict__ sorted_m,
     const fp16* sv_d,
@@ -1048,40 +1096,34 @@ __device__ __forceinline__ void moe_int8_down_epilogue_amd(
 ) {
     constexpr int NT = 2;
     const int r16 = lane & 15;
-    const int my_nb = (wid * NT) >> 3;
+    const int my_nb = wid >> 2;
+    const int epi_wid = wid & 3;
     const int row_par = lane >> 4;
+    const int out_col = (n_block_base + my_nb) * 128 + lane * 4;
+    const int local_out_col = (n_block_local_base + my_nb) * 128 + lane * 4;
+    const auto svd = *reinterpret_cast<const exl3::Pack<fp16>*>(sv_d + out_col);
 
     #pragma unroll
-    for (int nb = 0; nb < NB_CTA; ++nb) {
-        const int out_col = (n_block_base + nb) * 128 + lane * 4;
-        const int local_out_col = (n_block_local_base + nb) * 128 + lane * 4;
-        const auto svd = *reinterpret_cast<const exl3::Pack<fp16>*>(sv_d + out_col);
-        const int nb_tile_lo = nb * 8;
-
+    for (int mh = 0; mh < 2; ++mh) {
+        if (mh == 1 && !has_m1) break;
+        if (mh > 0) __syncthreads();
+        float sc_r[8];
         #pragma unroll
-        for (int mh = 0; mh < 2; ++mh) {
-            if (mh == 1 && !has_m1) break;
-            if (nb > 0 || mh > 0) __syncthreads();
-            if (my_nb == nb) {
-                float sc_r[8];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    sc_r[i] = s_scale[mh * 16 + i * 2 + row_par];
-                }
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    const int col = (wid * NT + n - nb_tile_lo) * 16 + r16;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        smem_c[i * 2 + row_par][col] = float(acc_w[mh][n][i]) * sc_r[i];
-                    }
-                }
-            }
-            __syncthreads();
-            const int valid = min(16, row_count - mh * 16);
-            moe_down_epilogue_had128<TOTAL_WARPS>(
-                smem_c, sorted_m, down_out, svd, row_start + mh * 16, valid, H_slice, local_out_col, wid, lane);
+        for (int i = 0; i < 8; ++i) {
+            sc_r[i] = s_scale[mh * 16 + i * 2 + row_par];
         }
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            const int col = (epi_wid * NT + n) * 16 + r16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                smem_c[my_nb][i * 2 + row_par][col] = float(acc_w[mh][n][i]) * sc_r[i];
+            }
+        }
+        __syncthreads();
+        const int valid = min(16, row_count - mh * 16);
+        moe_down_epilogue_had128<4>(
+            smem_c[my_nb], sorted_m, down_out, svd, row_start + mh * 16, valid, H_slice, local_out_col, epi_wid, lane);
     }
 }
 
@@ -1147,7 +1189,7 @@ __global__ void moe_grouped_gate_up_int8_prepacked_kernel(
     if (tile_id >= num_tiles[tile_end_idx]) return;
 
     constexpr int BM = 32, HALF_WARPS = 16, NT = 2;
-    constexpr int A_STRIDE = 144, C_STRIDE = 132;
+    constexpr int A_STRIDE = 144, C_STRIDE = 144;
 
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1232,49 +1274,60 @@ __global__ void moe_grouped_gate_up_int8_prepacked_kernel(
         }
         __syncthreads();
 
-        moe_int8_i8x16 b_cur[NT];
+        moe_int8_i8x16 b0[NT], b1[NT];
         #pragma unroll
-        for (int n = 0; n < NT; ++n) b_cur[n] = moe_int8_load_i8x16_amd(wp + n * 256 + voff);
+        for (int n = 0; n < NT; ++n) b0[n] = moe_int8_load_i8x16_amd(wp + n * 256 + voff);
 
         #pragma unroll 1
         for (int kb = 0; kb < k_blocks; ++kb) {
             const int cur = kb & 1;
             const bool more = (kb + 1) < k_blocks;
-            MoeInt8Half4Amd xp = {}, sg = {}, su = {};
-            if (more && wid < ACTIVE_ROWS) {
-                xp = load_x(my_tok, kb + 1);
-                sg = moe_int8_load_half4_amd(suh_g, kb + 1, lane);
-                su = moe_int8_load_half4_amd(suh_u, kb + 1, lane);
-            }
             #pragma unroll 1
-            for (int ks = 0; ks < 8; ++ks) {
-                const bool has_next = (ks < 7) || more;
-                if (has_next) wp += k_stride_b;
-                moe_int8_i8x16 af[MT];
+            for (int ks2 = 0; ks2 < 8; ks2 += 2) {
+                wp += k_stride_b;
+                moe_int8_i8x16 af0[MT];
                 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
-                    af[m] = moe_int8_load_i8x16_amd(&smem.a[cur][is_up][m * 16 + r16][ks * 16]);
+                    af0[m] = moe_int8_load_i8x16_amd(&smem.a[cur][is_up][m * 16 + r16][ks2 * 16]);
                 }
-                moe_int8_i8x16 b_nxt[NT];
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) b1[n] = moe_int8_load_i8x16_amd(wp + n * 256 + voff);
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                            true, af0[m], true, b0[n], acc_w[m][n], false);
+                    }
+                }
+
+                const bool has_next = (ks2 < 6) || more;
+                if (has_next) wp += k_stride_b;
+                moe_int8_i8x16 af1[MT];
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    af1[m] = moe_int8_load_i8x16_amd(&smem.a[cur][is_up][m * 16 + r16][(ks2 + 1) * 16]);
+                }
                 if (has_next) {
                     #pragma unroll
-                    for (int n = 0; n < NT; ++n) b_nxt[n] = moe_int8_load_i8x16_amd(wp + n * 256 + voff);
+                    for (int n = 0; n < NT; ++n) b0[n] = moe_int8_load_i8x16_amd(wp + n * 256 + voff);
                 }
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     #pragma unroll
                     for (int m = 0; m < MT; ++m) {
                         acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                            true, af[m], true, b_cur[n], acc_w[m][n], false);
+                            true, af1[m], true, b1[n], acc_w[m][n], false);
                     }
-                    if (has_next) b_cur[n] = b_nxt[n];
                 }
-                if (more && ks == 4 && wid < ACTIVE_ROWS) {
-                    moe_int8_xform_row_amd(
-                        my_tok, s_inv[0][wid], s_inv[1][wid], xp, sg, su, lane,
-                        reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][0][wid][0]),
-                        reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][1][wid][0]));
-                }
+            }
+            if (more && wid < ACTIVE_ROWS) {
+                moe_int8_xform_row_amd(
+                    my_tok, s_inv[0][wid], s_inv[1][wid],
+                    load_x(my_tok, kb + 1), moe_int8_load_half4_amd(suh_g, kb + 1, lane),
+                    moe_int8_load_half4_amd(suh_u, kb + 1, lane), lane,
+                    reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][0][wid][0]),
+                    reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][1][wid][0]));
             }
             __syncthreads();
         }
@@ -1294,7 +1347,7 @@ __global__ void moe_grouped_gate_up_int8_prepacked_kernel(
 // when pre-packed weights are unavailable.
 template<int Rate2>
 __attribute__((amdgpu_flat_work_group_size(1024, 1024)))
-__attribute__((amdgpu_waves_per_eu(12, 16)))
+__attribute__((amdgpu_waves_per_eu((Rate2 == 6) ? 16 : 12, 16)))
 __global__ void moe_grouped_gate_up_int8_amd_otf_kernel(
     const fp16* __restrict__ x,
     const float* __restrict__ tok_rms,            // [ct]
@@ -1322,7 +1375,7 @@ __global__ void moe_grouped_gate_up_int8_amd_otf_kernel(
     if (tile_id >= num_tiles[0]) return;
 
     constexpr int BM = 32, HALF_WARPS = 16, NT = 2;
-    constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 4 * Rate2;
+    constexpr int A_STRIDE = 144, C_STRIDE = 144, STEP = 4 * Rate2;
 
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1390,7 +1443,8 @@ __global__ void moe_grouped_gate_up_int8_amd_otf_kernel(
         constexpr int MT = decltype(mt_tag)::value;
         constexpr int ACTIVE_ROWS = MT * 16;
         const int k_blocks = H >> 7;
-        const uint32_t* tp = tr + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_sub4_word<Rate2>(lane);
+        const int w_off = (Rate2 == 6) ? moe_int8_rate6_word_amd(lane) : exl3::mul1_sub4_word<Rate2>(lane);
+        const uint32_t* tp = tr + static_cast<size_t>(n_tile_base) * STEP + w_off;
         const int my_tok = (wid < ACTIVE_ROWS) ? s_tok[wid] : -1;
         auto load_x = [&](int tok, int kb) {
             return (tok >= 0) ? moe_int8_load_half4_amd(x + static_cast<size_t>(tok) * H, kb, lane) : MoeInt8Half4Amd{};
@@ -1417,27 +1471,41 @@ __global__ void moe_grouped_gate_up_int8_amd_otf_kernel(
             for (int ks = 0; ks < 8; ++ks) {
                 const bool has_next = (ks < 7) || more;
                 if (has_next) tp += k_stride;
+                uint32_t w_nxt[NT];
+                if (has_next) {
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) w_nxt[n] = tp[n * STEP];
+                }
+                moe_int8_i8x16 af[MT];
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    af[m] = moe_int8_load_i8x16_amd(&smem.a[cur][is_up][m * 16 + r16][ks * 16]);
+                }
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
-                    uint32_t b0, b1;
-                    moe_int8_decode_mul1<Rate2>(w_cur[n], lane, b0, b1);
-                    if (has_next) w_cur[n] = tp[n * STEP];
-                    const moe_int8_i8x16 bf = moe_int8_pack_b16_amd(b0, b1, lane);
+                    moe_int8_i8x16 bf;
+                    if constexpr (Rate2 == 6) {
+                        bf = moe_int8_decode_b16_rate6_amd(w_cur[n], lane);
+                    } else {
+                        uint32_t b0, b1;
+                        moe_int8_decode_mul1<Rate2>(w_cur[n], lane, b0, b1);
+                        bf = moe_int8_pack_b16_amd(b0, b1, lane);
+                    }
+                    if (has_next) w_cur[n] = w_nxt[n];
                     #pragma unroll
                     for (int m = 0; m < MT; ++m) {
-                        const moe_int8_i8x16 af = moe_int8_load_i8x16_amd(&smem.a[cur][is_up][m * 16 + r16][ks * 16]);
                         acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                            true, af, true, bf, acc_w[m][n], false);
+                            true, af[m], true, bf, acc_w[m][n], false);
                     }
                 }
-                if (more && ks == 0 && wid < ACTIVE_ROWS) {
-                    moe_int8_xform_row_amd(
-                        my_tok, s_inv[0][wid], s_inv[1][wid],
-                        load_x(my_tok, kb + 1), moe_int8_load_half4_amd(suh_g, kb + 1, lane),
-                        moe_int8_load_half4_amd(suh_u, kb + 1, lane), lane,
-                        reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][0][wid][0]),
-                        reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][1][wid][0]));
-                }
+            }
+            if (more && wid < ACTIVE_ROWS) {
+                moe_int8_xform_row_amd(
+                    my_tok, s_inv[0][wid], s_inv[1][wid],
+                    load_x(my_tok, kb + 1), moe_int8_load_half4_amd(suh_g, kb + 1, lane),
+                    moe_int8_load_half4_amd(suh_u, kb + 1, lane), lane,
+                    reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][0][wid][0]),
+                    reinterpret_cast<uint32_t*>(&smem.a[cur ^ 1][1][wid][0]));
             }
             __syncthreads();
         }
@@ -1472,8 +1540,8 @@ __global__ void moe_grouped_down_int8_prepacked_kernel(
     const int tile_id = blockIdx.y;
     if (tile_id >= num_tiles[tile_end_idx]) return;
 
-    constexpr int BM = 32, TOTAL_WARPS = NB_CTA * 4, NT = 2;
-    constexpr int A_STRIDE = 144, C_STRIDE = 132;
+    constexpr int BM = 32, NT = 2;
+    constexpr int A_STRIDE = 144, C_STRIDE = 144;
 
     const int n_block_local_base = blockIdx.x * NB_CTA;
     const int n_block_base = n_block_offset + n_block_local_base;
@@ -1489,7 +1557,7 @@ __global__ void moe_grouped_down_int8_prepacked_kernel(
     __shared__ float s_scale[BM];
     __shared__ alignas(16) union {
         int8_t a[2][BM][A_STRIDE];
-        float c[16][C_STRIDE];
+        float c[NB_CTA][16][C_STRIDE];
     } smem;
 
     const int k_tiles = I >> 4;
@@ -1583,7 +1651,7 @@ __global__ void moe_grouped_down_int8_prepacked_kernel(
     if (has_m1) run_k_loop(std::integral_constant<int, 2>{});
     else        run_k_loop(std::integral_constant<int, 1>{});
 
-    moe_int8_down_epilogue_amd<NB_CTA, TOTAL_WARPS>(
+    moe_int8_down_epilogue_amd<NB_CTA>(
         acc_w, smem.c, s_scale, sorted_m, svhs_d[e], down_out,
         n_block_base, n_block_local_base, row_start, row_count, has_m1, H_slice, wid, lane);
 }
@@ -1609,8 +1677,8 @@ __global__ void moe_grouped_down_int8_amd_otf_kernel(
     const int tile_id = base_id + static_cast<int>(blockIdx.y);
     if (tile_id >= num_tiles[0]) return;
 
-    constexpr int BM = 32, NB_CTA = 2, TOTAL_WARPS = 8, NT = 2;
-    constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 4 * Rate2;
+    constexpr int BM = 32, NB_CTA = 2, NT = 2;
+    constexpr int A_STRIDE = 144, C_STRIDE = 144, STEP = 4 * Rate2;
 
     const int n_block_local_base = blockIdx.x * NB_CTA;
     const int n_block_base = n_block_offset + n_block_local_base;
@@ -1626,7 +1694,7 @@ __global__ void moe_grouped_down_int8_amd_otf_kernel(
     __shared__ float s_scale[BM];
     __shared__ alignas(16) union {
         int8_t a[2][BM][A_STRIDE];
-        float c[16][C_STRIDE];
+        float c[NB_CTA][16][C_STRIDE];
     } smem;
 
     const uint32_t* tr_d = trs_d[e];
@@ -1662,47 +1730,104 @@ __global__ void moe_grouped_down_int8_amd_otf_kernel(
         load_a_stage(0, 0);
         __syncthreads();
 
-        const uint32_t* tp = tr_d + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_sub4_word<Rate2>(lane);
-        uint32_t w_cur[NT];
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) w_cur[n] = tp[n * STEP];
-
-        #pragma unroll 1
-        for (int kb = 0; kb < i_blocks; ++kb) {
-            const int cur = kb & 1;
-            const bool more = (kb + 1) < i_blocks;
-            if (more) load_a_stage(cur ^ 1, kb + 1);
+        const int w_off = (Rate2 == 6) ? moe_int8_rate6_word_amd(lane) : exl3::mul1_sub4_word<Rate2>(lane);
+        const uint32_t* tp = tr_d + static_cast<size_t>(n_tile_base) * STEP + w_off;
+        if constexpr (Rate2 == 6) {
+            uint32_t w0[NT], w1[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) w0[n] = tp[n * STEP];
 
             #pragma unroll 1
-            for (int ks = 0; ks < 8; ++ks) {
-                const bool has_next = (ks < 7) || more;
-                if (has_next) tp += k_stride;
-                moe_int8_i8x16 af[MT];
+            for (int kb = 0; kb < i_blocks; ++kb) {
+                const int cur = kb & 1;
+                const bool more = (kb + 1) < i_blocks;
+                if (more) load_a_stage(cur ^ 1, kb + 1);
+
                 #pragma unroll
-                for (int m = 0; m < MT; ++m) {
-                    af[m] = moe_int8_load_i8x16_amd(&smem.a[cur][m * 16 + r16][ks * 16]);
-                }
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    uint32_t b0, b1;
-                    moe_int8_decode_mul1<Rate2>(w_cur[n], lane, b0, b1);
-                    if (has_next) w_cur[n] = tp[n * STEP];
-                    const moe_int8_i8x16 bf = moe_int8_pack_b16_amd(b0, b1, lane);
+                for (int ks2 = 0; ks2 < 8; ks2 += 2) {
+                    tp += k_stride;
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) w1[n] = tp[n * STEP];
+                    moe_int8_i8x16 af0[MT];
                     #pragma unroll
                     for (int m = 0; m < MT; ++m) {
-                        acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                            true, af[m], true, bf, acc_w[m][n], false);
+                        af0[m] = moe_int8_load_i8x16_amd(&smem.a[cur][m * 16 + r16][ks2 * 16]);
+                    }
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        const moe_int8_i8x16 bf = moe_int8_decode_b16_rate6_amd(w0[n], lane);
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                true, af0[m], true, bf, acc_w[m][n], false);
+                        }
+                    }
+
+                    const bool has_next = (ks2 < 6) || more;
+                    if (has_next) {
+                        tp += k_stride;
+                        #pragma unroll
+                        for (int n = 0; n < NT; ++n) w0[n] = tp[n * STEP];
+                    }
+                    moe_int8_i8x16 af1[MT];
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        af1[m] = moe_int8_load_i8x16_amd(&smem.a[cur][m * 16 + r16][(ks2 + 1) * 16]);
+                    }
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        const moe_int8_i8x16 bf = moe_int8_decode_b16_rate6_amd(w1[n], lane);
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                true, af1[m], true, bf, acc_w[m][n], false);
+                        }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
+        } else {
+            uint32_t w_cur[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) w_cur[n] = tp[n * STEP];
+
+            #pragma unroll 1
+            for (int kb = 0; kb < i_blocks; ++kb) {
+                const int cur = kb & 1;
+                const bool more = (kb + 1) < i_blocks;
+                if (more) load_a_stage(cur ^ 1, kb + 1);
+
+                #pragma unroll 1
+                for (int ks = 0; ks < 8; ++ks) {
+                    const bool has_next = (ks < 7) || more;
+                    if (has_next) tp += k_stride;
+                    moe_int8_i8x16 af[MT];
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        af[m] = moe_int8_load_i8x16_amd(&smem.a[cur][m * 16 + r16][ks * 16]);
+                    }
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        uint32_t b0, b1;
+                        moe_int8_decode_mul1<Rate2>(w_cur[n], lane, b0, b1);
+                        if (has_next) w_cur[n] = tp[n * STEP];
+                        const moe_int8_i8x16 bf = moe_int8_pack_b16_amd(b0, b1, lane);
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            acc_w[m][n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                true, af[m], true, bf, acc_w[m][n], false);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
     };
 
     if (has_m1) run_k_loop(std::integral_constant<int, 2>{});
     else        run_k_loop(std::integral_constant<int, 1>{});
 
-    moe_int8_down_epilogue_amd<NB_CTA, TOTAL_WARPS>(
+    moe_int8_down_epilogue_amd<NB_CTA>(
         acc_w, smem.c, s_scale, sorted_m, svhs_d[e], down_out,
         n_block_base, n_block_local_base, row_start, row_count, has_m1, H_slice, wid, lane);
 }

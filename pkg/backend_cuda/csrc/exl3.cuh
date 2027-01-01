@@ -65,6 +65,7 @@ struct Matrix {
     DeviceBuf trellis, suh, svh;
 #if defined(__HIP_PLATFORM_AMD__)
     DeviceBuf int8_dual; // optional pre-expanded [outputs, inputs] int8_t for --int8-prefill
+    DeviceBuf fp16_eff;  // optional folded [outputs, inputs] fp16 W_eff for zero-offload --int8-prefill
 #endif
     int outputs = 0, rate2 = 0, codebook = -1;
     int first_end = INT_MAX, second_end = INT_MAX;

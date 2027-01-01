@@ -70,6 +70,254 @@ __device__ __forceinline__ int swiz_vt_col(int d) {
     return ((d & 7) ^ ((d >> 3) & 7) ^ ((d >> 5) & 3)) & 7;
 }
 
+__device__ __forceinline__ int amd_kv_rsub(int tid) {
+    const int lane = tid & 31;
+    return (((lane >> 2) & 3) << 1) | (lane >> 4);
+}
+
+__device__ __forceinline__ int amd_kv_col(int tid) {
+    return ((tid >> 5) << 2) | (tid & 3);
+}
+
+__device__ __forceinline__ int amd_kv64_rsub(int tid) {
+    const int lane = tid & 31;
+    return ((tid >> 6) << 3) | (((lane >> 2) & 3) << 1) | (lane >> 4);
+}
+
+__device__ __forceinline__ int amd_kv64_col(int tid) {
+    return (((tid >> 5) & 1) << 2) | (tid & 3);
+}
+
+__device__ __forceinline__ int swiz_k64(int r) {
+    return ((r & 3) << 1) | ((r >> 2) & 1);
+}
+
+// Single-instruction RDNA hardware exp2f (v_exp_f32_e32). Matches HIP exp2f bit-for-bit
+// for all x >= -126; inputs x < -126 flush to 0 instead of FP32 subnormals (< 2^-126),
+// which are identically 0 in FP16 probabilities and vanish when added to sums >= 1.0.
+__device__ __forceinline__ float amd_exp2f_fast(float x) {
+    float r;
+    asm("v_exp_f32_e32 %0, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+struct Fp16QuarterPrefetch {
+    uint4 v[4];
+};
+
+__device__ __forceinline__ void sparse_union_slots_amd4(
+    int32_t (&slots)[4], const uint32_t* pools, const int32_t* blocks,
+    int iter, int total, int window, int r_sub, int block_size, int stride
+) {
+    const int start = iter * 16 + (r_sub >> 2);
+    const bool full = (iter + 1) * 16 <= total;
+    if (full && block_size == 16) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int pool = window + static_cast<int>(pools[start + s * 4] >> 4);
+            const int blk = blocks[pool >> 2];
+            slots[s] = blk * stride + ((pool & 3) << 2) + (r_sub & 3);
+        }
+    } else {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int idx = start + s * 4;
+            slots[s] = -1;
+            if (idx >= total) continue;
+            const int pos = (window + static_cast<int>(pools[idx] >> 4)) * 4 + (r_sub & 3);
+            const int page = block_size == 16 ? pos >> 4 : pos / block_size;
+            const int off = block_size == 16 ? pos & 15 : pos % block_size;
+            const int blk = blocks[page];
+            slots[s] = blk * stride + off;
+        }
+    }
+}
+
+__device__ __forceinline__ Fp16QuarterPrefetch prefetch_kv_quarter64_amd(
+    const __half* cache_head_base,
+    const int32_t row_slots[4],
+    int d_fp16_off,
+    int tid,
+    bool full_tile
+) {
+    Fp16QuarterPrefetch out;
+    int c = amd_kv64_col(tid);
+    asm volatile("" : "+v"(c));
+    if (full_tile) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                cache_head_base + static_cast<size_t>(row_slots[s]) * 256 + d_fp16_off);
+            out.v[s] = src[c];
+        }
+    } else {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int32_t slot = row_slots[s];
+            out.v[s] = make_uint4(0u, 0u, 0u, 0u);
+            if (slot >= 0) {
+                const uint4* src = reinterpret_cast<const uint4*>(
+                    cache_head_base + static_cast<size_t>(slot) * 256 + d_fp16_off);
+                out.v[s] = src[c];
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    return out;
+}
+
+__device__ __forceinline__ void store_k_quarter64_amd(
+    uint4 (*smem_k)[8],
+    const Fp16QuarterPrefetch& pref,
+    int tid
+) {
+    int c = amd_kv64_col(tid);
+    int r_sub = amd_kv64_rsub(tid);
+    asm volatile("" : "+v"(c), "+v"(r_sub));
+    const int swiz_c = c ^ swiz_k64(r_sub);
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        smem_k[s * 16 + r_sub][swiz_c] = pref.v[s];
+    }
+}
+
+__device__ __forceinline__ void store_v_quarter64_trans_amd(
+    uint4 (*smem_vt)[8],
+    const Fp16QuarterPrefetch& pref,
+    int tid
+) {
+    int c = amd_kv64_col(tid);
+    int r_sub = amd_kv64_rsub(tid);
+    asm volatile("" : "+v"(c), "+v"(r_sub));
+    const int r_pair = (r_sub & 7) >> 1;
+    const int hi = r_sub & 1;
+    const int c_sub = r_sub >> 3;
+    const int d0 = c * 8 + hi * 4;
+    const int sw0 = swiz_vt_col(d0 + 0);
+    const int sw1 = swiz_vt_col(d0 + 1);
+    const int sw2 = swiz_vt_col(d0 + 2);
+    const int sw3 = swiz_vt_col(d0 + 3);
+    const uint32_t sel_lo = hi ? 0x01000504u : 0x05040100u;
+    const uint32_t sel_hi = hi ? 0x03020706u : 0x07060302u;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint4 v = pref.v[s];
+        const int c_u4 = (s << 1) | c_sub;
+        const uint32_t send0 = hi ? v.x : v.z;
+        const uint32_t send1 = hi ? v.y : v.w;
+        const uint32_t peer0 = __builtin_amdgcn_permlanex16(send0, send0, 0x76543210u, 0xfedcba98u, false, false);
+        const uint32_t peer1 = __builtin_amdgcn_permlanex16(send1, send1, 0x76543210u, 0xfedcba98u, false, false);
+        const uint32_t my0 = hi ? v.z : v.x;
+        const uint32_t my1 = hi ? v.w : v.y;
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 0][c_u4 ^ sw0])[r_pair] = __builtin_amdgcn_perm(peer0, my0, sel_lo);
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 1][c_u4 ^ sw1])[r_pair] = __builtin_amdgcn_perm(peer0, my0, sel_hi);
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 2][c_u4 ^ sw2])[r_pair] = __builtin_amdgcn_perm(peer1, my1, sel_lo);
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 3][c_u4 ^ sw3])[r_pair] = __builtin_amdgcn_perm(peer1, my1, sel_hi);
+    }
+}
+
+template <int Chunks>
+__device__ __forceinline__ void mma_kq_quarter64_amd(
+    qwen4::amd_wmma::F32x8 scores[Chunks],
+    const uint4 (*smem_k)[8],
+    const uint4 (*smem_q)[32],
+    int d_chunk_off,
+    int lane,
+    uint32_t mask = 0xffffu
+) {
+    static_assert(Chunks == 4);
+    if (!mask) return;
+    int k_sub = lane & 15;
+    int q_h = lane & 7;
+    asm volatile("" : "+v"(k_sub), "+v"(q_h));
+    const int swiz_k = swiz_k64(k_sub);
+    #pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        const int dj = d_chunk_off + j;
+        const qwen4::amd_wmma::F16x16 q_b = qwen4::amd_wmma::load_f16(
+            &smem_q[q_h][(2 * dj) ^ q_h],
+            &smem_q[q_h][(2 * dj + 1) ^ q_h]);
+        const int kc0 = (2 * j) ^ swiz_k;
+        const int kc1 = (2 * j + 1) ^ swiz_k;
+        const qwen4::amd_wmma::F16x16 k_a0 = qwen4::amd_wmma::load_f16(
+            &smem_k[0 * 16 + k_sub][kc0], &smem_k[0 * 16 + k_sub][kc1]);
+        const qwen4::amd_wmma::F16x16 k_a1 = qwen4::amd_wmma::load_f16(
+            &smem_k[1 * 16 + k_sub][kc0], &smem_k[1 * 16 + k_sub][kc1]);
+        if ((mask & 0x000Fu) != 0u) scores[0] = qwen4::amd_wmma::mma_fused(k_a0, q_b, scores[0]);
+        if ((mask & 0x00F0u) != 0u) scores[1] = qwen4::amd_wmma::mma_fused(k_a1, q_b, scores[1]);
+        __builtin_amdgcn_sched_barrier(0);
+        const qwen4::amd_wmma::F16x16 k_a2 = qwen4::amd_wmma::load_f16(
+            &smem_k[2 * 16 + k_sub][kc0], &smem_k[2 * 16 + k_sub][kc1]);
+        const qwen4::amd_wmma::F16x16 k_a3 = qwen4::amd_wmma::load_f16(
+            &smem_k[3 * 16 + k_sub][kc0], &smem_k[3 * 16 + k_sub][kc1]);
+        if ((mask & 0x0F00u) != 0u) scores[2] = qwen4::amd_wmma::mma_fused(k_a2, q_b, scores[2]);
+        if ((mask & 0xF000u) != 0u) scores[3] = qwen4::amd_wmma::mma_fused(k_a3, q_b, scores[3]);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+}
+
+template <int Chunks>
+__device__ __forceinline__ void mma_vp_quarter64_amd(
+    float acc[16][4],
+    const uint4 (*smem_vt)[8],
+    const qwen4::amd_wmma::F16x16 p_a[Chunks],
+    int d_chunk_off,
+    int lane,
+    uint32_t mask = 0xffffu
+) {
+    static_assert(Chunks == 4);
+    if (!mask) return;
+    const bool all_vis = (mask == 0xffffu);
+    int d_sub = lane & 15;
+    asm volatile("" : "+v"(d_sub));
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int dj = d_chunk_off + j;
+        const int d = j * 16 + d_sub;
+        const int swiz = swiz_vt_col(d);
+        qwen4::amd_wmma::F32x8 c = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (all_vis) {
+            const qwen4::amd_wmma::F16x16 v_b0 = qwen4::amd_wmma::load_f16(
+                &smem_vt[d][0 ^ swiz], &smem_vt[d][1 ^ swiz]);
+            const qwen4::amd_wmma::F16x16 v_b1 = qwen4::amd_wmma::load_f16(
+                &smem_vt[d][2 ^ swiz], &smem_vt[d][3 ^ swiz]);
+            c = qwen4::amd_wmma::mma_fused(p_a[0], v_b0, c);
+            c = qwen4::amd_wmma::mma_fused(p_a[1], v_b1, c);
+            __builtin_amdgcn_sched_barrier(0);
+            const qwen4::amd_wmma::F16x16 v_b2 = qwen4::amd_wmma::load_f16(
+                &smem_vt[d][4 ^ swiz], &smem_vt[d][5 ^ swiz]);
+            const qwen4::amd_wmma::F16x16 v_b3 = qwen4::amd_wmma::load_f16(
+                &smem_vt[d][6 ^ swiz], &smem_vt[d][7 ^ swiz]);
+            c = qwen4::amd_wmma::mma_fused(p_a[2], v_b2, c);
+            c = qwen4::amd_wmma::mma_fused(p_a[3], v_b3, c);
+            __builtin_amdgcn_sched_barrier(0);
+        } else {
+            #pragma unroll
+            for (int n = 0; n < Chunks; ++n) {
+                if (((mask >> (n * 4)) & 0xFu) == 0u) continue;
+                const qwen4::amd_wmma::F16x16 vb = qwen4::amd_wmma::load_f16(
+                    &smem_vt[d][(2 * n) ^ swiz],
+                    &smem_vt[d][(2 * n + 1) ^ swiz]);
+                c = qwen4::amd_wmma::mma_fused(p_a[n], vb, c);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float ci = c[i];
+            asm volatile("" : "+v"(ci));
+            acc[dj][i] = __fadd_rn(acc[dj][i], ci);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    }
+}
+
+__device__ __forceinline__ int amd_q4_r0(int tid) {
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    return (wid << 3) | (((lane >> 2) & 3) << 1) | (lane >> 4);
+}
+
 // Loads Q[8, 256] for one token's 8 GQA heads into XOR-swizzled LDS smem_q[8][32] (uint4).
 // Bank-conflict-free for both writes and wave32 WMMA B-fragment loads (col = lane & 7).
 // When Int4KV=true, applies normalized H32 rotation in FP32 matching the CUDA path bit-for-bit.
@@ -207,6 +455,8 @@ __device__ __forceinline__ void mma_vp_half128_amd(
 
 // Loads BK rows (32 or 64) x 128 fp16 of V into transposed XOR-swizzled smem_vt[128][8] (uint4).
 // Uses the exact same row_slots[BK/8] layout as load_kv_half128.
+// Exchanges adjacent key rows across half-wave lanes (lane ^ 16 via v_permlanex16_b32) to pack
+// FP16 pairs into 32-bit words and emit 4x ds_store_b32 instead of 8x ds_store_b16.
 template <int BK>
 __device__ __forceinline__ void load_v_half128_trans_amd(
     uint4 (*smem_vt)[8],
@@ -217,28 +467,43 @@ __device__ __forceinline__ void load_v_half128_trans_amd(
 ) {
     static_assert(BK == 32 || BK == 64);
     constexpr int Steps = BK / 8;
-    int c = tid & 15;
-    int r_sub = tid >> 4;
-    // Prevent LICM from hoisting 64 swizzled LDS store addresses across the outer KV loop.
+    int c = amd_kv_col(tid);
+    int r_sub = amd_kv_rsub(tid);
+    // Prevent LICM from hoisting swizzled LDS store addresses across the outer KV loop.
     asm volatile("" : "+v"(c), "+v"(r_sub));
-    const int d_base = c * 8;
+    const int r_pair = r_sub >> 1;
+    const int hi = r_sub & 1;
+    const int d0 = c * 8 + hi * 4;
+    const int sw0 = swiz_vt_col(d0 + 0);
+    const int sw1 = swiz_vt_col(d0 + 1);
+    const int sw2 = swiz_vt_col(d0 + 2);
+    const int sw3 = swiz_vt_col(d0 + 3);
+    const uint32_t sel_lo = hi ? 0x01000504u : 0x05040100u;
+    const uint32_t sel_hi = hi ? 0x03020706u : 0x07060302u;
+    uint4 vb[Steps];
     #pragma unroll
     for (int s = 0; s < Steps; ++s) {
         const int32_t slot = row_slots[s];
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        vb[s] = make_uint4(0u, 0u, 0u, 0u);
         if (slot >= 0) {
             const uint4* src = reinterpret_cast<const uint4*>(
                 cache_head_base + static_cast<size_t>(slot) * 256 + d_fp16_off);
-            v = src[c];
+            vb[s] = src[c];
         }
-        uint16_t h[8];
-        __builtin_memcpy(h, &v, sizeof(h));
-        #pragma unroll
-        for (int dd = 0; dd < 8; ++dd) {
-            const int d = d_base + dd;
-            const int swiz_c = s ^ swiz_vt_col(d);
-            reinterpret_cast<uint16_t*>(&smem_vt[d][swiz_c])[r_sub] = h[dd];
-        }
+    }
+    #pragma unroll
+    for (int s = 0; s < Steps; ++s) {
+        const uint4 v = vb[s];
+        const uint32_t send0 = hi ? v.x : v.z;
+        const uint32_t send1 = hi ? v.y : v.w;
+        const uint32_t peer0 = __builtin_amdgcn_permlanex16(send0, send0, 0x76543210u, 0xfedcba98u, false, false);
+        const uint32_t peer1 = __builtin_amdgcn_permlanex16(send1, send1, 0x76543210u, 0xfedcba98u, false, false);
+        const uint32_t my0 = hi ? v.z : v.x;
+        const uint32_t my1 = hi ? v.w : v.y;
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 0][s ^ sw0])[r_pair] = __builtin_amdgcn_perm(peer0, my0, sel_lo);
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 1][s ^ sw1])[r_pair] = __builtin_amdgcn_perm(peer0, my0, sel_hi);
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 2][s ^ sw2])[r_pair] = __builtin_amdgcn_perm(peer1, my1, sel_lo);
+        reinterpret_cast<uint32_t*>(&smem_vt[d0 + 3][s ^ sw3])[r_pair] = __builtin_amdgcn_perm(peer1, my1, sel_hi);
     }
 }
 #endif
@@ -474,7 +739,9 @@ struct OnlineSoftmaxD256Trans {
                 m = fmaxf(m, s);
             }
         }
-        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 16));
+        const uint32_t m_peer_u = __builtin_amdgcn_permlanex16(
+            __float_as_uint(m), __float_as_uint(m), 0x76543210u, 0xfedcba98u, false, false);
+        m = fmaxf(m, __uint_as_float(m_peer_u));
 
         const float center = (m == -INFINITY) ? 0.0f : m;
         // Branchless rescale avoids a 64-VGPR SSA PHI copy of acc across the branch.
@@ -494,6 +761,8 @@ struct OnlineSoftmaxD256Trans {
             acc[j][3] *= f3;
         }
 
+        const uint32_t sel_lo = odd ? 0x01000504u : 0x05040100u;
+        const uint32_t sel_hi = odd ? 0x03020706u : 0x07060302u;
         float sum_local = 0.0f;
         #pragma unroll
         for (int n = 0; n < Chunks; ++n) {
@@ -501,8 +770,8 @@ struct OnlineSoftmaxD256Trans {
             uint32_t my_w[4];
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const float p0 = exp2f(scores[n][2 * k]     - center);
-                const float p1 = exp2f(scores[n][2 * k + 1] - center);
+                const float p0 = amd_exp2f_fast(scores[n][2 * k]     - center);
+                const float p1 = amd_exp2f_fast(scores[n][2 * k + 1] - center);
                 sum_local += p0 + p1;
                 const __half2 h2 = __floats2half2_rn(p0, p1);
                 my_w[k] = pair_bits_f16(h2.x, h2.y);
@@ -510,16 +779,17 @@ struct OnlineSoftmaxD256Trans {
             uint32_t frag_w[8];
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint32_t peer = __shfl_xor_sync(0xffffffff, my_w[k], 16);
-                const uint32_t ev = odd ? peer : my_w[k];
-                const uint32_t od = odd ? my_w[k] : peer;
-                frag_w[2 * k]     = (ev & 0xFFFFu) | (od << 16);
-                frag_w[2 * k + 1] = (ev >> 16) | (od & 0xFFFF0000u);
+                const uint32_t peer = __builtin_amdgcn_permlanex16(
+                    my_w[k], my_w[k], 0x76543210u, 0xfedcba98u, false, false);
+                frag_w[2 * k]     = __builtin_amdgcn_perm(peer, my_w[k], sel_lo);
+                frag_w[2 * k + 1] = __builtin_amdgcn_perm(peer, my_w[k], sel_hi);
             }
             __builtin_memcpy(&p_a[n], frag_w, sizeof(p_a[n]));
             __builtin_amdgcn_sched_barrier(0);
         }
-        sum_local += __shfl_xor_sync(0xffffffff, sum_local, 16);
+        const uint32_t s_peer_u = __builtin_amdgcn_permlanex16(
+            __float_as_uint(sum_local), __float_as_uint(sum_local), 0x76543210u, 0xfedcba98u, false, false);
+        sum_local += __uint_as_float(s_peer_u);
         sums += sum_local;
     }
 
@@ -530,9 +800,85 @@ struct OnlineSoftmaxD256Trans {
         int lane,
         uint32_t pools
     ) {
-        if (pools) {
-            update<Chunks>(scores, p_a, lane, [=](int k) { return (pools >> (k >> 2)) & 1u; }, pools);
+        if (!pools) return;
+        constexpr uint32_t FULL = ~0u >> (32 - Chunks * 4);
+        constexpr float scale_log2e = 0.09016844005556021f;
+        const int odd = lane >> 4;
+        const bool all_vis = (pools == FULL);
+
+        float m = maxima;
+        #pragma unroll
+        for (int n = 0; n < Chunks; ++n) {
+            if (!all_vis && ((pools >> (n * 4)) & 0xFu) == 0u) continue;
+            if (all_vis) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float s = scores[n][i] * scale_log2e;
+                    scores[n][i] = s;
+                    m = fmaxf(m, s);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int k = n * 16 + (i << 1) + odd;
+                    const float s = ((pools >> (k >> 2)) & 1u) ? (scores[n][i] * scale_log2e) : -INFINITY;
+                    scores[n][i] = s;
+                    m = fmaxf(m, s);
+                }
+            }
         }
+        const uint32_t m_peer_u = __builtin_amdgcn_permlanex16(
+            __float_as_uint(m), __float_as_uint(m), 0x76543210u, 0xfedcba98u, false, false);
+        m = fmaxf(m, __uint_as_float(m_peer_u));
+
+        const float center = (m == -INFINITY) ? 0.0f : m;
+        // Single shared branchless rescale avoids 64-VGPR SSA PHI copies of acc.
+        const float factor = (m == maxima) ? 1.0f
+                           : ((maxima == -INFINITY) ? 0.0f : exp2f(maxima - center));
+        maxima = m;
+        sums *= factor;
+        const float f0 = __shfl_sync(0xffffffff, factor, 0 + odd);
+        const float f1 = __shfl_sync(0xffffffff, factor, 2 + odd);
+        const float f2 = __shfl_sync(0xffffffff, factor, 4 + odd);
+        const float f3 = __shfl_sync(0xffffffff, factor, 6 + odd);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            acc[j][0] *= f0;
+            acc[j][1] *= f1;
+            acc[j][2] *= f2;
+            acc[j][3] *= f3;
+        }
+
+        const uint32_t sel_lo = odd ? 0x01000504u : 0x05040100u;
+        const uint32_t sel_hi = odd ? 0x03020706u : 0x07060302u;
+        float sum_local = 0.0f;
+        #pragma unroll
+        for (int n = 0; n < Chunks; ++n) {
+            if (!all_vis && ((pools >> (n * 4)) & 0xFu) == 0u) continue;
+            uint32_t my_w[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float p0 = amd_exp2f_fast(scores[n][2 * k]     - center);
+                const float p1 = amd_exp2f_fast(scores[n][2 * k + 1] - center);
+                sum_local += p0 + p1;
+                const __half2 h2 = __floats2half2_rn(p0, p1);
+                my_w[k] = pair_bits_f16(h2.x, h2.y);
+            }
+            uint32_t frag_w[8];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t peer = __builtin_amdgcn_permlanex16(
+                    my_w[k], my_w[k], 0x76543210u, 0xfedcba98u, false, false);
+                frag_w[2 * k]     = __builtin_amdgcn_perm(peer, my_w[k], sel_lo);
+                frag_w[2 * k + 1] = __builtin_amdgcn_perm(peer, my_w[k], sel_hi);
+            }
+            __builtin_memcpy(&p_a[n], frag_w, sizeof(p_a[n]));
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        const uint32_t s_peer_u = __builtin_amdgcn_permlanex16(
+            __float_as_uint(sum_local), __float_as_uint(sum_local), 0x76543210u, 0xfedcba98u, false, false);
+        sum_local += __uint_as_float(s_peer_u);
+        sums += sum_local;
     }
 
     template <bool Int4KV = false>
@@ -782,13 +1128,29 @@ __device__ __forceinline__ void load_kv_half128(
     static_assert(BK == 32 || BK == 64);
     constexpr int Steps = BK / 8; // 128 threads = 8 rows per step x 16 uint4 cols
 #if defined(__HIP_PLATFORM_AMD__)
-    int c = tid & 15;
-    int r_sub = tid >> 4;
+    int c = amd_kv_col(tid);
+    int r_sub = amd_kv_rsub(tid);
     asm volatile("" : "+v"(c), "+v"(r_sub));
+    uint4 vb[Steps];
+    #pragma unroll
+    for (int s = 0; s < Steps; ++s) {
+        const int32_t slot = row_slots[s];
+        vb[s] = make_uint4(0u, 0u, 0u, 0u);
+        if (slot >= 0) {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                cache_head_base + static_cast<size_t>(slot) * 256 + d_fp16_off);
+            vb[s] = src[c];
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < Steps; ++s) {
+        const int smem_r = s * 8 + r_sub;
+        const int swiz_c = c ^ (smem_r & 7);
+        smem[smem_r][swiz_c] = vb[s];
+    }
 #else
     const int c = tid & 15;
     const int r_sub = tid >> 4;
-#endif
     #pragma unroll
     for (int s = 0; s < Steps; ++s) {
         int smem_r = s * 8 + r_sub;
@@ -802,6 +1164,7 @@ __device__ __forceinline__ void load_kv_half128(
             cp_async_cg_16_zfill(&smem[smem_r][swiz_c], cache_head_base, 0);
         }
     }
+#endif
 }
 
 // Register staging for half-D (128 dims = 4 groups of 32) INT4 KV tiles across 128 threads.
@@ -927,7 +1290,7 @@ __device__ __forceinline__ void dequant_store_int4_half128(
     constexpr int Steps = BK / 32;
 #if defined(__HIP_PLATFORM_AMD__)
     int g = tid & 3;
-    int r0 = tid >> 2;
+    int r0 = amd_q4_r0(tid);
     asm volatile("" : "+v"(g), "+v"(r0));
 #else
     const int g = tid & 3;
@@ -960,6 +1323,8 @@ __device__ __forceinline__ void dequant_store_int4_half128(
 
 #if defined(__HIP_PLATFORM_AMD__)
 // Dequantizes prefetched half-D INT4 V tiles directly into transposed XOR-swizzled smem_vt[128][8].
+// Exchanges adjacent key rows across half-wave lanes (lane ^ 16 via v_permlanex16_b32) to emit
+// bank-conflict-free 32-bit ds_store_b32 writes instead of 16-bit ds_store_b16.
 template <int BK>
 __device__ __forceinline__ void dequant_store_int4_half128_trans_amd(
     uint4 (*smem_vt)[8],
@@ -969,30 +1334,34 @@ __device__ __forceinline__ void dequant_store_int4_half128_trans_amd(
     static_assert(BK == 32 || BK == 64);
     constexpr int Steps = BK / 32;
     int g = tid & 3;
-    int r0 = tid >> 2;
-    // Prevent LICM from hoisting 64 swizzled LDS store addresses across the outer KV loop.
+    int r0 = amd_q4_r0(tid);
+    // Prevent LICM from hoisting swizzled LDS store addresses across the outer KV loop.
     asm volatile("" : "+v"(g), "+v"(r0));
-    const int d_grp = g * 32;
+    const int r_pair = (r0 & 7) >> 1;
+    const int hi = r0 & 1;
+    const int d_grp = g * 32 + hi * 4;
+    const uint32_t sel_lo = hi ? 0x01000504u : 0x05040100u;
+    const uint32_t sel_hi = hi ? 0x03020706u : 0x07060302u;
     #pragma unroll
     for (int s = 0; s < Steps; ++s) {
-        const int smem_r = s * 32 + r0;
-        const int c_u4 = smem_r >> 3;
-        const int k_in_u4 = smem_r & 7;
+        const int c_u4 = (s * 32 + r0) >> 3;
         const uint32_t sc = static_cast<uint32_t>(pref.sc[s]);
         const uint32_t scale2 = (sc << 16) | sc;
         const uint32_t words[4] = {pref.w[s].x, pref.w[s].y, pref.w[s].z, pref.w[s].w};
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const uint4 dq = dequant_u4x8_to_fp16x8(words[q], scale2);
-            uint16_t h[8];
-            __builtin_memcpy(h, &dq, sizeof(h));
+            const uint32_t send0 = hi ? dq.x : dq.z;
+            const uint32_t send1 = hi ? dq.y : dq.w;
+            const uint32_t peer0 = __builtin_amdgcn_permlanex16(send0, send0, 0x76543210u, 0xfedcba98u, false, false);
+            const uint32_t peer1 = __builtin_amdgcn_permlanex16(send1, send1, 0x76543210u, 0xfedcba98u, false, false);
+            const uint32_t my0 = hi ? dq.z : dq.x;
+            const uint32_t my1 = hi ? dq.w : dq.y;
             const int d0 = d_grp + q * 8;
-            #pragma unroll
-            for (int dd = 0; dd < 8; ++dd) {
-                const int d = d0 + dd;
-                const int swiz_c = c_u4 ^ swiz_vt_col(d);
-                reinterpret_cast<uint16_t*>(&smem_vt[d][swiz_c])[k_in_u4] = h[dd];
-            }
+            reinterpret_cast<uint32_t*>(&smem_vt[d0 + 0][c_u4 ^ swiz_vt_col(d0 + 0)])[r_pair] = __builtin_amdgcn_perm(peer0, my0, sel_lo);
+            reinterpret_cast<uint32_t*>(&smem_vt[d0 + 1][c_u4 ^ swiz_vt_col(d0 + 1)])[r_pair] = __builtin_amdgcn_perm(peer0, my0, sel_hi);
+            reinterpret_cast<uint32_t*>(&smem_vt[d0 + 2][c_u4 ^ swiz_vt_col(d0 + 2)])[r_pair] = __builtin_amdgcn_perm(peer1, my1, sel_lo);
+            reinterpret_cast<uint32_t*>(&smem_vt[d0 + 3][c_u4 ^ swiz_vt_col(d0 + 3)])[r_pair] = __builtin_amdgcn_perm(peer1, my1, sel_hi);
         }
     }
 }
@@ -1076,8 +1445,10 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
     struct Smem {
         union {
-            uint4 kv[2][64][16];   // 32 KiB
-            uint4 vt[2][128][8];   // 32 KiB (transposed V alias)
+            uint4 kv[64][16];      // 16 KiB (single-stage for 4 CTAs/WGP on 128 KiB/WGP)
+            uint4 vt[128][8];      // 16 KiB (transposed V alias)
+            uint4 kv64[2][64][8];  // 16 KiB (double-buffered 64 x 64 fp16)
+            uint4 vt64[2][64][8];  // 16 KiB (double-buffered transposed V alias)
             __half out[4][8][256]; // 16 KiB
         };
         uint4 q[4][8][32];         // 16 KiB: per-warp XOR-swizzled Q[8, 256]
@@ -1122,7 +1493,11 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
         const auto* hv_head = Tiered
             ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * eff_st)
             : nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int r0 = amd_q4_r0(tid);
+#else
         const int r0 = tid >> 2;
+#endif
 
         auto compute_slots_q4 = [&](int iter, int32_t slots[2], uint32_t& gpu_mask) {
             const int iter_base = iter * 64;
@@ -1156,7 +1531,11 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
         if (num_iters > 0) {
             compute_slots_q4(0, row_slots, row_gpu_mask);
             auto pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
+#if defined(__HIP_PLATFORM_AMD__)
+            dequant_store_int4_half128<64>(smem.kv, pref, tid);
+#else
             dequant_store_int4_half128<64>(smem.kv[0], pref, tid);
+#endif
             __syncthreads();
         }
 
@@ -1169,27 +1548,30 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
             qwen4::amd_wmma::F32x8 scores[4] = {};
             if (warp_active) {
-                mma_kq_half128_amd<4>(scores, smem.kv[0], smem.q[wid], 0, 0, lane);
+                mma_kq_half128_amd<4>(scores, smem.kv, smem.q[wid], 0, 0, lane);
             }
-            dequant_store_int4_half128<64>(smem.kv[1], pref, tid);
+            __syncthreads();
+            dequant_store_int4_half128<64>(smem.kv, pref, tid);
             __syncthreads();
 
             pref = prefetch_int4_half128<64, Tiered>(v_head, row_slots, 0, tid, hv_head, row_gpu_mask);
             qwen4::amd_wmma::F16x16 p_b[4];
             if (warp_active) {
-                mma_kq_half128_amd<4>(scores, smem.kv[1], smem.q[wid], 0, 8, lane);
+                mma_kq_half128_amd<4>(scores, smem.kv, smem.q[wid], 0, 8, lane);
                 state.template update<4>(scores, p_b, lane, [&](int k) {
                     return unmasked || (iter_base + k < my_attend_len);
                 });
             }
-            dequant_store_int4_half128_trans_amd<64>(smem.vt[0], pref, tid);
+            __syncthreads();
+            dequant_store_int4_half128_trans_amd<64>(smem.vt, pref, tid);
             __syncthreads();
 
             pref = prefetch_int4_half128<64, Tiered>(v_head, row_slots, 1, tid, hv_head, row_gpu_mask);
             if (warp_active) {
-                mma_vp_half128_amd<4>(state.acc, smem.vt[0], p_b, 0, 0, lane);
+                mma_vp_half128_amd<4>(state.acc, smem.vt, p_b, 0, 0, lane);
             }
-            dequant_store_int4_half128_trans_amd<64>(smem.vt[1], pref, tid);
+            __syncthreads();
+            dequant_store_int4_half128_trans_amd<64>(smem.vt, pref, tid);
             __syncthreads();
 
             if (iter + 1 < num_iters) {
@@ -1197,7 +1579,12 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
                 pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             }
             if (warp_active) {
-                mma_vp_half128_amd<4>(state.acc, smem.vt[1], p_b, 0, 8, lane);
+                mma_vp_half128_amd<4>(state.acc, smem.vt, p_b, 0, 8, lane);
+            }
+            if (iter + 1 < num_iters) {
+                __syncthreads();
+                dequant_store_int4_half128<64>(smem.kv, pref, tid);
+                __syncthreads();
             }
 #else
             float scores[4][4] = {};
@@ -1248,19 +1635,106 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
                     mma_vp_half128(state.acc, smem.kv[1], n * 16, p_b[n], 8, lane);
                 }
             }
-#endif
             if (iter + 1 < num_iters) {
                 dequant_store_int4_half128<64>(smem.kv[0], pref, tid);
                 __syncthreads();
             }
+#endif
         }
     } else {
         const __half* k_head = static_cast<const __half*>(k_cache_raw) +
             static_cast<size_t>(kv_head) * block_size * 256;
         const __half* v_head = static_cast<const __half*>(v_cache_raw) +
             static_cast<size_t>(kv_head) * block_size * 256;
-        const int r_sub = tid >> 4;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int r_sub = amd_kv64_rsub(tid);
+        auto compute_slots4 = [&](int iter, int32_t slots[4]) {
+            const int iter_base = iter * 64;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                int kv_pos = iter_base + s * 16 + r_sub;
+                if (kv_pos < limit) {
+                    int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
+                    int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+                    slots[s] = phys_blk * block_stride_slots + blk_off;
+                } else {
+                    slots[s] = -1;
+                }
+            }
+        };
 
+        int32_t row_slots[4];
+        bool full_tile = (64 <= limit);
+        if (num_iters > 0) {
+            compute_slots4(0, row_slots);
+            auto pref0 = prefetch_kv_quarter64_amd(k_head, row_slots, 0, tid, full_tile);
+            store_k_quarter64_amd(smem.kv64[0], pref0, tid);
+            __syncthreads();
+        }
+
+        for (int iter = 0; iter < num_iters; ++iter) {
+            const int iter_base = iter * 64;
+            const bool unmasked = (iter < full_iters);
+            const bool warp_active = my_dense && (iter_base < my_attend_len);
+            const uint32_t vm = __builtin_amdgcn_readfirstlane(warp_active ? 0xffffu : 0u);
+
+            qwen4::amd_wmma::F32x8 scores[4] = {};
+            auto pref = prefetch_kv_quarter64_amd(k_head, row_slots, 64, tid, full_tile);
+            mma_kq_quarter64_amd<4>(scores, smem.kv64[0], smem.q[wid], 0, lane, vm);
+            store_k_quarter64_amd(smem.kv64[1], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_kv_quarter64_amd(k_head, row_slots, 128, tid, full_tile);
+            mma_kq_quarter64_amd<4>(scores, smem.kv64[1], smem.q[wid], 4, lane, vm);
+            store_k_quarter64_amd(smem.kv64[0], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_kv_quarter64_amd(k_head, row_slots, 192, tid, full_tile);
+            mma_kq_quarter64_amd<4>(scores, smem.kv64[0], smem.q[wid], 8, lane, vm);
+            store_k_quarter64_amd(smem.kv64[1], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_kv_quarter64_amd(v_head, row_slots, 0, tid, full_tile);
+            qwen4::amd_wmma::F16x16 p_b[4];
+            if (warp_active) {
+                mma_kq_quarter64_amd<4>(scores, smem.kv64[1], smem.q[wid], 12, lane, 0xffffu);
+                state.template update<4>(scores, p_b, lane, [&](int k) {
+                    return unmasked || (iter_base + k < my_attend_len);
+                });
+            }
+            store_v_quarter64_trans_amd(smem.vt64[0], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_kv_quarter64_amd(v_head, row_slots, 64, tid, full_tile);
+            mma_vp_quarter64_amd<4>(state.acc, smem.vt64[0], p_b, 0, lane, vm);
+            store_v_quarter64_trans_amd(smem.vt64[1], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_kv_quarter64_amd(v_head, row_slots, 128, tid, full_tile);
+            mma_vp_quarter64_amd<4>(state.acc, smem.vt64[1], p_b, 4, lane, vm);
+            store_v_quarter64_trans_amd(smem.vt64[0], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_kv_quarter64_amd(v_head, row_slots, 192, tid, full_tile);
+            if (iter + 1 < num_iters) {
+                full_tile = ((iter + 2) * 64 <= limit);
+                compute_slots4(iter + 1, row_slots);
+            }
+            mma_vp_quarter64_amd<4>(state.acc, smem.vt64[0], p_b, 8, lane, vm);
+            store_v_quarter64_trans_amd(smem.vt64[1], pref, tid);
+            __syncthreads();
+
+            if (iter + 1 < num_iters) {
+                pref = prefetch_kv_quarter64_amd(k_head, row_slots, 0, tid, full_tile);
+            }
+            mma_vp_quarter64_amd<4>(state.acc, smem.vt64[1], p_b, 12, lane, vm);
+            if (iter + 1 < num_iters) {
+                store_k_quarter64_amd(smem.kv64[0], pref, tid);
+                __syncthreads();
+            }
+        }
+#else
+        const int r_sub = tid >> 4;
         auto compute_slots = [&](int iter, int32_t slots[8]) {
             const int iter_base = iter * 64;
             #pragma unroll
@@ -1293,43 +1767,6 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
             cp_async_wait<1>();
             __syncthreads();
 
-#if defined(__HIP_PLATFORM_AMD__)
-            qwen4::amd_wmma::F32x8 scores[4] = {};
-            if (warp_active) {
-                mma_kq_half128_amd<4>(scores, smem.kv[0], smem.q[wid], 0, 0, lane);
-            }
-
-            __syncthreads();
-
-            load_v_half128_trans_amd<64>(smem.vt[0], v_head, row_slots, 0, tid);
-
-            qwen4::amd_wmma::F16x16 p_b[4];
-            if (warp_active) {
-                mma_kq_half128_amd<4>(scores, smem.kv[1], smem.q[wid], 0, 8, lane);
-                state.template update<4>(scores, p_b, lane, [&](int k) {
-                    return unmasked || (iter_base + k < my_attend_len);
-                });
-            }
-
-            __syncthreads();
-
-            load_v_half128_trans_amd<64>(smem.vt[1], v_head, row_slots, 128, tid);
-
-            if (warp_active) {
-                mma_vp_half128_amd<4>(state.acc, smem.vt[0], p_b, 0, 0, lane);
-            }
-
-            __syncthreads();
-
-            if (iter + 1 < num_iters) {
-                compute_slots(iter + 1, row_slots);
-                load_kv_half128<64>(smem.kv[0], k_head, row_slots, 0, tid);
-            }
-
-            if (warp_active) {
-                mma_vp_half128_amd<4>(state.acc, smem.vt[1], p_b, 0, 8, lane);
-            }
-#else
             float scores[4][4] = {};
             if (warp_active) {
                 #pragma unroll
@@ -1387,10 +1824,10 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
                     mma_vp_half128(state.acc, smem.kv[1], n * 16, p_b[n], 8, lane);
                 }
             }
-#endif
 
             if (iter + 1 < num_iters) __syncthreads();
         }
+#endif
     }
 
     __syncthreads();
@@ -1569,19 +2006,28 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
     constexpr int BK = 64;
     constexpr int POOLS_PER_ITER = 16;
     constexpr int CHUNKS = 4;
-    constexpr int WIN_WORDS = 8192; // 32 KiB: 65536 pools x 4 bits (single window up to 256K)
+    constexpr int WIN_WORDS = 8192; // 65536 pools (256K-token logical window)
     constexpr int WIN_POOLS = WIN_WORDS * 8;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Two-pass 16 KiB bitmap keeps identical 65536-pool logical windows and online softmax
+    // reduction order while cutting LDS to 41,040 B (3 CTAs/WGP). Single-pass for <=128K.
+    constexpr int BMAP_WORDS = 4096;
+    constexpr int BMAP_POOLS = BMAP_WORDS * 8;
+#endif
 
-    // Process longer tiles first. Interleave both KV heads for L2 reuse up to
-    // ~64 MiB (FP16) or ~72 MiB (INT4), then visit one KV head at a time.
-    constexpr uint32_t max_interleaved = Int4KV ? 131072 : 32768;
+    // Process longer tiles first. On CUDA (large L2), interleave both KV heads up to
+    // ~64 MiB (FP16) or ~72 MiB (INT4). On ROCm (4 MiB L2 + 32 MiB MALL), visit one
+    // KV head contiguously so all active WGPs share a single KV head's working set in L2.
     uint32_t tile_idx = gridDim.x - 1 - blockIdx.x;
     int grp = blockIdx.y;
+#if !defined(__HIP_PLATFORM_AMD__)
+    constexpr uint32_t max_interleaved = Int4KV ? 131072 : 32768;
     if (num_seqs == 1 && gridDim.y == 2 && context_lens[0] <= max_interleaved) {
         const uint32_t block = blockIdx.y * gridDim.x + blockIdx.x;
         grp = block & 1;
         tile_idx = gridDim.x - 1 - (block >> 1);
     }
+#endif
 
     int seq, base, end;
     if (!query_tile_tokens<4>(query_starts, num_seqs, tile_idx, seq, base, end)) return;
@@ -1615,11 +2061,17 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
 
     struct Shared {
         union {
+#if defined(__HIP_PLATFORM_AMD__)
+            uint4 bitmap_v4[BMAP_WORDS / 4]; // 16 KiB: 32768 pools x 4 bits per sub-pass
+            uint32_t bitmap[BMAP_WORDS];
+            uint4 kv[BK][16];                // 16 KiB: single-stage 64 x 128 fp16 (3 CTAs/WGP)
+            uint4 vt[128][8];                // 16 KiB: transposed V alias
+            uint4 kv64[2][BK][8];            // 16 KiB: double-buffered 64 x 64 fp16
+            uint4 vt64[2][64][8];            // 16 KiB: double-buffered transposed V alias
+#else
             uint4 bitmap_v4[WIN_WORDS / 4]; // 32 KiB: 65536 pools x 4 bits
             uint32_t bitmap[WIN_WORDS];
             uint4 kv[2][BK][16];            // 32 KiB: double-buffered 64 x 128 fp16
-#if defined(__HIP_PLATFORM_AMD__)
-            uint4 vt[2][128][8];            // 32 KiB: transposed V alias
 #endif
             __half out[4][8][256];          // 16 KiB: output transpose staging
             struct {
@@ -1654,6 +2106,83 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
 
     for (int w_base = 0; w_base < max_nb_q; w_base += WIN_POOLS) {
         const int w_len = min(WIN_POOLS, max_nb_q - w_base);
+#if defined(__HIP_PLATFORM_AMD__)
+        int u_total = 0;
+        for (int sub_off = 0; sub_off < w_len; sub_off += BMAP_POOLS) {
+            const int sub_base = w_base + sub_off;
+            const int sub_len = min(BMAP_POOLS, w_len - sub_off);
+            const int n_v4 = (sub_len + 31) >> 5;
+
+            for (int i = tid; i < n_v4; i += 128) smem.work.bitmap_v4[i] = make_uint4(0u, 0u, 0u, 0u);
+            __syncthreads();
+
+            if (my_n_sel > 0) {
+                const int32_t* my_sb = sel_blocks + static_cast<size_t>(my_tok) * block_topk;
+                const uint32_t bit = 1u << wid;
+                for (int i = lane; i < my_n_sel; i += 32) {
+                    int rel = my_sb[i] - sub_base;
+                    if (static_cast<unsigned>(rel) < static_cast<unsigned>(sub_len)) {
+                        atomicOr(&smem.work.bitmap[rel >> 3], bit << ((rel & 7) * 4));
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int vpt = (n_v4 + 127) >> 7;
+            const int v_start = tid * vpt;
+            const int v_end = min(n_v4, v_start + vpt);
+            auto pop_nib = [](uint32_t w) -> int {
+                return __popc((w | (w >> 1) | (w >> 2) | (w >> 3)) & 0x11111111u);
+            };
+            int my_cnt = 0;
+            for (int vi = v_start; vi < v_end; ++vi) {
+                uint4 v = smem.work.bitmap_v4[vi];
+                if (v.x | v.y | v.z | v.w) {
+                    my_cnt += pop_nib(v.x) + pop_nib(v.y) + pop_nib(v.z) + pop_nib(v.w);
+                }
+            }
+            int pref = my_cnt;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int up = __shfl_up_sync(0xffffffff, pref, off);
+                if (lane >= off) pref += up;
+            }
+            if (lane == 31) smem.warp_cnt[wid] = pref;
+            __syncthreads();
+            int w_off = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (w < wid) w_off += smem.warp_cnt[w];
+            }
+            int sub_total = smem.warp_cnt[0] + smem.warp_cnt[1] + smem.warp_cnt[2] + smem.warp_cnt[3];
+            int my_dst = u_total + w_off + (pref - my_cnt);
+
+            if (my_cnt > 0) {
+                auto emit_word = [&](uint32_t word, int base_rel) {
+                    if (!word) return;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        uint32_t m = (word >> (k * 4)) & 0xFu;
+                        if (m && my_dst < 2048) {
+                            smem.union_list[my_dst++] = (static_cast<uint32_t>(sub_off + base_rel + k) << 4) | m;
+                        }
+                    }
+                };
+                for (int vi = v_start; vi < v_end; ++vi) {
+                    uint4 v = smem.work.bitmap_v4[vi];
+                    if (v.x | v.y | v.z | v.w) {
+                        int rel0 = vi * 32;
+                        emit_word(v.x, rel0);
+                        emit_word(v.y, rel0 + 8);
+                        emit_word(v.z, rel0 + 16);
+                        emit_word(v.w, rel0 + 24);
+                    }
+                }
+            }
+            u_total = min(2048, u_total + sub_total);
+            __syncthreads();
+        }
+#else
         const int n_v4 = (w_len + 31) >> 5;
 
         for (int i = tid; i < n_v4; i += 128) smem.work.bitmap_v4[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -1725,6 +2254,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             }
         }
         __syncthreads();
+#endif
         if (u_total == 0) continue;
 
         repack_sparse_union_bk64(
@@ -1737,7 +2267,11 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             int p_idx = iter * POOLS_PER_ITER + lane;
             bool vis = (lane < POOLS_PER_ITER) && (p_idx < u_total) &&
                        (((smem.union_list[p_idx] >> wid) & 1u) != 0u);
-            return (my_sparse && my_n_sel > 0) ? __ballot_sync(0xffffffff, vis) : 0u;
+            uint32_t m = (my_sparse && my_n_sel > 0) ? __ballot_sync(0xffffffff, vis) : 0u;
+#if defined(__HIP_PLATFORM_AMD__)
+            m = __builtin_amdgcn_readfirstlane(m);
+#endif
+            return m;
         };
 
         if constexpr (Int4KV) {
@@ -1759,10 +2293,18 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 : nullptr;
             int32_t row_slots[2];
             uint32_t row_gpu_mask = ~0u;
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r0 = amd_q4_r0(tid);
+            sparse_union_slots<2, Tiered, SubPerBlock>(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
+                                                       r0, block_size, slot_stride, virt_to_gpu, &row_gpu_mask, slot_tokens);
+            auto pref0 = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
+            dequant_store_int4_half128<BK>(smem.work.kv, pref0, tid);
+#else
             sparse_union_slots<2, Tiered, SubPerBlock>(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
                                                        tid >> 2, block_size, slot_stride, virt_to_gpu, &row_gpu_mask, slot_tokens);
             auto pref0 = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             dequant_store_int4_half128<BK>(smem.work.kv[0], pref0, tid);
+#endif
             __syncthreads();
 
             for (int iter = 0; iter < num_iters; ++iter) {
@@ -1771,28 +2313,36 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 auto pref = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 1, tid, hk_head, row_gpu_mask);
 #if defined(__HIP_PLATFORM_AMD__)
                 qwen4::amd_wmma::F32x8 scores[CHUNKS] = {};
-                mma_kq_half128_amd<CHUNKS>(scores, smem.work.kv[0], smem.q[wid], 0, 0, lane, vm);
-                dequant_store_int4_half128<BK>(smem.work.kv[1], pref, tid);
+                mma_kq_half128_amd<CHUNKS>(scores, smem.work.kv, smem.q[wid], 0, 0, lane, vm);
+                __syncthreads();
+                dequant_store_int4_half128<BK>(smem.work.kv, pref, tid);
                 __syncthreads();
 
                 pref = prefetch_int4_half128<BK, Tiered>(v_head, row_slots, 0, tid, hv_head, row_gpu_mask);
                 qwen4::amd_wmma::F16x16 p_b[CHUNKS];
-                mma_kq_half128_amd<CHUNKS>(scores, smem.work.kv[1], smem.q[wid], 0, 8, lane, vm);
+                mma_kq_half128_amd<CHUNKS>(scores, smem.work.kv, smem.q[wid], 0, 8, lane, vm);
                 state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
-                dequant_store_int4_half128_trans_amd<BK>(smem.work.vt[0], pref, tid);
+                __syncthreads();
+                dequant_store_int4_half128_trans_amd<BK>(smem.work.vt, pref, tid);
                 __syncthreads();
 
                 pref = prefetch_int4_half128<BK, Tiered>(v_head, row_slots, 1, tid, hv_head, row_gpu_mask);
-                mma_vp_half128_amd<CHUNKS>(state.acc, smem.work.vt[0], p_b, 0, 0, lane, vm);
-                dequant_store_int4_half128_trans_amd<BK>(smem.work.vt[1], pref, tid);
+                mma_vp_half128_amd<CHUNKS>(state.acc, smem.work.vt, p_b, 0, 0, lane, vm);
+                __syncthreads();
+                dequant_store_int4_half128_trans_amd<BK>(smem.work.vt, pref, tid);
                 __syncthreads();
 
                 if (iter + 1 < num_iters) {
                     sparse_union_slots<2, Tiered, SubPerBlock>(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
-                                                               tid >> 2, block_size, slot_stride, virt_to_gpu, &row_gpu_mask, slot_tokens);
+                                                               r0, block_size, slot_stride, virt_to_gpu, &row_gpu_mask, slot_tokens);
                     pref = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
                 }
-                mma_vp_half128_amd<CHUNKS>(state.acc, smem.work.vt[1], p_b, 0, 8, lane, vm);
+                mma_vp_half128_amd<CHUNKS>(state.acc, smem.work.vt, p_b, 0, 8, lane, vm);
+                if (iter + 1 < num_iters) {
+                    __syncthreads();
+                    dequant_store_int4_half128<BK>(smem.work.kv, pref, tid);
+                    __syncthreads();
+                }
 #else
                 float scores[CHUNKS][4] = {};
                 mma_sparse_bk64<false>(scores, smem.work.kv[0], q, 0, lane, vm);
@@ -1817,17 +2367,83 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                     pref = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
                 }
                 mma_sparse_bk64<true>(state.acc, smem.work.kv[1], p_b, 8, lane, vm);
-#endif
                 if (iter + 1 < num_iters) {
                     dequant_store_int4_half128<BK>(smem.work.kv[0], pref, tid);
                     __syncthreads();
                 }
+#endif
             }
         } else {
             const __half* k_head = static_cast<const __half*>(k_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size * 256;
             const __half* v_head = static_cast<const __half*>(v_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size * 256;
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r_sub = amd_kv64_rsub(tid);
+            int32_t row_slots[4];
+            bool full_tile = (POOLS_PER_ITER <= u_total);
+            sparse_union_slots_amd4(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
+                                    r_sub, block_size, block_stride_slots);
+            auto pref0 = prefetch_kv_quarter64_amd(k_head, row_slots, 0, tid, full_tile);
+            store_k_quarter64_amd(smem.work.kv64[0], pref0, tid);
+            __syncthreads();
+
+            for (int iter = 0; iter < num_iters; ++iter) {
+                const uint32_t vm = warp_vis_mask(iter);
+
+                qwen4::amd_wmma::F32x8 scores[CHUNKS] = {};
+                auto pref = prefetch_kv_quarter64_amd(k_head, row_slots, 64, tid, full_tile);
+                mma_kq_quarter64_amd<CHUNKS>(scores, smem.work.kv64[0], smem.q[wid], 0, lane, vm);
+                store_k_quarter64_amd(smem.work.kv64[1], pref, tid);
+                __syncthreads();
+
+                pref = prefetch_kv_quarter64_amd(k_head, row_slots, 128, tid, full_tile);
+                mma_kq_quarter64_amd<CHUNKS>(scores, smem.work.kv64[1], smem.q[wid], 4, lane, vm);
+                store_k_quarter64_amd(smem.work.kv64[0], pref, tid);
+                __syncthreads();
+
+                pref = prefetch_kv_quarter64_amd(k_head, row_slots, 192, tid, full_tile);
+                mma_kq_quarter64_amd<CHUNKS>(scores, smem.work.kv64[0], smem.q[wid], 8, lane, vm);
+                store_k_quarter64_amd(smem.work.kv64[1], pref, tid);
+                __syncthreads();
+
+                pref = prefetch_kv_quarter64_amd(v_head, row_slots, 0, tid, full_tile);
+                qwen4::amd_wmma::F16x16 p_b[CHUNKS];
+                mma_kq_quarter64_amd<CHUNKS>(scores, smem.work.kv64[1], smem.q[wid], 12, lane, vm);
+                state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
+                store_v_quarter64_trans_amd(smem.work.vt64[0], pref, tid);
+                __syncthreads();
+
+                pref = prefetch_kv_quarter64_amd(v_head, row_slots, 64, tid, full_tile);
+                mma_vp_quarter64_amd<CHUNKS>(state.acc, smem.work.vt64[0], p_b, 0, lane, vm);
+                store_v_quarter64_trans_amd(smem.work.vt64[1], pref, tid);
+                __syncthreads();
+
+                pref = prefetch_kv_quarter64_amd(v_head, row_slots, 128, tid, full_tile);
+                mma_vp_quarter64_amd<CHUNKS>(state.acc, smem.work.vt64[1], p_b, 4, lane, vm);
+                store_v_quarter64_trans_amd(smem.work.vt64[0], pref, tid);
+                __syncthreads();
+
+                pref = prefetch_kv_quarter64_amd(v_head, row_slots, 192, tid, full_tile);
+                if (iter + 1 < num_iters) {
+                    full_tile = ((iter + 2) * POOLS_PER_ITER <= u_total);
+                    sparse_union_slots_amd4(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
+                                            r_sub, block_size, block_stride_slots);
+                }
+                mma_vp_quarter64_amd<CHUNKS>(state.acc, smem.work.vt64[0], p_b, 8, lane, vm);
+                store_v_quarter64_trans_amd(smem.work.vt64[1], pref, tid);
+                __syncthreads();
+
+                if (iter + 1 < num_iters) {
+                    pref = prefetch_kv_quarter64_amd(k_head, row_slots, 0, tid, full_tile);
+                }
+                mma_vp_quarter64_amd<CHUNKS>(state.acc, smem.work.vt64[1], p_b, 12, lane, vm);
+                if (iter + 1 < num_iters) {
+                    store_k_quarter64_amd(smem.work.kv64[0], pref, tid);
+                    __syncthreads();
+                }
+            }
+#else
             const int r_sub = tid >> 4;
             int32_t row_slots[8];
             sparse_union_slots(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
@@ -1843,34 +2459,6 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 cp_async_wait<1>();
                 __syncthreads();
 
-#if defined(__HIP_PLATFORM_AMD__)
-                qwen4::amd_wmma::F32x8 scores[CHUNKS] = {};
-                mma_kq_half128_amd<CHUNKS>(scores, smem.work.kv[0], smem.q[wid], 0, 0, lane, vm);
-
-                __syncthreads();
-
-                load_v_half128_trans_amd<BK>(smem.work.vt[0], v_head, row_slots, 0, tid);
-
-                qwen4::amd_wmma::F16x16 p_b[CHUNKS];
-                mma_kq_half128_amd<CHUNKS>(scores, smem.work.kv[1], smem.q[wid], 0, 8, lane, vm);
-                state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
-
-                __syncthreads();
-
-                load_v_half128_trans_amd<BK>(smem.work.vt[1], v_head, row_slots, 128, tid);
-
-                mma_vp_half128_amd<CHUNKS>(state.acc, smem.work.vt[0], p_b, 0, 0, lane, vm);
-
-                __syncthreads();
-
-                if (iter + 1 < num_iters) {
-                    sparse_union_slots(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
-                                       r_sub, block_size, block_stride_slots);
-                    load_kv_half128<BK>(smem.work.kv[0], k_head, row_slots, 0, tid);
-                }
-
-                mma_vp_half128_amd<CHUNKS>(state.acc, smem.work.vt[1], p_b, 0, 8, lane, vm);
-#else
                 float scores[CHUNKS][4] = {};
                 mma_sparse_bk64<false>(scores, smem.work.kv[0], q, 0, lane, vm);
 
@@ -1903,10 +2491,10 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 }
 
                 mma_sparse_bk64<true>(state.acc, smem.work.kv[1], p_b, 8, lane, vm);
-#endif
 
                 if (iter + 1 < num_iters) __syncthreads();
             }
+#endif
         }
         __syncthreads();
     }
@@ -1937,7 +2525,11 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             const auto* hv_head = Tiered
                 ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * eff_st)
                 : nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r0 = amd_q4_r0(tid);
+#else
             const int r0 = tid >> 2;
+#endif
             int32_t row_slots[1];
             uint32_t tail_gpu_mask = 0u;
             if (r0 < tail_span) {
@@ -1960,36 +2552,43 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             }
 
             auto pref = prefetch_int4_half128<32, Tiered>(k_head, row_slots, 0, tid, hk_head, tail_gpu_mask);
-            dequant_store_int4_half128<32>(smem.work.kv[0], pref, tid);
+#if defined(__HIP_PLATFORM_AMD__)
+            dequant_store_int4_half128<32>(smem.work.kv, pref, tid);
             __syncthreads();
 
             pref = prefetch_int4_half128<32, Tiered>(k_head, row_slots, 1, tid, hk_head, tail_gpu_mask);
-#if defined(__HIP_PLATFORM_AMD__)
             qwen4::amd_wmma::F32x8 scores[1] = {};
-            if (my_has_tail) mma_kq_half128_amd<1>(scores, smem.work.kv[0], smem.q[wid], 0, 0, lane, 0xfu);
-            dequant_store_int4_half128<32>(smem.work.kv[1], pref, tid);
+            if (my_has_tail) mma_kq_half128_amd<1>(scores, smem.work.kv, smem.q[wid], 0, 0, lane, 0xfu);
+            __syncthreads();
+            dequant_store_int4_half128<32>(smem.work.kv, pref, tid);
             __syncthreads();
 
             pref = prefetch_int4_half128<32, Tiered>(v_head, row_slots, 0, tid, hv_head, tail_gpu_mask);
             qwen4::amd_wmma::F16x16 p_b[1];
             if (my_has_tail) {
-                mma_kq_half128_amd<1>(scores, smem.work.kv[1], smem.q[wid], 0, 8, lane, 0xfu);
+                mma_kq_half128_amd<1>(scores, smem.work.kv, smem.q[wid], 0, 8, lane, 0xfu);
                 state.template update<1>(scores, p_b, lane, [&](int k) {
                     int kv_pos = tail_base + k;
                     return kv_pos >= my_tail_start && kv_pos < my_attend_len;
                 });
             }
-            dequant_store_int4_half128_trans_amd<32>(smem.work.vt[0], pref, tid);
+            __syncthreads();
+            dequant_store_int4_half128_trans_amd<32>(smem.work.vt, pref, tid);
             __syncthreads();
 
             pref = prefetch_int4_half128<32, Tiered>(v_head, row_slots, 1, tid, hv_head, tail_gpu_mask);
-            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt[0], p_b, 0, 0, lane, 0xfu);
-            dequant_store_int4_half128_trans_amd<32>(smem.work.vt[1], pref, tid);
+            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt, p_b, 0, 0, lane, 0xfu);
+            __syncthreads();
+            dequant_store_int4_half128_trans_amd<32>(smem.work.vt, pref, tid);
             __syncthreads();
 
-            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt[1], p_b, 0, 8, lane, 0xfu);
+            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt, p_b, 0, 8, lane, 0xfu);
             __syncthreads();
 #else
+            dequant_store_int4_half128<32>(smem.work.kv[0], pref, tid);
+            __syncthreads();
+
+            pref = prefetch_int4_half128<32, Tiered>(k_head, row_slots, 1, tid, hk_head, tail_gpu_mask);
             float scores[1][4] = {};
             if (my_has_tail) mma_kq_half128(scores[0], smem.work.kv[0], 0, q, 0, lane);
             dequant_store_int4_half128<32>(smem.work.kv[1], pref, tid);
@@ -2020,7 +2619,11 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 static_cast<size_t>(kv_head) * block_size * 256;
             const __half* v_head = static_cast<const __half*>(v_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size * 256;
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r_sub = amd_kv_rsub(tid);
+#else
             const int r_sub = tid >> 4;
+#endif
             int32_t row_slots[4];
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
@@ -2035,6 +2638,39 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 }
             }
 
+#if defined(__HIP_PLATFORM_AMD__)
+            load_kv_half128<32>(smem.work.kv, k_head, row_slots, 0, tid);
+            __syncthreads();
+
+            qwen4::amd_wmma::F32x8 scores[1] = {};
+            if (my_has_tail) mma_kq_half128_amd<1>(scores, smem.work.kv, smem.q[wid], 0, 0, lane, 0xfu);
+            __syncthreads();
+
+            load_kv_half128<32>(smem.work.kv, k_head, row_slots, 128, tid);
+            __syncthreads();
+
+            qwen4::amd_wmma::F16x16 p_b[1];
+            if (my_has_tail) {
+                mma_kq_half128_amd<1>(scores, smem.work.kv, smem.q[wid], 0, 8, lane, 0xfu);
+                state.template update<1>(scores, p_b, lane, [&](int k) {
+                    int kv_pos = tail_base + k;
+                    return kv_pos >= my_tail_start && kv_pos < my_attend_len;
+                });
+            }
+            __syncthreads();
+
+            load_v_half128_trans_amd<32>(smem.work.vt, v_head, row_slots, 0, tid);
+            __syncthreads();
+
+            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt, p_b, 0, 0, lane, 0xfu);
+            __syncthreads();
+
+            load_v_half128_trans_amd<32>(smem.work.vt, v_head, row_slots, 128, tid);
+            __syncthreads();
+
+            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt, p_b, 0, 8, lane, 0xfu);
+            __syncthreads();
+#else
             load_kv_half128<32>(smem.work.kv[0], k_head, row_slots, 0, tid);
             cp_async_commit();
             load_kv_half128<32>(smem.work.kv[1], k_head, row_slots, 128, tid);
@@ -2042,31 +2678,6 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             cp_async_wait<1>();
             __syncthreads();
 
-#if defined(__HIP_PLATFORM_AMD__)
-            qwen4::amd_wmma::F32x8 scores[1] = {};
-            if (my_has_tail) mma_kq_half128_amd<1>(scores, smem.work.kv[0], smem.q[wid], 0, 0, lane, 0xfu);
-
-            __syncthreads();
-            load_v_half128_trans_amd<32>(smem.work.vt[0], v_head, row_slots, 0, tid);
-
-            qwen4::amd_wmma::F16x16 p_b[1];
-            if (my_has_tail) {
-                mma_kq_half128_amd<1>(scores, smem.work.kv[1], smem.q[wid], 0, 8, lane, 0xfu);
-                state.template update<1>(scores, p_b, lane, [&](int k) {
-                    int kv_pos = tail_base + k;
-                    return kv_pos >= my_tail_start && kv_pos < my_attend_len;
-                });
-            }
-
-            __syncthreads();
-            load_v_half128_trans_amd<32>(smem.work.vt[1], v_head, row_slots, 128, tid);
-
-            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt[0], p_b, 0, 0, lane, 0xfu);
-
-            __syncthreads();
-            if (my_has_tail) mma_vp_half128_amd<1>(state.acc, smem.work.vt[1], p_b, 0, 8, lane, 0xfu);
-            __syncthreads();
-#else
             float scores[1][4] = {};
             if (my_has_tail) mma_kq_half128(scores[0], smem.work.kv[0], 0, q, 0, lane);
 
@@ -2221,7 +2832,11 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
         const auto* hv_head = Tiered
             ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * eff_st)
             : nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int r0 = amd_q4_r0(tid);
+#else
         const int r0 = tid >> 2;
+#endif
 
         auto compute_slots_q4 = [&](int iter, int32_t slots[2], uint32_t& gpu_mask) {
             const int iter_base = iter * 64;
@@ -2358,7 +2973,11 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             static_cast<size_t>(kv_head) * block_size * 256;
         const __half* v_head = static_cast<const __half*>(v_cache_raw) +
             static_cast<size_t>(kv_head) * block_size * 256;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int r_sub = amd_kv_rsub(tid);
+#else
         const int r_sub = tid >> 4;
+#endif
 
         auto compute_slots = [&](int iter, int32_t slots[8]) {
             const int iter_base = iter * 64;
