@@ -1,24 +1,25 @@
 namespace api
 
-priv fn parse_lora_module_spec(spec: str) -> core.LoraModule fails { core.EngineError } {
+pub fn parse_named_path(spec: str, flag: str) -> (str, str) fails { core.EngineError } {
     let eq = try {
         spec.find("=")?
     } catch {
-        NotFound => fail core.EngineError.InvalidConfig { msg: "invalid --lora-modules entry '$spec' (expected name=dir)" }
+        NotFound => fail core.EngineError.InvalidConfig { msg: "invalid $flag entry '$spec' (expected name=dir)" }
     }
     let name = spec[0u64..eq].clone()
     let path = spec[(eq + 1u64)..spec.len()].clone()
     if name.trim().is_empty() {
-        fail core.EngineError.InvalidConfig { msg: "empty adapter name in --lora-modules entry '$spec'" }
+        fail core.EngineError.InvalidConfig { msg: "empty name in $flag entry '$spec'" }
     }
     if path.trim().is_empty() {
-        fail core.EngineError.InvalidConfig { msg: "empty adapter path in --lora-modules entry '$spec'" }
+        fail core.EngineError.InvalidConfig { msg: "empty path in $flag entry '$spec'" }
     }
-    core.LoraModule { name, path }
+    (name, path)
 }
 
 priv fn push_lora_module(mut modules: Vec<core.LoraModule>, spec: str) fails { core.EngineError } {
-    let parsed = parse_lora_module_spec(spec)?
+    let (name, path) = parse_named_path(spec, "--lora-modules")?
+    let parsed = core.LoraModule { name, path }
     for existing in modules {
         if existing.name == parsed.name {
             fail core.EngineError.InvalidConfig { msg: "duplicate --lora-modules name: ${parsed.name}" }
@@ -63,10 +64,18 @@ pub fn extract_lora_names(
     asr_enabled: bool,
     asr_file_id: str,
     asr_live_id: str,
+    embedding_id: str = "",
 ) -> Vec<str> fails { core.EngineError } {
     core.validate_lora_modules(modules)?
+    if !embedding_id.is_empty() && (embedding_id == base_model_id ||
+        (asr_enabled && (embedding_id == asr_file_id || embedding_id == asr_live_id))) {
+        fail core.EngineError.InvalidConfig { msg: "duplicate served model id '$embedding_id'" }
+    }
     let names: Vec<str> = Vec.with_capacity(modules.len())
     for m in modules {
+        if m.name == embedding_id {
+            fail core.EngineError.InvalidConfig { msg: "duplicate served model id '$embedding_id'" }
+        }
         if m.name == base_model_id {
             fail core.EngineError.InvalidConfig { msg: "LoRA module name '${m.name}' conflicts with base model id '$base_model_id'" }
         }

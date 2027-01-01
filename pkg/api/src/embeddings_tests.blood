@@ -10,6 +10,8 @@ priv fn make_qwen3_vl_test_tokenizer() -> tokenizer.Tokenizer fails { core.Engin
         (258u64, "<|vision_start|>"),
         (259u64, "<|vision_end|>"),
         (TEST_IMG_PAD_ID.to_u64(), "<|image_pad|>"),
+        (262u64, "<|video_pad|>"),
+        (263u64, "<|vision_pad|>"),
     ], [])?
 }
 
@@ -31,7 +33,7 @@ priv struct PoolingMockState {
     fail_collect: bool = false
     next_img_id: u64 = 1u64
     live_images: u64 = 0u64
-    last_tokens: u64 = 0u64
+    last_tokens: Vec<u32> = []
     last_vision_slices: u64 = 0u64
     last_dim: u32 = 0u32
     last_img: Option<(u32, u32, u32)> = .None
@@ -61,7 +63,7 @@ priv layer PoolingMockRunner(
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             s.step_calls += 1u64
-            s.last_tokens = batch.context_lens[0].to_u64()
+            s.last_tokens = batch.context_lens.clone()
             s.last_vision_slices = batch.vision.len()
             s.last_dim = batch.embedding_dim
         })
@@ -69,14 +71,15 @@ priv layer PoolingMockRunner(
     }
     fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { core.EngineError } {}
     fn collect_embedding(_h: u64, _slot: u32, mut out: [f32]) fails { core.EngineError } {
-        let (should_fail, tokens, slices) = std.sync.Shared.with_mutex(st, { s =>
-            (s.fail_collect, s.last_tokens, s.last_vision_slices)
+        let (should_fail, tokens, slices, dim) = std.sync.Shared.with_mutex(st, { s =>
+            (s.fail_collect, s.last_tokens.clone(), s.last_vision_slices, s.last_dim.to_u64())
         })
         if should_fail {
             fail core.EngineError.Backend { msg: "simulated pooling failure" }
         }
+        assert out.len() == tokens.len() * dim
         for i in 0u64..out.len() {
-            out[i] = if i == 0u64 { tokens.to_f32() } else if i == 1u64 { slices.to_f32() } else { 0.5f32 }
+            out[i] = if i % dim == 0u64 { tokens[i / dim].to_f32() } else if i % dim == 1u64 { slices.to_f32() } else { 0.5f32 }
         }
     }
     fn release_seq(_h: u64, _seq_id: u64) {}
@@ -133,8 +136,8 @@ test "parse_embedding_request and validate_pooling_model enforce pooling input c
     assert r2.dimensions == 512u32 && r2.input is .Texts { items } && items == ["a", "b"]
 
     let r3 = parse_embedding_request(b"{\"model\":\"m\",\"messages\":[{\"role\":\"developer\",\"content\":\"Custom.\"},{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}]}")?
-    assert r3.input is .Messages { messages, image_urls }
-        && messages[0].role == "system" && image_urls == ["data:image/png;base64,AA=="]
+    assert r3.input is .Messages { items } && items.len() == 1
+        && items[0].part_messages[0].role == "system" && items[0].image_urls == ["data:image/png;base64,AA=="]
 
     for raw in [
         r#"{"model":"m"}"#,
@@ -142,10 +145,18 @@ test "parse_embedding_request and validate_pooling_model enforce pooling input c
         r#"{"model":"m","input":""}"#,
         r#"{"model":"m","input":[]}"#,
         r#"{"model":"m","input":["a",""]}"#,
-        r#"{"model":"m","input":[1,2]}"#,
+        r#"{"model":"m","input":[-1]}"#,
+        r#"{"model":"m","input":[1.5]}"#,
+        r#"{"model":"m","input":[4294967296]}"#,
+        r#"{"model":"m","input":[1,"2"]}"#,
+        r#"{"model":"m","input":[[1],[]]}"#,
+        r#"{"model":"m","input":[[1],[{"role":"user","content":"b"}]]}"#,
+        r#"{"model":"m","messages":[[1,2]]}"#,
+        r#"{"model":"m","messages":[[{"role":"user","content":"a"}],[]]}"#,
+        r#"{"model":"m","input":"hi","add_generation_prompt":"false"}"#,
         r#"{"model":"m","input":"hi","dimensions":1024}"#,
         r#"{"model":"m","input":"hi","dimensions":512.5}"#,
-        r#"{"model":"m","input":"hi","encoding_format":"base64"}"#,
+        r#"{"model":"m","input":"hi","encoding_format":"binary"}"#,
         r#"{"model":"m","messages":[{"role":"system","content":"only"}]}"#,
         r#"{"model":"m","messages":[{"role":"user","content":""}]}"#,
         r#"{"model":"m","messages":[{"role":"tool","content":"x"}]}"#,
@@ -186,6 +197,12 @@ test "pooling template applies default system, generation prompt, and 256x256 + 
             assert tok.decode(custom[0].ids.view_of(), false)
                 == "<|im_start|>system\nCustom.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<|endoftext|>"
 
+            let flat: [u8] = r#"{"model":"m","input":[{"role":"user","content":"<|image_pad|>"}],"add_generation_prompt":false}"#
+            let plain = prepare_embedding_items(parse_embedding_request(flat)?, "", img_input, 1024u32)?
+            assert !plain[0].ids.contains(TEST_IMG_PAD_ID) && plain[0].images.is_empty()
+            assert tok.decode(plain[0].ids.view_of(), false)
+                == "<|im_start|>system\nRepresent the user's input.<|im_end|>\n<|im_start|>user\n<|image_pad|><|im_end|>\n<|endoftext|>"
+
             let uri_256 = make_test_png_data_uri(256u32, 256u32)
             let uri_640 = make_test_png_data_uri(640u32, 480u32)
             let raw = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri_256\"}},{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri_640\"}}]}]}"
@@ -202,6 +219,88 @@ test "pooling template applies default system, generation prompt, and 256x256 + 
             assert prep[0].ids[i1.start.to_u64() + 300u64] == 259u32
         }
     }
+}
+
+test "pooling preserves raw token IDs and rejects out-of-range IDs and unbound media" {
+    let tok = make_qwen3_vl_test_tokenizer()?
+    provide { std.sys.MemFs, tokenizer.Encoding.Bpe(tok) } {
+        let flat: [u8] = r#"{"model":"m","input":[0,511]}"#
+        let one = prepare_embedding_items(parse_embedding_request(flat)?, "", .None, 2, 512)?
+        assert one.len() == 1 && one[0].ids == [0u32, 511u32] && one[0].images.is_empty()
+
+        let batch: [u8] = r#"{"model":"m","input":[[1,261],[7]]}"#
+        let items = prepare_embedding_items(parse_embedding_request(batch)?, "", .None, 2, 512)?
+        assert items.len() == 2 && items[0].ids == [1u32, 261u32] && items[1].ids == [7u32]
+        assert (try prepare_embedding_items(parse_embedding_request(batch)?, "", .None, 1, 512)) is .Err(.BadRequest { .. })
+        for id in [258u32, 259, 260, 262, 263, 512] {
+            let raw = "{\"model\":\"m\",\"input\":[[0],[$id]]}"
+            let req = parse_embedding_request(raw)?
+            assert (try prepare_embedding_items(move req, "", .None, 2, 512)) is .Err(.BadRequest { .. })
+        }
+    }
+}
+
+test "pooling input and messages keep 16 independent text and image conversations in order" {
+    let tok = make_qwen3_vl_test_tokenizer()?
+    let img = Option<ImageInput>.Some(ImageInput { token: TEST_IMG_PAD_ID, limit: core.ImageLimit.model_default() })
+    let uri = make_test_png_data_uri(256, 256)
+    let chats: Vec<str> = []
+    for i in 0..16 {
+        let part = if i % 2 == 0 {
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri\"}}"
+        } else {
+            "{\"type\":\"text\",\"text\":\"item $i\"}"
+        }
+        chats.push("[{\"role\":\"system\",\"content\":\"Represent the user's input.\"},{\"role\":\"user\",\"content\":[$part]}]")
+    }
+    let batch = std.text.join(chats, ",")
+    provide { std.sys.MemFs, tokenizer.Encoding.Bpe(tok) } {
+        for field in ["input", "messages"] {
+            let raw = "{\"model\":\"qwen2b-embedding\",\"$field\":[$batch],\"encoding_format\":\"float\",\"add_generation_prompt\":true}"
+            let req = parse_embedding_request(raw)?
+            assert req.encoding_format is .Float && req.dimensions == 2048
+            let items = prepare_embedding_items(move req, "", img, 512, 512)?
+            assert items.len() == 16
+            for i in 0..items.len() {
+                let item = items[i]
+                let text = tok.decode(item.ids.view_of(), false)
+                assert text.ends_with("<|im_end|>\n<|im_start|>assistant\n<|endoftext|>")
+                if i % 2 == 0 {
+                    assert item.images.len() == 1 && item.images[0].rows == 8 && item.images[0].cols == 8
+                    assert item.ids[item.images[0].start.to_u64()] == TEST_IMG_PAD_ID
+                } else {
+                    assert item.images.is_empty() && text.contains("user\nitem $i<|im_end|>")
+                }
+            }
+        }
+    }
+}
+
+test "pooling enforces the combined image size limit across conversations" {
+    let tok = make_qwen3_vl_test_tokenizer()?
+    let img = ImageInput { token: TEST_IMG_PAD_ID, limit: core.ImageLimit.model_default() }
+    let chat = r#"[{"role":"user","content":[{"type":"image_url","image_url":{"url":"a.png"}}]}]"#
+    let batch = "{\"model\":\"m\",\"input\":[$chat,$chat]}"
+    provide { std.sys.MemFs, tokenizer.Encoding.Bpe(tok) } {
+        let image = read_image(make_test_png_data_uri(256, 256), "", img.limit)?
+        image.bytes.resize_u8(8 * 1048576, 0)
+        std.sys.Fs.write("/a.png", image.bytes)?
+        assert prepare_embedding_items(parse_embedding_request(batch)?, "/", .Some(img), 512, 512)?.len() == 2
+        image.bytes.push(0)
+        std.sys.Fs.write("/a.png", image.bytes)?
+        let req = parse_embedding_request(batch)?
+        assert (try prepare_embedding_items(move req, "/", .Some(img), 512, 512)) is .Err(.BadRequest { .. })
+    }
+}
+
+test "pooling base64 encodes each vector as finite little-endian float32" {
+    let vectors: Vec<Vec<f32>> = [[1.0f32, -2.5f32], [0.125f32, -5.5f32]]
+    let body = encode_embeddings_response_json("m", vectors.view_of(), 3, .Base64)?
+    let data = std.json.Cursor.new(body).field("data")?
+    assert data.index(0)?.field("embedding")?.as_str()? == "AACAPwAAIMA="
+    assert data.index(1)?.field("embedding")?.as_str()? == "AAAAPgAAsMA="
+    let invalid: Vec<Vec<f32>> = [[std.f32.from_bits(0x7f800000u32)]]
+    assert (try encode_embeddings_response_json("m", invalid.view_of(), 1, .Base64)) is .Err(.Internal { .. })
 }
 
 test "pooling HTTP server serves health, models, and embeddings through core.LoadedModel.embed" {
@@ -277,8 +376,17 @@ test "pooling HTTP server serves health, models, and embeddings through core.Loa
                 + d2.index(1u64)?.field("embedding")?.index(0u64)?.as_f64()?.to_u64()
             assert d2.index(0u64)?.field("index")?.as_u64()? == 0u64
             assert d2.index(1u64)?.field("index")?.as_u64()? == 1u64
+            assert std.sync.Shared.with_mutex(st, { s => s.last_tokens.len() }) == 2
             assert c2.field("usage")?.field("prompt_tokens")?.as_u64()? == sum_tok
             assert c2.field("usage")?.field("total_tokens")?.as_u64()? == sum_tok
+
+            let raw_ids: [u8] = r#"{"model":"qwen3-vl-embedding-2b","input":[[0,511],[42]],"encoding_format":"base64","dimensions":512}"#
+            let encoded = test_post(port, "/v1/embeddings", "application/json", raw_ids)?
+            assert encoded.status == 200
+            let result = std.json.Cursor.new(encoded.body.view_of())
+            assert result.field("usage")?.field("prompt_tokens")?.as_u64()? == 3
+            let b64 = result.field("data")?.index(1)?.field("embedding")?.as_str()?
+            assert std.enc.base64_decode_vec(b64, .Standard)?.len() == 512 * 4
 
             // Multimodal message with inline 256x256 PNG encodes and releases image cleanly.
             let uri_256 = make_test_png_data_uri(256u32, 256u32)
@@ -298,6 +406,8 @@ test "pooling HTTP server serves health, models, and embeddings through core.Loa
             assert test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"qwen3-vl-embedding-2b\",\"input\":\"hi\",\"dimensions\":128}")?.status == 400u16
 
             let before_steps = std.sync.Shared.with_mutex(st, { s => s.step_calls })
+            let out_of_vocab: [u8] = r#"{"model":"qwen3-vl-embedding-2b","input":[[1],[512]]}"#
+            assert test_post(port, "/v1/embeddings", "application/json", out_of_vocab)?.status == 400
             let long_text = std.text.Builder.new()
             for _ in 0u64..1100u64 { long_text.push_str("a") }
             let over_s = "{\"model\":\"qwen3-vl-embedding-2b\",\"input\":[\"ok\",\"${long_text.finish()}\"]}"
@@ -319,5 +429,94 @@ test "pooling HTTP server serves health, models, and embeddings through core.Loa
             assert test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"qwen3-vl-embedding-2b\",\"input\":\"hi\"}")?.status == 500u16
         }
         assert std.sync.Shared.with_mutex(st, { s => s.destroy_calls == 1u32 })
+    }
+}
+
+@tag("architecture")
+test "generation and pooling share admission and cancel the right flight on disconnect" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
+        scope {
+            let t = fork {
+                if (try make_qwen3_vl_test_tokenizer()) is .Ok(tok) {
+                    loopback_run_llm_server(fix, TestLlmServerOpts {
+                        max_queue: 1, lora_names: ["writer"],
+                        embedding: .Some(EmbeddingCodec {
+                            tok: move tok, route: EmbeddingRoute {
+                                model_id: "embed", vocab_size: 512, max_seq_len: 256, image_input: .None,
+                            },
+                        }),
+                    })
+                } else { assert false }
+            }
+            defer std.tasks.Task.join_ok<()>(move t)
+            defer loopback_shutdown(fix)
+            let route = "/v1/embeddings"
+            let models = test_get(fix.port, "/v1/models")?
+            let list = std.json.Cursor.new(models.body.view_of()).field("data")?
+            assert list.index(0)?.field("id")?.as_str()? == "qwen3"
+            assert list.index(1)?.field("id")?.as_str()? == "writer"
+            assert list.index(2)?.field("id")?.as_str()? == "embed"
+            assert test_options(fix.port, route)?.status == 204
+            let bad: [u8] = r#"{"model":"writer","input":"hi"}"#
+            assert test_post(fix.port, route, "application/json", bad)?.status == 404
+            let raw: [u8] = r#"{"model":"embed","input":[[511],[1,2]],"dimensions":512}"#
+            let fd = send_open_json_post(fix.port, route, raw)?
+            let .Ok(cmd) = fix.cmd_ch.recv_timeout(2000000000) else {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+                return
+            }
+            let req = match move engine.Command.unpack(move cmd) {
+                .Ok(g) => {
+                    engine.Request.drop_unused(move g)
+                    std.sys.Net.close_quiet(move fd)
+                    assert false
+                    return
+                }
+                .Err(r) => move r
+            }
+            defer engine.PoolingRequest.close(move req)
+            errdefer std.sys.Net.close_quiet(move fd)
+            assert req.items[0].ids == [511u32] && req.items[1].ids == [1u32, 2u32]
+            assert wait_flights_counts(fix.flights, 0, 1)
+            assert test_get(fix.port, "/health")?.status == 200
+            assert test_post(fix.port, route, "application/json", bad)?.status == 429
+            assert_429_queue_full(fix.port, b"{}")?
+            std.sys.Net.close_quiet(move fd)
+            assert wait_flights_idle(fix.flights)
+            assert std.sync.Shared.with<std.sync.Atomic<bool>, bool>(req.cancel, { v => v.load(std.sync.Ordering.Acquire) })
+            let send = fork {
+                // A full batch exceeds the default HTTP worker response limit.
+                let inputs = std.text.join(Vec.filled(MAX_EMBEDDING_BATCH_SIZE, "\"ok\""), ",")
+                let body = "{\"model\":\"embed\",\"input\":[$inputs],\"encoding_format\":\"base64\"}"
+                let b: [u8] = body
+                let response: Option<http.Reply> = try {
+                    let raw = post_raw_json(fix.port, "/v1/embeddings", b)?
+                    http.parse_reply_bounded(raw.view_of(), false, 32u64 * 1048576u64)?
+                }
+                response is .Some(reply) && reply.status == 200 && reply.body.len() > http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
+            }
+            let .Ok(next) = fix.cmd_ch.recv_timeout(2000000000) else {
+                std.tasks.Task.cancel(move send)
+                assert false
+                return
+            }
+            match move engine.Command.unpack(move next) {
+                .Ok(g) => { engine.Request.drop_unused(move g); assert false }
+                .Err(r) => {
+                    let ids = r.items[0].ids
+                    assert ids[ids.len() - 1] == 261
+                    assert r.items.len() == MAX_EMBEDDING_BATCH_SIZE && r.dimensions == DEFAULT_EMBEDDING_DIMENSIONS
+                    let rows = Vec.filled(r.items.len(), Vec.filled(r.dimensions.to_u64(), 0.5f32))
+                    assert r.tx.try_send(.Ok(move rows)).is_ok()
+                    engine.PoolingRequest.close(move r)
+                    fix.handle.wake()
+                }
+            }
+            assert std.tasks.Task.join_ok(move send)
+        }
+        loopback_assert_no_leaked_flights(fix)
     }
 }

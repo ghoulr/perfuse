@@ -71,7 +71,12 @@ pub fn load_qwen_model(
         }
     }
     let offload_placement = prepare_qwen_options(mut meta, caps, request)?
-    let fitq_plan = match parse_quantization_config(meta.quantization_config)? {
+    let weights = parse_quantization_config(meta.quantization_config)?
+    // A foreign runner's declaration cannot extend this loader's tensor formats.
+    if !meta.lora_modules.is_empty() && !unquantized_qwen3_vl(meta, weights) {
+        fail EngineError.InvalidConfig { msg: "the Qwen loader requires unquantized Qwen3-VL weights for LoRA" }
+    }
+    let fitq_plan = match weights {
         .Fitq(fq) => {
             if meta.qwen4.is_none() {
                 fail EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
@@ -188,11 +193,32 @@ pub fn qwen_speculation(mtp: bool, block_drafts: u32, config: MtpConfig) -> Spec
     }
 }
 
-priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
+priv fn qwen3_vl(meta: ModelMeta) -> bool {
+    meta.vision.is_some() && meta.qwen4.is_none()
+}
+
+priv fn unquantized_qwen3_vl(meta: ModelMeta, weights: QuantizationKind) -> bool {
+    qwen3_vl(meta) && weights is .None
+}
+
+priv fn resolve_qwen_arch_spec(m: ModelMeta) -> ArchSpec fails { EngineError } {
+    let spec = qwen_arch_spec(m)
+    let weights = parse_quantization_config(m.quantization_config)?
+    let dense_vl = unquantized_qwen3_vl(m, weights)
+    spec.supports_lora = dense_vl
+    spec.supports_pooling = dense_vl && m.config.use_fp8 == 0u8 &&
+        m.config.hidden_size == DEFAULT_EMBEDDING_DIMENSIONS
+    if m.qwen4.is_some() && weights is .Exl3 {
+        spec.supports_int8_prefill = true
+        spec.supports_weight_offload = true
+    }
+    spec
+}
+
+priv fn qwen_arch_spec(m: ModelMeta) -> ArchSpec {
     let has_vision = m.vision.is_some()
     let has_hybrid = m.qwen4.is_some()
     let supports_int4_kv = m.config.head_dim == (if has_hybrid { 256u32 } else { 128u32 })
-    let supports_exl3 = has_hybrid && is_exl3
 
     let state_mode = PrefixStateMode.PureKv
     let tail_context_tokens = 0u64
@@ -223,11 +249,117 @@ priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
         tail_context_tokens,
         supports_int4_kv,
         supports_tiered_kv: supports_int4_kv,
-        supports_int8_prefill: supports_exl3,
-        supports_weight_offload: supports_exl3,
         speculative,
         has_aux_weights: has_vision || has_hybrid,
         has_vision,
         chat_protocol: .Some(chat_protocol),
     }
+}
+
+priv fn popcount_u64(v: u64) -> u64 {
+    let x = v
+    let n = 0u64
+    while x != 0u64 {
+        x &= x - 1u64
+        n += 1u64
+    }
+    n
+}
+
+priv const AUTO_OFFLOAD_BASE_RUNTIME_BYTES: u64 = 1536u64 * MIB_BYTES
+priv const AUTO_OFFLOAD_SPEC_RUNTIME_BYTES: u64 = 256u64 * MIB_BYTES
+priv const AUTO_OFFLOAD_VISION_RUNTIME_BYTES: u64 = 1024u64 * MIB_BYTES
+priv const AUTO_OFFLOAD_RECURRENT_SLOTS: u64 = 8u64
+
+/// Exact FP16 byte size of `model.embed_tokens.weight` (`vocab_size * hidden_size * 2`),
+/// matching `qwen4::OffloadPool::init`.
+pub fn ModelMeta.qwen4_input_embedding_bytes(m: ModelMeta) -> u64 fails { EngineError } {
+    let vocab = m.config.vocab_size.to_u64()
+    let hidden = m.config.hidden_size.to_u64()
+    if vocab == 0u64 || hidden == 0u64 {
+        fail EngineError.InvalidConfig { msg: "invalid model dimensions for embedding offload" }
+    }
+    if vocab > (std.u64.MAX / 2u64) / hidden {
+        fail EngineError.InvalidConfig { msg: "input embedding byte size overflow" }
+    }
+    vocab * hidden * 2u64
+}
+
+/// Estimates total zero-offload GPU VRAM needed for a Qwen4 model (weights, GPU KV + QSA index,
+/// recurrent working pool / checkpoints, and runtime workspaces) so `--offload-mib auto` can
+/// decide whether to offload `model.embed_tokens.weight`.
+priv fn estimate_qwen4_gpu_footprint_bytes(
+    m: ModelMeta,
+    target_weight_bytes: u64,
+    num_kv_blocks: u32,
+    block_size: u32,
+    gpu_kv_blocks: u32,
+    load_mtp: bool,
+    has_speculative: bool,
+    enable_vision: bool,
+) -> u64 {
+    let .Some(q4) = m.qwen4 else { return 0u64 }
+    let spec = m.arch_spec()
+    let full_layers = popcount_u64(q4.layer_is_full_mask)
+    let kv_layers = std.u64.saturating_add(full_layers, if load_mtp { 1u64 } else { 0u64 })
+    let gpu_kv_tokens = std.u64.saturating_mul(gpu_kv_blocks.to_u64(), block_size.to_u64())
+    // Qwen4 INT4 KV uses 144-byte QuantTileD256 per (token, kv_head); FP16 uses head_dim * 2 bytes.
+    let per_tok_per_head = if m.kv_cache_dtype == .Int4 && spec.supports_int4_kv {
+        144u64
+    } else {
+        std.u64.saturating_mul(m.config.head_dim.to_u64(), 2u64)
+    }
+    let kv_plane = std.u64.saturating_mul(
+        std.u64.saturating_mul(std.u64.saturating_mul(gpu_kv_tokens, m.config.num_key_value_heads.to_u64()), per_tok_per_head),
+        2u64,
+    )
+    let kv_cache_bytes = std.u64.saturating_mul(kv_layers, kv_plane)
+    let active_kv_tokens = std.u64.saturating_mul(num_kv_blocks.to_u64(), block_size.to_u64())
+    // Match qwen4::Engine::finalize and qwen4::MtpEngine::finalize: QSA index is allocated only
+    // when min(max_seq_len, kv_cap) exceeds the sparse threshold (one pool per full layer + MTP).
+    let qsa_index_bytes = if full_layers > 0u64 && q4.indexer_compress_ratio > 0u32 &&
+        q4.indexer_budget >= q4.indexer_compress_ratio &&
+        q4.indexer_kv_heads > 0u32 && q4.indexer_head_dim > 0u32 {
+        let cr = q4.indexer_compress_ratio.to_u64()
+        let block_topk = q4.indexer_budget.to_u64() / cr
+        let threshold = std.u64.saturating_add(std.u64.saturating_mul(cr, block_topk), cr - 1u64)
+        let effective_cap = std.num.min(m.config.max_seq_len.to_u64(), active_kv_tokens)
+        if effective_cap > threshold {
+            let num_pools = std.u64.saturating_mul(num_kv_blocks.to_u64(), block_size.to_u64() / cr)
+            let pool_bytes = std.u64.saturating_mul(num_pools, std.u64.saturating_add(q4.indexer_head_dim.to_u64(), 2u64))
+            let main_qsa = std.u64.saturating_mul(std.u64.saturating_mul(full_layers, q4.indexer_kv_heads.to_u64()), pool_bytes)
+            let mtp_qsa = if load_mtp { pool_bytes } else { 0u64 }
+            std.u64.saturating_add(main_qsa, mtp_qsa)
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+
+    let total_layers = m.config.num_hidden_layers.to_u64()
+    let gdn_layers = if total_layers > full_layers { total_layers - full_layers } else { 0u64 }
+    let gdn_rec_bytes = std.u64.saturating_mul(
+        std.u64.saturating_mul(q4.linear_num_value_heads.to_u64(), q4.linear_key_head_dim.to_u64()),
+        std.u64.saturating_mul(q4.linear_value_head_dim.to_u64(), 4u64),
+    )
+    let fdim_qkv = std.u64.saturating_add(
+        std.u64.saturating_mul(std.u64.saturating_mul(q4.linear_num_key_heads.to_u64(), q4.linear_key_head_dim.to_u64()), 2u64),
+        std.u64.saturating_mul(q4.linear_num_value_heads.to_u64(), q4.linear_value_head_dim.to_u64()),
+    )
+    let conv_k = if q4.linear_conv_kernel_dim > 1u32 { (q4.linear_conv_kernel_dim - 1u32).to_u64() } else { 0u64 }
+    let gdn_conv_bytes = std.u64.saturating_mul(std.u64.saturating_mul(fdim_qkv, conv_k), 2u64)
+    let recurrent_slot_bytes = std.u64.saturating_mul(gdn_layers, std.u64.saturating_add(gdn_rec_bytes, gdn_conv_bytes))
+    let pool_headroom = std.u64.saturating_mul(recurrent_slot_bytes, AUTO_OFFLOAD_RECURRENT_SLOTS)
+
+    let extra_runtime = std.u64.saturating_add(
+        if has_speculative { AUTO_OFFLOAD_SPEC_RUNTIME_BYTES } else { 0u64 },
+        if enable_vision { AUTO_OFFLOAD_VISION_RUNTIME_BYTES } else { 0u64 },
+    )
+    let runtime_headroom = std.u64.saturating_add(std.u64.saturating_add(AUTO_OFFLOAD_BASE_RUNTIME_BYTES, pool_headroom), extra_runtime)
+    std.u64.saturating_add(std.u64.saturating_add(target_weight_bytes, std.u64.saturating_add(kv_cache_bytes, qsa_index_bytes)), runtime_headroom)
+}
+
+pub fn should_auto_offload_qwen4_embedding(free_vram_bytes: u64, required_vram_bytes: u64) -> bool {
+    free_vram_bytes < required_vram_bytes
 }

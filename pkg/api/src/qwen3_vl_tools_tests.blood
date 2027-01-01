@@ -136,7 +136,7 @@ test "Qwen3-VL HTTP and SSE distinguish tool calls, disabled tools, history and 
         let endpoint = "/v1/chat/completions"
         scope {
             let engine_task = fork {
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     let prompt = tok.decode(req.prompt_ids.view_of(), false)
                     assert prompt.ends_with("<|im_start|>assistant\n")
                     let answer = if prompt.contains("<tool_response>") {

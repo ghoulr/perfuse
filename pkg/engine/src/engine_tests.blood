@@ -195,11 +195,11 @@ priv fn make_prompt(base: u32, len: u32) -> Vec<u32> {
     ids
 }
 
-priv fn send_req(tx: std.sync.Sink<Request>, move req: Request) {
-    match tx.try_send(move req) {
+priv fn send_req(tx: std.sync.Sink<Command>, move req: Request) {
+    match tx.try_send(.Generate(move req)) {
         .Ok(()) => ()
         .Err(.Full { item }) | .Err(.Closed { item }) => {
-            Request.drop_unused(move item)
+            Command.drop_unused(move item)
             assert false
         }
     }
@@ -362,7 +362,7 @@ priv fn TestDriver.close(move d: TestDriver, model: core.LoadedModel) needs { co
 
 // Refill each slot synchronously when the actor timestamps its request.
 priv layer RefillIngress(
-    tx: std.sync.Sink<Request>,
+    tx: std.sync.Sink<Command>,
     output: std.sync.Channel<TokenEvent>,
     move remaining: std.sync.Semaphore,
 ): Notifier {
@@ -379,8 +379,8 @@ priv layer RefillIngress(
 test "continuous ingress yields to scheduling before the queue drains" {
     let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
     defer std.sync.Shared.release_mutex(move st)
-    let commands = std.sync.Channel.new<Request>(1)
-    defer std.sync.Channel.close_drain(move commands, { move req => Request.drop_unused(move req) })
+    let commands = std.sync.Channel.new<Command>(1)
+    defer std.sync.Channel.close_drain(move commands, { move req => Command.drop_unused(move req) })
     let tx = commands.sink()
     defer std.sync.Sink.release(move tx)
     let output = std.sync.Channel.new<TokenEvent>(8)
@@ -394,7 +394,9 @@ test "continuous ingress yields to scheduling before the queue drains" {
         defer TestDriver.close(move d, model)
         send_req(tx, Request.new([10], 1, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), output.sink()))
-        assert drain_new_requests(commands, mut d.waiting, mut d.next_id, false)
+        let pooling = PoolQueue {}
+        defer close_pool_queue(move pooling)
+        assert drain_new_requests(commands, mut d.waiting, mut d.next_id, mut pooling, false)
         assert commands.len() == 1 && d.waiting[0].all_tokens[0] == 10
         let _ = d.step(model, config)
         assert d.pending.is_some()
@@ -528,6 +530,41 @@ test "rejected lookahead does not erase a completed sibling" {
         let (toks, reason) = collect_events(move good)
         assert reason == .Some(core.FinishReason.Length) && toks == [33u32]
         assert d.idle() && cache_num_free(d.cache) == 2u64
+    }
+}
+
+@tag("architecture")
+test "pooling retires cancelled tails and releases an unfinished image before the next turn" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let m = test_model(4, 2, 8, true)?
+        m.meta.max_batched_tokens = 2
+        let model = Option<core.LoadedModel>.Some(move m)
+        defer { if move model is .Some(loaded) { core.LoadedModel.close(move loaded) } }
+        let queue = PoolQueue {}
+        defer close_pool_queue(move queue)
+        for _ in 0..4 {
+            let cancel = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move cancel)
+            for i in 0..8 {
+                let rx = std.sync.Channel.new<Result<Vec<Vec<f32>>, core.EngineError>>(1)
+                defer std.sync.Channel.release(move rx)
+                let image = core.Image { bytes: [1u8], rows: 2, cols: 2 }
+                let item = core.PoolingItem { ids: Vec.filled(8, 3u32), images: [move image] }
+                let flag = if i == 2 { cancel.share() } else { std.sync.Shared.new_atomic<bool>(true) }
+                queue.items.push_linear(PoolingRequest {
+                    items: [move item], dimensions: 2, cancel: move flag, tx: rx.sink(),
+                })
+            }
+            pool_turn(mut queue, model, 2)
+            assert queue.items.len() == 1 && queue.cursor.pending()
+            assert std.sync.Shared.with_mutex(st, { s => s.active_images == 1 })
+            set_cancel_flag(cancel)
+            pool_turn(mut queue, model, 2)
+            assert queue.items.is_empty() && !queue.cursor.pending()
+            assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0 })
+        }
     }
 }
 
@@ -817,7 +854,7 @@ test "run_engine_actor marks health false even on early config-validation return
     defer std.sync.Shared.release_mutex(move tr)
     provide { MockBatchRunner(st), HealthTrackNotifier(tr) } {
         let model = test_model(4u32, 2u32, 8u32)?
-        let cmd_ch = std.sync.Channel.new<Request>(4u64)
+        let cmd_ch = std.sync.Channel.new<Command>(4u64)
         run_engine_actor(move model, move cmd_ch, Config { max_concurrent: 0u32 })
         let (alive, mh, reason, calls) = std.sync.Shared.with_mutex(tr, { t =>
             (t.alive, t.model_healthy, t.reason.clone(), t.calls)
@@ -835,7 +872,7 @@ test "run_engine_actor preserves cache init failure reason in health notificatio
     defer std.sync.Shared.release_mutex(move tr)
     provide { StatePoolMockRunner(st, .None), IgnoreTrim, HealthTrackNotifier(tr) } {
         let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
-        let cmd_ch = std.sync.Channel.new<Request>(4u64)
+        let cmd_ch = std.sync.Channel.new<Command>(4u64)
         std.sync.Channel.close(cmd_ch)
         run_engine_actor(move model, move cmd_ch, Config { prefix_caching: true, host_cache_tokens: 4096u64 })
         let (alive, mh, reason, calls) = std.sync.Shared.with_mutex(tr, { t =>
@@ -865,11 +902,11 @@ test "PreparedEngine configures state pool once across prepare and run while sta
                 assert std.sync.Shared.with_mutex(st, { s =>
                     s.configure_state_pool_calls == 1u32 && s.state_pool_info_calls == 1u32 && s.destroy_calls == 0u32
                 })
-                let cmd_ch = std.sync.Channel.new<Request>(4u64)
+                let cmd_ch = std.sync.Channel.new<Command>(4u64)
                 std.sync.Channel.close(cmd_ch)
                 PreparedEngine.run(move prepared, move cmd_ch)
             } else {
-                let cmd_ch = std.sync.Channel.new<Request>(4u64)
+                let cmd_ch = std.sync.Channel.new<Command>(4u64)
                 std.sync.Channel.close(cmd_ch)
                 run_engine_actor(move model, move cmd_ch, cfg)
             }
@@ -1435,6 +1472,65 @@ test "mixed speculative verification advances grammar through accepted drafts an
         assert fa == .Some(core.FinishReason.Length) && fb == fa
         assert a.len() == 9u64 && b == [97u32, 98u32, 99u32, 100u32, 101u32, 102u32, 103u32, 104u32, 105u32]
         assert std.sync.Shared.with_mutex(st, { s => s.max_batch_seen == 2u64 && s.spec_rounds == 2u32 })
+    }
+}
+
+test "an image ready after collecting a packed step reaches first token before extra verification" {
+    let st = std.sync.Shared.new_mutex(SpecMockState { defer_media: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
+        let model = test_model(16, 4, 32, true)?
+        defer core.LoadedModel.close(move model)
+        model.speculation = core.Speculation { max_drafts: 1 }
+        let cfg = Config { prefix_caching: false, vision_caching: false, max_concurrent: 2, max_num_batched_tokens: 8 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let text = std.sync.Channel.new<TokenEvent>(16)
+        let image = std.sync.Channel.new<TokenEvent>(8)
+        enqueue(Request.new([10], 8, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            text.sink()), mut d.waiting, mut d.next_id)
+        let img = core.Image { start: 0, rows: 1, cols: 2, bytes: [1] }
+        enqueue(Request.new([3, 3, 20], 1, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            image.sink(), [img]), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.pending.is_some() && d.running[1].media_pending
+        d.timing.observe(0, 1000, 100000)
+        d.history.round_us = 100
+        assert d.step(model, cfg)
+        std.sync.Shared.with_mutex(st, { mut s => s.defer_media = false })
+        let _ = d.step(model, cfg)
+        assert d.batch.work.prefill == 3 && d.batch.work.decode == 1
+        assert std.sync.Shared.with_mutex(st, { s => s.spec_rounds == 0 })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (a, fa) = collect_events(move text)
+        let (b, fb) = collect_events(move image)
+        assert fa == .Some(.Length) && fb == fa && a.len() == 8 && b == [21]
+        assert std.sync.Shared.with_mutex(st, { s => s.spec_rounds > 0 && s.active_images == 0 })
+        assert cache_num_free(d.cache) == 16
+    }
+}
+
+test "a greedy row with an unsupported adapter keeps explicit verification for its base peer" {
+    let st = std.sync.Shared.new_mutex(SpecMockState {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st, .None), NoopNotifier } {
+        let model = test_model(8, 4, 32)?
+        defer core.LoadedModel.close(move model)
+        model.speculation = core.Speculation { max_drafts: 1, max_sequences: 2, inline_greedy: true }
+        let cfg = Config { prefix_caching: false, max_concurrent: 2 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let base = std.sync.Channel.new<TokenEvent>(8)
+        let peer = std.sync.Channel.new<TokenEvent>(8)
+        enqueue(Request.new([10], 3, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            base.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new([20], 3, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            peer.sink(), [], .None, [], [], 1), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (a, fa) = collect_events(move base)
+        let (b, fb) = collect_events(move peer)
+        assert fa == .Some(.Length) && fb == fa && a == [11, 12, 13] && b == [21, 22, 23]
+        assert std.sync.Shared.with_mutex(st, { s => s.spec_adapters_seen == [0u32] })
     }
 }
 
@@ -2885,7 +2981,7 @@ test "regression bg-2: persistent KV offload failure pauses background retries a
             s.async_kv_polls_pending = 2u32
         })
         let actor_model = test_qwen4_model(4u32, 4u32, 32u32, false)?
-        let cmd_ch = std.sync.Channel.new<Request>(4u64)
+        let cmd_ch = std.sync.Channel.new<Command>(4u64)
         let ev_ch = std.sync.Channel.new<TokenEvent>(16u64)
         let tx = cmd_ch.sink()
         send_req(tx, Request.new(
@@ -5034,7 +5130,7 @@ test "run_engine_actor idle cooldown trims working pool once on timeout and skip
         defer std.sync.Channel.release(move trims)
         provide { StatePoolMockRunner(st_a, .None), ObserveTrim(trims), NoopNotifier } {
             let model = test_qwen4_model(64u32, 16u32, 256u32, false)?
-            let cmd_ch = std.sync.Channel.new<Request>(4u64)
+            let cmd_ch = std.sync.Channel.new<Command>(4u64)
             let cmd_tx = cmd_ch.sink()
             defer std.sync.Sink.release(move cmd_tx)
             let cfg = Config {
@@ -5074,7 +5170,7 @@ test "run_engine_actor idle cooldown trims working pool once on timeout and skip
         defer std.sync.Shared.release_mutex(move st_b)
         provide { StatePoolMockRunner(st_b, .None), IgnoreTrim, NoopNotifier } {
             let model = test_qwen4_model(64u32, 16u32, 256u32, false)?
-            let cmd_ch = std.sync.Channel.new<Request>(4u64)
+            let cmd_ch = std.sync.Channel.new<Command>(4u64)
             let cmd_tx = cmd_ch.sink()
             defer std.sync.Sink.release(move cmd_tx)
             let req_ch = std.sync.Channel.new<TokenEvent>(16u64)
@@ -5272,7 +5368,7 @@ test "dense zero-freed idle trim fires once per idle period without busy-looping
         defer std.sync.Channel.release(move trims)
         provide { StatePoolMockRunner(st, .None), ObserveTrim(trims), NoopNotifier } {
             let model = test_model(64u32, 16u32, 256u32)?
-            let cmd_ch = std.sync.Channel.new<Request>(4u64)
+            let cmd_ch = std.sync.Channel.new<Command>(4u64)
             let cmd_tx = cmd_ch.sink()
             defer std.sync.Sink.release(move cmd_tx)
             let req_ch = std.sync.Channel.new<TokenEvent>(16u64)
@@ -6212,7 +6308,7 @@ test "N3 regression: waiting queue flushes backpressure without sampling past fu
     provide { std.tasks.Tasks = std.tasks.PoolTasks, MockBatchRunner(st5), WakeSignal(wakes) } {
         let model = test_model(2u32, 4u32, 16u32)?
         let cfg = Config { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 4u32, idle_trim_timeout_us: 0u64 }
-        let cmd_ch = std.sync.Channel.new<Request>(4u64)
+        let cmd_ch = std.sync.Channel.new<Command>(4u64)
         let cmd_tx = cmd_ch.sink()
         defer std.sync.Sink.release(move cmd_tx)
         let ch_a = std.sync.Channel.new<TokenEvent>(16u64)

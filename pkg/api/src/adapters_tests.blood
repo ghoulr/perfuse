@@ -62,7 +62,7 @@ test "independent language adapters serve chat SSE and raw completions through t
                 defer wake.release()
                 let count = 0u64
                 while true {
-                    let .Ok(req) = try fix.cmd_ch.recv() else { break }
+                    let .Ok(req) = try recv_generation(fix.cmd_ch) else { break }
                     let text = std.bytes.Bytes.new()
                     for id in req.prompt_ids { text.push_byte((255u32 - id).to_u8()) }
                     let expected: [u8] = if count == 0u64 { b"user: hi\nassistant: " } else { b"raw" }

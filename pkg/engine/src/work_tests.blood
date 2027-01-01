@@ -44,6 +44,21 @@ test "mixed batches finish ready input within the hard cap without borrowing fro
     assert work_budget(w, timing, 2048u64) < 1304u64
 }
 
+test "a ready image tail skips extra rounds only when it fits alongside timely decode" {
+    let timing = core.StepTimeModel.new()
+    timing.observe(0, 2000, 100000)
+    let h = RoundHistory { round_us: 12000 }
+    let w = NextWork { decode: 6, candidates: 6, draft_gain_eighths: 48, prefill: 2400, image_tail: true }
+    assert !prefer_round(w, h, timing, 2406)
+    assert prefer_round(w, h, timing, 2405)
+    assert prefer_round(w, h, timing, 2406, true)
+    w.speech = true
+    assert prefer_round(w, h, timing, 2406)
+    w.speech = false
+    w.image_tail = false
+    assert prefer_round(w, h, timing, 2406)
+}
+
 test "active vision and in-flight prefill relay suppress premature speculative switches" {
     let model = core.StepTimeModel.new()
     model.observe(0u64, 2048u64, 140000u64)

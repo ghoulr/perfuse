@@ -13,13 +13,17 @@ priv struct NextWork {
     speech: bool = false
     isolated: bool = false
     vision_active: bool = false
+    image_tail: bool = false
     pending: bool = false
     retire: bool = false
 }
 
-priv fn NextWork.add_prefill(mut w: NextWork, start: u64, tokens: u64) {
+priv fn NextWork.add_prefill(mut w: NextWork, s: SeqState, start: u64, end: u64) {
+    if end <= start { return }
+    if s.sampling.temperature == 0.0f32 { w.isolated = true }
+    if end == s.prompt_len && !s.active_vision_refs.is_empty() { w.image_tail = true }
     if w.prefill == 0u64 { w.prefill_kv = start }
-    w.prefill += tokens
+    w.prefill += end - start
 }
 
 priv fn next_work(
@@ -48,19 +52,14 @@ priv fn next_work(
             if s.sampling.temperature == 0.0f32 { w.isolated = true }
             w.decode += 1u64
             w.decode_kv += pos
-            // A final token or an unsupported adapter can still require masking
-            // the ordinary batch. Keep other rows eligible for an explicit round.
-            if !spec.can_inline(s.sampling, s.grammar.is_some()) { inline_only = false }
+            // An ordinary-only row can prevent the whole batch from verifying inline.
+            if !spec.can_verify(s.adapter_id) || !spec.can_inline(s.sampling, s.grammar.is_some()) { inline_only = false }
             if candidate {
                 w.candidates += 1u64
                 w.draft_gain_eighths += s.recent_drafts.to_u64()
             }
         } else if can_advance(s, capacity) {
-            let end = ready_prefill_end(s, pos, cache)
-            if end > pos {
-                if s.sampling.temperature == 0.0f32 { w.isolated = true }
-                w.add_prefill(pos, end - pos)
-            }
+            w.add_prefill(s, pos, ready_prefill_end(s, pos, cache))
         }
     }
     if adm.first is .Some(first) {
@@ -68,15 +67,13 @@ priv fn next_work(
         let tokens = waiter_work(mut waiting[first], cache)
         let start = n - tokens
         let end = ready_prefill_end(waiting[first], start, cache)
-        if end > start {
-            if waiting[first].sampling.temperature == 0.0f32 { w.isolated = true }
-            w.add_prefill(start, end - start)
-        }
+        w.add_prefill(waiting[first], start, end)
         if (end <= start && !waiting[first].media_pending) || waiting[first].pending_error.is_some() { w.retire = true }
     }
     // Preserve a fused relay only if the whole eligible batch can use it.
     if inline_only && w.decode <= spec.max_sequences.to_u64() { w.candidates = 0u64 }
     w.isolated = w.isolated && cache.policy.needs_state_anchor()
+    w.image_tail = w.image_tail && !cache.policy.needs_state_anchor()
     w
 }
 
@@ -166,6 +163,8 @@ priv fn prefer_round(w: NextWork, h: RoundHistory, timing: core.StepTimeModel, b
         if decode_due { return spec_beats_ordinary_decode(w, h, timing) }
         if w.prefill <= room || w.pending { return false }
     } else if decode_due { return true }
+    // A packed step can finish the image prompt and advance decode together.
+    if w.image_tail && !w.speech && w.prefill <= room { return false }
     let prefill_us = timing.estimate_prefill_us(std.num.min(w.prefill, room))
     if h.round_us == 0u64 || prefill_us == 0u64 {
         return h.spent_us == 0u64 && w.prefill > room
@@ -183,5 +182,5 @@ priv fn prefer_round(w: NextWork, h: RoundHistory, timing: core.StepTimeModel, b
 
 priv fn trace_choice(w: NextWork, mode: str, budget: u64, prediction: u64, actual: u64) needs { Notifier } {
     if !Notifier.trace_plans() { return }
-    Notifier.log_timing("perfuse: plan mode=$mode decode=${w.decode} kv=${w.decode_kv} prefill=${w.prefill} prefix=${w.prefill_kv} candidates=${w.candidates} speech=${w.speech} budget=$budget predicted_us=$prediction elapsed_us=$actual")
+    Notifier.log_timing("perfuse: plan mode=$mode decode=${w.decode} kv=${w.decode_kv} prefill=${w.prefill} prefix=${w.prefill_kv} candidates=${w.candidates} speech=${w.speech} budget=$budget predicted_us=$prediction elapsed_us=$actual pending=${w.pending} vision_active=${w.vision_active} image_tail=${w.image_tail}")
 }

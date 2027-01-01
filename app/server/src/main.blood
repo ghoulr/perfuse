@@ -1,6 +1,7 @@
 namespace server
 
 priv const HELP: str = r#"Usage: perfuse --model DIR [options]
+  --embedding-model NAME=DIR  Also serve a BF16 image/text embedding model on this port
   --runner generate|pooling  Execution mode (default generate; pooling serves /v1/embeddings)
   --model-id NAME            Override the served model name
   --host HOST --port PORT    Bind to localhost, 127.0.0.1 or 0.0.0.0 (default 127.0.0.1:8000)
@@ -16,7 +17,8 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --no-vision-caching        Disable image feature reuse and in-flight deduplication
   --mtp [N|auto]             Qwen4 defaults to adaptive MTP unless --draft-model is set (1-7=fixed drafts, 0=off)
   --draft-model ngram|DIR    Qwen4 DFlash2 or Qwen3-VL EAGLE3 directory, or greedy Qwen3 ngram
-  --vision                   Enable Qwen4 image input
+  --max-draft-tokens N       Cap explicit verification width with --draft-model (adaptive by default)
+  --vision                   Enable image input on the primary model
   --image-min-pixels N       Minimum image area before encoding (default 65536)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --image-dir DIR            Allow image filenames from DIR
@@ -39,6 +41,7 @@ Per-field precedence: request > CLI > generation_config.json > defaults below
 "#
 
 priv struct ServerArgs {
+    embedding: Option<(str, str)>
     runner: cli.RunnerMode
     image_dir: str
     model_dir: str
@@ -64,9 +67,11 @@ priv struct ServerArgs {
 }
 
 priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
+    let embedding: Option<(str, str)> = .None
     let runner = cli.RunnerMode.Generate
     let model_dir = ""
     let draft_model = ""
+    let max_draft_tokens: Option<u32> = .None
     let mtp: Option<cli.MtpMode> = .None
     let image_dir = ""
     let model_id = ""
@@ -95,6 +100,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         let arg = args[i]
         if cli.take_flag_value(args, mut i, "--model")? is .Some(v) {
             model_dir = v.clone()
+        } else if cli.take_flag_value(args, mut i, "--embedding-model")? is .Some(raw) {
+            if embedding.is_some() { fail core.EngineError.InvalidConfig { msg: "duplicate --embedding-model" } }
+            embedding = .Some(api.parse_named_path(raw, "--embedding-model")?)
         } else if cli.take_flag_value(args, mut i, "--runner")? is .Some(raw) {
             runner = cli.parse_runner_value(raw)?
         } else if cli.take_flag_value(args, mut i, "--image-dir")? is .Some(v) {
@@ -161,6 +169,12 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             i += 1u64
         } else if cli.take_flag_value(args, mut i, "--mtp")? is .Some(raw) {
             mtp = .Some(cli.parse_mtp_value(raw)?)
+        } else if cli.take_flag_value(args, mut i, "--max-draft-tokens")? is .Some(raw) {
+            let width = cli.parse_u32_flag(raw, "--max-draft-tokens")?
+            if width == 0 || width > core.MAX_SPEC_DRAFTS {
+                fail core.EngineError.InvalidConfig { msg: "--max-draft-tokens must be in 1..${core.MAX_SPEC_DRAFTS}" }
+            }
+            max_draft_tokens = .Some(width)
         } else if cli.take_flag_value(args, mut i, "--draft-model")? is .Some(v) {
             draft_model = v.clone()
             if draft_model.is_empty() {
@@ -203,6 +217,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
     if runner == .Pooling {
+        if embedding.is_some() { fail core.EngineError.InvalidConfig { msg: "--runner pooling conflicts with --embedding-model" } }
         if queue_set { fail core.EngineError.InvalidConfig { msg: "--runner pooling does not use --max-queue" } }
         if !lora_modules.is_empty() { fail core.EngineError.InvalidConfig { msg: "--runner pooling conflicts with --lora-modules" } }
         cli.validate_pooling_flags(cli.PoolingFlagCheck {
@@ -221,12 +236,15 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if mode != .Off && !draft_model.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
     }
+    if max_draft_tokens.is_some() && draft_model.is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "--max-draft-tokens requires --draft-model" }
+    }
     let draft_steps = if mode is .Fixed(n) {
         if n >= max_batched_tokens {
             fail core.EngineError.InvalidConfig { msg: "--mtp $n requires --max-batched-tokens greater than $n" }
         }
         n
-    } else { core.MAX_SPEC_DRAFTS }
+    } else { max_draft_tokens ?? core.MAX_SPEC_DRAFTS }
     let max_concurrent = if runner == .Pooling { 1u32 } else { explicit_concurrent ?? engine.DEFAULT_CONCURRENT }
     let engine_cfg = engine.Config {
         max_concurrent,
@@ -237,7 +255,25 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         draft_steps,
         dynamic_draft: !(mode is .Fixed(_)),
     }
-    ServerArgs { runner, model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp, generation_flags, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision, lora_modules }
+    ServerArgs { embedding, runner, model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp, generation_flags, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision, lora_modules }
+}
+
+priv fn load_embedding(
+    cfg: ServerArgs,
+) -> Option<api.EmbeddingEndpoint> needs { std.sys.Fs, core.ModelRunner, std.sys.Stdio } fails { core.EngineError } {
+    let .Some((name, dir)) = cfg.embedding else { return .None }
+    let meta = core.ModelRunner.inspect_model(dir, core.ModelOptions { enable_vision: true })?
+    api.validate_pooling_model(meta)?
+    // Embeddings have no persistent prefix. Reserve one scratch window before
+    // the generation runner sizes its elastic GPU pools.
+    let plan = meta.resolve_kv_pool_plan(core.KvPoolRequest { kv_cache_tokens: 4096, prefix_caching: false })?
+    let window = plan.max_seq_len
+    let budget = std.num.min(cfg.engine_cfg.max_num_batched_tokens, window)
+    let tok = tokenizer.Tokenizer.from_dir(dir)?
+    let model = core.LoadedModel.from_meta(move meta, dir, window, plan.active_kv_blocks,
+        core.KV_BLOCK_SIZE, "", .Fp16, .Fixed(0), true, core.MtpConfig {}, budget)?
+    std.sys.Stdio.eprintln("perfuse: loaded embedding model '$name' (bf16, max_seq_len=$window, max_batched_tokens=$budget)")
+    .Some(api.EmbeddingEndpoint.new(move model, move tok, name, cfg.image_limit)?)
 }
 
 priv fn run_server(
@@ -258,11 +294,12 @@ priv fn run_server(
     let loaded = try {
         let probe = core.ModelRunner.inspect_model(cfg.model_dir, core.ModelOptions { use_fp8: cfg.use_fp8, enable_vision: cfg.enable_vision })?
         let draft_model = cli.resolve_draft_model(cfg.mtp, cfg.draft_model, probe.capabilities().speculative)
-        if !cfg.lora_modules.is_empty() {
-            let base_id = if cfg.model_id.is_empty() { probe.capabilities().default_model_id } else { cfg.model_id.clone() }
+        let base_id = if cfg.model_id.is_empty() { probe.capabilities().default_model_id } else { cfg.model_id.clone() }
+        if !cfg.lora_modules.is_empty() || cfg.embedding.is_some() {
             let _ = api.extract_lora_names(cfg.lora_modules.view_of(), base_id,
                 !cfg.asr_model.is_empty() || !cfg.asr_live_model.is_empty(),
-                asr.Backend.model_id(), asr.Backend.live_model_id())?
+                asr.Backend.model_id(), asr.Backend.live_model_id(),
+                if cfg.embedding is .Some((name, _)) { name.clone() } else { "" })?
             probe.lora_modules = cfg.lora_modules.clone()
         }
         if cfg.runner == .Pooling {
@@ -287,9 +324,12 @@ priv fn run_server(
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
         let mtp_config = core.MtpConfig {
-            wide_suffix: engine_cfg.dynamic_draft && engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS,
+            wide_suffix: engine_cfg.dynamic_draft && engine_cfg.draft_steps >= core.SUFFIX_DRAFTS &&
+                engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS,
         }
         // Keep the GPU runner on its owning thread while the pool parses the tokenizer.
+        let embedding = load_embedding(cfg)?
+        errdefer api.close_embedding_endpoint(move embedding)
         let tok_dir = cfg.model_dir.clone()
         let (model, tok, model_ms, tok_ms) = scope {
             let pending = fork {
@@ -318,7 +358,9 @@ priv fn run_server(
         engine_cfg.record_draft_stats = model.speculative_rounds()
 
         let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
-        let spec_label = if !model.draft_label.is_empty() {
+        let spec_label = if !model.draft_label.is_empty() && engine_cfg.draft_steps < model.speculation.max_drafts {
+            "${model.draft_label}, max_draft_tokens=${engine_cfg.draft_steps}"
+        } else if !model.draft_label.is_empty() {
             model.draft_label.clone()
         } else if !model.speculative_rounds() {
             "mtp=off"
@@ -335,18 +377,19 @@ priv fn run_server(
             }
         }
         std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=$offload_label, lora=${model.meta.lora_modules.len()})")
-        (move model, tok, engine_cfg, defaults)
+        (move model, tok, engine_cfg, defaults, move embedding)
     } catch {
         e => {
             std.sys.Signals.close(move signals) ?? ()
             fail e
         }
     }
-    let (model, tok, engine_cfg, defaults) = move loaded
+    let (model, tok, engine_cfg, defaults, embedding) = move loaded
     let model_id = if !cfg.model_id.is_empty() { cfg.model_id.clone() }
         else if cfg.runner == .Pooling { "qwen3-vl-embedding-2b" }
         else { model.meta.capabilities().default_model_id }
     if cfg.runner == .Pooling {
+        api.close_embedding_endpoint(move embedding)
         api.serve_embeddings_on_signals(move model, tok, move signals, api.EmbeddingServerOptions {
             host_any: cfg.host_any,
             image_dir: cfg.image_dir.clone(),
@@ -369,7 +412,7 @@ priv fn run_server(
         engine_cfg,
         defaults,
         trace_timing: std.sys.Env.var("PERFUSE_TRACE_TIMING") == .Some("1"),
-    })?
+    }, move embedding)?
 }
 
 pub fn main() -> u8 {

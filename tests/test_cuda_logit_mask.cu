@@ -66,7 +66,7 @@ void set_bit(std::vector<uint32_t>& masks, size_t base_word, uint32_t tok) {
 }
 
 template <class T>
-void test_mixed_batch_and_zero_guard(int vocab_size) {
+void test_mixed_batch_and_zero_guard(int vocab_size, bool verification = false) {
     const int NS = 4;
     const int mask_words = (vocab_size + 31) / 32;
 
@@ -110,13 +110,17 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     // Row 3 mask: allow only {42}
     set_bit(h_masks, 2 * mask_words, 42);
 
+    // Verification stores one complete mask per row, including unconstrained peers.
+    if (verification) h_masks.insert(h_masks.begin() + mask_words, mask_words, UINT32_MAX);
+
     DevBuf d_logits, d_masks, d_offsets, d_params, d_out;
     d_logits.upload(h_logits);
     d_masks.upload(h_masks);
     d_offsets.upload(h_offsets);
 
-    perfuse_logit_mask::apply_logit_mask_kernel<T><<<NS, 256>>>(
-        d_logits.as<T>(), d_masks.as<uint32_t>(), d_offsets.as<int32_t>(), NS, vocab_size);
+    dim3 grid(NS, verification ? 32 : 1);
+    perfuse_logit_mask::apply_logit_mask_kernel<T><<<grid, 256>>>(
+        d_logits.as<T>(), d_masks.as<uint32_t>(), verification ? nullptr : d_offsets.as<int32_t>(), NS, vocab_size);
     check_cuda(cudaGetLastError(), "apply_logit_mask_kernel");
     check_cuda(cudaDeviceSynchronize(), "sync apply_logit_mask_kernel");
 
@@ -239,6 +243,9 @@ int main() {
         test_mixed_batch_and_zero_guard<__half>(1024);
         test_mixed_batch_and_zero_guard<__nv_bfloat16>(100);
         test_mixed_batch_and_zero_guard<__nv_bfloat16>(1024);
+        // Exercise a second grid stride and a partial final mask word.
+        test_mixed_batch_and_zero_guard<__half>(8491, true);
+        test_mixed_batch_and_zero_guard<__nv_bfloat16>(8491, true);
         test_qwen4_vocab_scale<__half>();
         std::printf("ALL CUDA LOGIT MASK TESTS PASSED!\n");
         return 0;

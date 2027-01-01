@@ -1,17 +1,13 @@
 namespace api
 
-pub const DEFAULT_EMBEDDING_DIMENSIONS: u32 = 2048u32
+pub const DEFAULT_EMBEDDING_DIMENSIONS: u32 = core.DEFAULT_EMBEDDING_DIMENSIONS
 pub const ALT_EMBEDDING_DIMENSIONS: u32 = 512u32
 pub const MAX_EMBEDDING_BATCH_SIZE: u64 = 2048u64
 pub const DEFAULT_EMBEDDING_SYSTEM: str = "Represent the user's input."
 
 /// Validates that `meta` is an unquantized Qwen3-VL BF16 model supported by `--runner pooling`.
 pub fn validate_pooling_model(meta: core.ModelMeta) fails { core.EngineError } {
-    if meta.vision.is_none() || meta.qwen4.is_some() || meta.config.use_fp8 != 0u8
-        || meta.config.hidden_size != DEFAULT_EMBEDDING_DIMENSIONS
-        || !(core.parse_quantization_config(meta.quantization_config)? is .None) {
-        fail core.EngineError.InvalidConfig { msg: "--runner pooling requires a BF16 Qwen3-VL embedding model with hidden size 2048" }
-    }
+    core.validate_pooling_model(meta)?
 }
 
 pub struct EmbeddingServerOptions {
@@ -25,13 +21,22 @@ pub struct EmbeddingServerOptions {
 
 pub enum EmbeddingInput {
     Texts { items: Vec<str> }
-    Messages { messages: Vec<tokenizer.PartMessage>, image_urls: Vec<str> }
+    TokenIds { items: Vec<Vec<u32>> }
+    Messages { items: Vec<ParsedChatMessages> }
+}
+
+@derive(Copy)
+pub enum EmbeddingEncodingFormat {
+    Float
+    Base64
 }
 
 pub struct EmbeddingRequest {
     pub model: str
     pub input: EmbeddingInput
     pub dimensions: u32
+    pub encoding_format: EmbeddingEncodingFormat = .Float
+    pub add_generation_prompt: bool = true
 }
 
 priv struct EmbeddingRequestFields {
@@ -40,6 +45,7 @@ priv struct EmbeddingRequestFields {
     messages: Option<JsonSpan> = .None
     dimensions: Option<JsonSpan> = .None
     encoding_format: Option<JsonSpan> = .None
+    add_generation_prompt: Option<JsonSpan> = .None
 }
 
 priv fn scan_embedding_fields(body: [u8]) -> EmbeddingRequestFields fails { std.json.Bad, Error } {
@@ -63,6 +69,7 @@ priv fn scan_embedding_fields(body: [u8]) -> EmbeddingRequestFields fails { std.
             "messages" => keep_first_span(mut fields.messages, span)
             "dimensions" => keep_first_span(mut fields.dimensions, span)
             "encoding_format" => keep_first_span(mut fields.encoding_format, span)
+            "add_generation_prompt" => keep_first_span(mut fields.add_generation_prompt, span)
             _ => ()
         }
     }
@@ -87,47 +94,32 @@ priv fn parse_embedding_dimensions(body: [u8], span: Option<JsonSpan>) -> u32 fa
     fail Error.BadRequest { msg: "'dimensions' must be 512 or 2048" }
 }
 
-priv fn parse_embedding_encoding_format(body: [u8], span: Option<JsonSpan>) fails { std.json.Bad, Error } {
-    let .Some(c) = opt_non_null_span(body, span)? else { return }
-    if !(c.kind()? is .Str) || c.as_str()? != "float" {
-        fail Error.BadRequest { msg: "'encoding_format' must be 'float'" }
+priv fn parse_embedding_encoding_format(body: [u8], span: Option<JsonSpan>) -> EmbeddingEncodingFormat fails { std.json.Bad, Error } {
+    let .Some(c) = opt_non_null_span(body, span)? else { return .Float }
+    match c.as_str()? {
+        "float" => .Float
+        "base64" => .Base64
+        _ => fail Error.BadRequest { msg: "'encoding_format' must be 'float' or 'base64'" }
     }
 }
 
-priv fn parse_embedding_text_input(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad, Error } {
-    let kind = cur.kind()?
-    if kind is .Str {
-        let s = cur.as_str()?
-        if s.is_empty() {
-            fail Error.BadRequest { msg: "'input' must not be empty" }
-        }
-        return [s]
+priv fn parse_embedding_text(cur: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    let text = cur.as_str()?
+    if text.is_empty() {
+        fail Error.BadRequest { msg: "'input' must not contain empty strings" }
     }
-    if kind is .Array {
-        let items: Vec<str> = []
-        let arr = cur
-        while arr.next_elem()? is .Some(elem) {
-            if items.len() == MAX_EMBEDDING_BATCH_SIZE {
-                fail Error.BadRequest { msg: "'input' accepts at most $MAX_EMBEDDING_BATCH_SIZE items" }
-            }
-            if !(elem.kind()? is .Str) {
-                fail Error.BadRequest { msg: "'input' array elements must be non-empty strings" }
-            }
-            let s = elem.as_str()?
-            if s.is_empty() {
-                fail Error.BadRequest { msg: "'input' must not contain empty strings" }
-            }
-            items.push(s)
-        }
-        if items.is_empty() {
-            fail Error.BadRequest { msg: "'input' must be a non-empty string or non-empty array of strings" }
-        }
-        return items
-    }
-    fail Error.BadRequest { msg: "'input' must be a non-empty string or non-empty array of strings" }
+    text
 }
 
-priv fn parse_embedding_messages(cur: std.json.Cursor) -> (Vec<tokenizer.PartMessage>, Vec<str>) fails { std.json.Bad, Error } {
+priv fn parse_embedding_tokens(cur: std.json.Cursor) -> Vec<u32> fails { std.json.Bad, Error } {
+    let ids = cur.decode<Vec<u32>>()?
+    if ids.is_empty() {
+        fail Error.BadRequest { msg: "'input' must not contain empty token sequences" }
+    }
+    ids
+}
+
+priv fn parse_embedding_messages(cur: std.json.Cursor) -> ParsedChatMessages fails { std.json.Bad, Error } {
     let parsed = parse_chat_messages(cur)?
     if parsed.has_tool_history {
         fail Error.BadRequest { msg: "embeddings do not support tool messages or tool_calls" }
@@ -144,7 +136,47 @@ priv fn parse_embedding_messages(cur: std.json.Cursor) -> (Vec<tokenizer.PartMes
     if !has_non_system_content {
         fail Error.BadRequest { msg: "'messages' must contain non-empty text or image content" }
     }
-    (move parsed.part_messages, move parsed.image_urls)
+    parsed
+}
+
+priv fn parse_embedding_batch<T>(
+    cur: std.json.Cursor, parse: std.json.Cursor -> T fails E,
+) -> Vec<T> fails { std.json.Bad, Error, E } {
+    let items: Vec<T> = []
+    let arr = cur
+    while arr.next_elem()? is .Some(elem) {
+        if items.len() == MAX_EMBEDDING_BATCH_SIZE {
+            fail Error.BadRequest { msg: "embedding batch accepts at most $MAX_EMBEDDING_BATCH_SIZE items" }
+        }
+        items.push(parse(elem)?)
+    }
+    items
+}
+
+priv fn parse_embedding_input(cur: std.json.Cursor, messages_only: bool) -> EmbeddingInput fails { std.json.Bad, Error } {
+    if !messages_only && cur.kind()? is .Str {
+        return .Texts { items: [parse_embedding_text(cur)?] }
+    }
+    let arr = cur
+    if !(cur.kind()? is .Array) {
+        fail Error.BadRequest { msg: "expected an embedding input array" }
+    }
+    let .Some(first) = arr.next_elem()? else {
+        fail Error.BadRequest { msg: "embedding input must not be empty" }
+    }
+    // A flat list of IDs or messages is one prompt. A nested list batches prompts.
+    match first.kind()? {
+        .Str if !messages_only => .Texts { items: parse_embedding_batch(cur, parse_embedding_text)? }
+        .Number if !messages_only => .TokenIds { items: [parse_embedding_tokens(cur)?] }
+        .Object => .Messages { items: [parse_embedding_messages(cur)?] }
+        .Array => {
+            if !messages_only && first.index(0)?.kind()? is .Number {
+                return .TokenIds { items: parse_embedding_batch(cur, parse_embedding_tokens)? }
+            }
+            .Messages { items: parse_embedding_batch(cur, parse_embedding_messages)? }
+        }
+        _ => fail Error.BadRequest { msg: "invalid embedding input type" }
+    }
 }
 
 pub fn parse_embedding_request(body: [u8]) -> EmbeddingRequest fails { Error } {
@@ -152,7 +184,10 @@ pub fn parse_embedding_request(body: [u8]) -> EmbeddingRequest fails { Error } {
         let fields = scan_embedding_fields(body)?
         let model = parse_model_field(body, fields.model)?
         let dimensions = parse_embedding_dimensions(body, fields.dimensions)?
-        parse_embedding_encoding_format(body, fields.encoding_format)?
+        let encoding_format = parse_embedding_encoding_format(body, fields.encoding_format)?
+        let add_generation_prompt = if opt_non_null_span(body, fields.add_generation_prompt)? is .Some(c) {
+            c.as_bool()?
+        } else { true }
 
         let input_cur = opt_non_null_span(body, fields.input)?
         let msgs_cur = opt_non_null_span(body, fields.messages)?
@@ -160,23 +195,17 @@ pub fn parse_embedding_request(body: [u8]) -> EmbeddingRequest fails { Error } {
             fail Error.BadRequest { msg: "cannot specify both 'input' and 'messages'" }
         }
         let input = if input_cur is .Some(ic) {
-            EmbeddingInput.Texts { items: parse_embedding_text_input(ic)? }
+            parse_embedding_input(ic, false)?
         } else if msgs_cur is .Some(mc) {
-            let (messages, image_urls) = parse_embedding_messages(mc)?
-            EmbeddingInput.Messages { messages, image_urls }
+            parse_embedding_input(mc, true)?
         } else {
             fail Error.BadRequest { msg: "missing required 'input' or 'messages'" }
         }
-        EmbeddingRequest { model, input, dimensions }
+        EmbeddingRequest { model, input, dimensions, encoding_format, add_generation_prompt }
     } catch {
         std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in embedding request" }
         _ => ?
     }
-}
-
-priv struct PreparedEmbeddingItem {
-    ids: Vec<u32>
-    images: Vec<core.Image>
 }
 
 priv fn default_system_message() -> tokenizer.PartMessage {
@@ -204,8 +233,10 @@ priv fn encode_embedding_messages(
     image_dir: str,
     image_input: Option<ImageInput>,
     max_seq_len: u32,
-) -> PreparedEmbeddingItem needs { std.sys.Fs, tokenizer.Encoding } fails { Error } {
-    let encoded = tokenizer.format_qwen3(messages, .{ enable_thinking: false, vl: true })
+    add_generation_prompt: bool,
+) -> core.PoolingItem needs { std.sys.Fs, tokenizer.Encoding } fails { Error } {
+    let options = tokenizer.Qwen3EncodeOptions { vl: true, add_generation_prompt }
+    let encoded = tokenizer.format_qwen3(messages, options)
     let ids = move encoded.token_ids
     // The embedding tokenizer appends this pooling token after the chat template.
     tokenizer.Encoding.append("<|endoftext|>", true, mut ids)
@@ -219,7 +250,19 @@ priv fn encode_embedding_messages(
         }
     }
     validate_prompt_ids(ids.view_of(), max_seq_len)?
-    PreparedEmbeddingItem { ids, images }
+    core.PoolingItem { ids, images }
+}
+
+// Resolve the actual control IDs even when image processing is disabled.
+priv fn embedding_media_ids(image_input: Option<ImageInput>) -> Vec<u32> needs { tokenizer.Encoding } {
+    let reserved: Vec<u32> = []
+    if image_input is .Some(image) { reserved.push(image.token) }
+    for marker in ["<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"] {
+        let ids: Vec<u32> = []
+        tokenizer.Encoding.append(marker, true, mut ids)
+        if ids.len() == 1 { reserved.push(ids[0]) }
+    }
+    reserved
 }
 
 priv fn prepare_embedding_items(
@@ -227,10 +270,12 @@ priv fn prepare_embedding_items(
     image_dir: str,
     image_input: Option<ImageInput>,
     max_seq_len: u32,
-) -> Vec<PreparedEmbeddingItem> needs { std.sys.Fs, tokenizer.Encoding } fails { Error } {
+    vocab_size: u32 = 0u32,
+) -> Vec<core.PoolingItem> needs { std.sys.Fs, tokenizer.Encoding } fails { Error } {
+    let add_generation_prompt = req.add_generation_prompt
     match move req.input {
         .Texts { items } => {
-            let out: Vec<PreparedEmbeddingItem> = Vec.with_capacity(items.len())
+            let out: Vec<core.PoolingItem> = Vec.with_capacity(items.len())
             for text in move items {
                 let msgs: Vec<tokenizer.PartMessage> = [
                     default_system_message(),
@@ -239,14 +284,43 @@ priv fn prepare_embedding_items(
                         parts: [tokenizer.ContentPart.Text { text: move text }],
                     },
                 ]
-                out.push(encode_embedding_messages(msgs.view_of(), [], image_dir, image_input, max_seq_len)?)
+                out.push(encode_embedding_messages(msgs.view_of(), [], image_dir, image_input, max_seq_len, add_generation_prompt)?)
             }
             out
         }
-        .Messages { messages, image_urls } => {
-            let full = with_default_embedding_system(move messages)
-            let item = encode_embedding_messages(full.view_of(), image_urls.view_of(), image_dir, image_input, max_seq_len)?
-            [item]
+        .TokenIds { items } => {
+            // Pre-tokenized prompts are complete, including any desired pooling token.
+            let media_ids = embedding_media_ids(image_input)
+            let out: Vec<core.PoolingItem> = Vec.with_capacity(items.len())
+            for ids in move items {
+                validate_prompt_ids(ids.view_of(), max_seq_len)?
+                for id in ids {
+                    if id >= vocab_size {
+                        fail Error.BadRequest { msg: "token ID $id is outside the model vocabulary" }
+                    }
+                    if media_ids.contains(id) {
+                        fail Error.BadRequest { msg: "media placeholders require image content in a message" }
+                    }
+                }
+                out.push(core.PoolingItem { ids: move ids, images: [] })
+            }
+            out
+        }
+        .Messages { items } => {
+            let out: Vec<core.PoolingItem> = Vec.with_capacity(items.len())
+            let image_bytes = 0u64
+            for chat in move items {
+                let full = with_default_embedding_system(move chat.part_messages)
+                let item = encode_embedding_messages(
+                    full.view_of(), chat.image_urls.view_of(), image_dir, image_input, max_seq_len, add_generation_prompt,
+                )?
+                for image in item.images { image_bytes += image.bytes.len() }
+                if image_bytes > 16777216u64 {
+                    fail Error.BadRequest { msg: "combined image size exceeds 16 MiB" }
+                }
+                out.push(move item)
+            }
+            out
         }
     }
 }
@@ -255,6 +329,7 @@ pub fn encode_embeddings_response_json(
     model_id: str,
     embeddings: [Vec<f32>],
     prompt_tokens: u64,
+    encoding_format: EmbeddingEncodingFormat = .Float,
 ) -> str fails { Error } {
     let total_floats = 0u64
     for vec in embeddings {
@@ -265,7 +340,8 @@ pub fn encode_embeddings_response_json(
             }
         }
     }
-    let w = std.json.Writer.with_capacity(256u64 + total_floats * 12u64)
+    let bytes_per_float = if encoding_format is .Base64 { 6u64 } else { 12u64 }
+    let w = std.json.Writer.with_capacity(256u64 + total_floats * bytes_per_float)
     w.begin_object()
     w.field_str("object", "list")
     w.key("data")
@@ -274,12 +350,20 @@ pub fn encode_embeddings_response_json(
         w.begin_object()
         w.field_str("object", "embedding")
         w.field_u64("index", i)
-        w.key("embedding")
-        w.begin_array()
-        for v in embeddings[i] {
-            w.f32(v)
+        if encoding_format is .Base64 {
+            let bytes = std.bytes.Bytes.with_capacity(embeddings[i].len() * 4)
+            for v in embeddings[i] {
+                bytes.push_u32_le(std.f32.to_bits(v))
+            }
+            w.field_str("embedding", std.enc.base64_str(bytes.view_of(), .Standard))
+        } else {
+            w.key("embedding")
+            w.begin_array()
+            for v in embeddings[i] {
+                w.f32(v)
+            }
+            w.end_array()
         }
-        w.end_array()
         w.end_object()
     }
     w.end_array()
@@ -322,23 +406,17 @@ priv fn execute_embeddings(
         }
     }
     let dims = req.dimensions
-    let prepared = prepare_embedding_items(move req, image_dir, image_input, max_seq_len)?
-    let vectors: Vec<Vec<f32>> = Vec.with_capacity(prepared.len())
-    let prompt_tokens = 0u64
-    for item in prepared {
-        let vec = try {
-            core.LoadedModel.embed(model, item.ids.view_of(), item.images.view_of(), dims)?
-        } catch {
-            core.EngineError.InvalidConfig { msg } => fail Error.BadRequest { msg }
-            e => fail Error.Internal { msg: "$e" }
-        }
-        if vec.len() != dims.to_u64() {
-            fail Error.Internal { msg: "backend returned ${vec.len()} embedding values, expected $dims" }
-        }
-        prompt_tokens += item.ids.len()
-        vectors.push(move vec)
+    let encoding = req.encoding_format
+    let items = prepare_embedding_items(move req, image_dir, image_input, max_seq_len, model.meta.config.vocab_size)?
+    let vectors = try {
+        model.embed_batch(items.view_of(), dims, engine.DEFAULT_CONCURRENT)?
+    } catch {
+        core.EngineError.InvalidConfig { msg } => fail Error.BadRequest { msg }
+        e => fail Error.Internal { msg: "$e" }
     }
-    let out = encode_embeddings_response_json(model_id, vectors.view_of(), prompt_tokens)?
+    let prompt_tokens = 0u64
+    for item in items { prompt_tokens += item.ids.len() }
+    let out = encode_embeddings_response_json(model_id, vectors.view_of(), prompt_tokens, encoding)?
     json_reply(200u16, move out)
 }
 

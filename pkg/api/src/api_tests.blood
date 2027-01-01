@@ -336,6 +336,7 @@ priv fn pcm_wav(bytes: u32) -> Vec<u8> {
 }
 
 priv struct TestLlmServerOpts {
+    embedding: Option<EmbeddingCodec> = .None
     protocol: core.ChatProtocolKind = .Qwen3ChatML
     image_input: Option<ImageInput> = .None
     image_dir: str = ""
@@ -347,13 +348,24 @@ priv struct TestLlmServerOpts {
     defaults: GenerationDefaults = GenerationDefaults {}
 }
 
+priv fn recv_generation(ch: std.sync.Channel<engine.Command>) -> engine.Request fails { std.sync.ChannelClosed } {
+    match move engine.Command.unpack(ch.recv()?) {
+        .Ok(req) => move req
+        .Err(r) => {
+            engine.PoolingRequest.close(move r)
+            assert false
+            fail std.sync.ChannelClosed {}
+        }
+    }
+}
+
 priv struct LoopbackServerFixture {
     tok_shared: std.sync.Shared<tokenizer.Tokenizer>
     port: u16
     handle: http.ServerHandle
     srv_ch: std.sync.Channel<http.BoundServer>
-    cmd_ch: std.sync.Channel<engine.Request>
-    cmd_tx: std.sync.Sink<engine.Request>
+    cmd_ch: std.sync.Channel<engine.Command>
+    cmd_tx: std.sync.Sink<engine.Command>
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>
@@ -379,7 +391,7 @@ priv fn loopback_fixture_new(
         .Err(.Full { item }) => http.BoundServer.close(move item)
         .Err(.Closed { item }) => http.BoundServer.close(move item)
     }
-    let cmd_ch = std.sync.Channel.new<engine.Request>(cmd_cap)
+    let cmd_ch = std.sync.Channel.new<engine.Command>(cmd_cap)
     let cmd_tx = cmd_ch.sink()
     LoopbackServerFixture {
         tok_shared: std.sync.Shared.new(tok.clone()),
@@ -453,6 +465,7 @@ priv fn loopback_run_with_adapters(
             opts.defaults,
             false,
             opts.lora_names,
+            opts.embedding.clone(),
         )
         if err is .Some(msg) {
             std.sys.Stdio.eprintln("HTTP test server error: $msg")
@@ -476,7 +489,7 @@ priv fn loopback_shutdown(fix: LoopbackServerFixture) {
 }
 
 priv fn loopback_assert_no_leaked_flights(fix: LoopbackServerFixture) {
-    let leaked = std.sync.Shared.with_mutex(fix.flights, { fs => fs.items.len() + fs.pending_preproc.len() })
+    let leaked = std.sync.Shared.with_mutex(fix.flights, { fs => fs.items.len() + fs.embeddings.len() + fs.pending_cpu.len() })
     assert leaked == 0u64
 }
 
@@ -485,7 +498,7 @@ priv fn loopback_fixture_close(move fix: LoopbackServerFixture) needs { std.sys.
         tok_shared, port: _, handle, srv_ch, cmd_ch, cmd_tx, health, flights, vocab_cache,
     } = move fix
     std.sync.Sink.release(move cmd_tx)
-    std.sync.Channel.close_drain(move cmd_ch, { move r => engine.Request.drop_unused(move r) })
+    std.sync.Channel.close_drain(move cmd_ch, { move r => engine.Command.drop_unused(move r) })
     std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
     handle.release()
     std.sync.Shared.release(move tok_shared)
@@ -616,7 +629,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
             let engine_hits = std.sync.Shared.new_atomic<u64>(0u64)
             defer std.sync.Shared.release_atomic(move engine_hits)
             let t_engine = fork {
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_hits, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
                     engine.Request.drop_unused(move req)
                     fix.handle.wake()
@@ -932,10 +945,10 @@ test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming retur
             [1u32], 1u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), dummy_ev.sink(),
         )
-        match fix.cmd_ch.try_send(move dummy_req) {
+        match fix.cmd_ch.try_send(engine.Command.generate(move dummy_req)) {
             .Ok(()) => ()
-            .Err(.Full { item }) => { engine.Request.drop_unused(move item); assert false }
-            .Err(.Closed { item }) => { engine.Request.drop_unused(move item); assert false }
+            .Err(.Full { item }) => { engine.Command.drop_unused(move item); assert false }
+            .Err(.Closed { item }) => { engine.Command.drop_unused(move item); assert false }
         }
 
         scope {
@@ -1152,7 +1165,7 @@ test "HTTP worker path forwards encoded prefix_hints into engine.Request" {
 
         scope {
             let t_engine = fork {
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     record_captured_prompt(captured, req.prompt_ids.view_of(), req.prefix_hints.view_of())
                     let _ = req.tx.try_send(engine.TokenEvent.Done {
                         reason: core.FinishReason.Stop,
@@ -1212,7 +1225,7 @@ priv fn wait_flights_counts(
     want_items: u64,
 ) -> bool needs { std.sys.Clock } {
     for _ in 0u64..2000u64 {
-        let (p, i) = std.sync.Shared.with_mutex(flights, { st => (st.pending_preproc.len(), st.items.len()) })
+        let (p, i) = std.sync.Shared.with_mutex(flights, { st => (st.pending_cpu.len(), st.items.len() + st.embeddings.len()) })
         if p == want_pending && i == want_items { return true }
         std.sys.Clock.sleep(std.time.millis(1i64))
     }
@@ -1254,7 +1267,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
 
         let ok = scope {
             let t_engine = fork {
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_seen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
                     let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_mode, { a => a.load(std.sync.Ordering.Acquire) })
                     if m == 1u64 {
@@ -1282,7 +1295,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let wrong_model: [u8] = r#"{"model":"nonexistent","messages":[{"role":"user","content":"second"}]}"#
             let constrained_body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"first"}],"response_format":{"type":"json_object"}}"#
 
-            // 1. Block request 1 strictly inside worker preprocessing (`pending_preproc=1, items=0`,
+            // 1. Block request 1 strictly inside worker preprocessing (`pending_cpu=1, items=0`,
             //    engine_seen=0) by holding the decoupled VocabCache mutex. This simultaneously proves
             //    (a) max_queue reserves before preprocessing and rejects overflow with 429 before
             //    parsing, and (b) cold VocabCache initialization never blocks the HTTP reactor.
@@ -1319,7 +1332,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let vc_explicit_release = std.tasks.Task.join_ok<bool>(move t_hold_vc)
             let preproc_done_ok = std.tasks.Task.join_ok<bool>(move t_preproc)
 
-            // 2. Client disconnect strictly during `pending_preproc` frees the slot immediately while
+            // 2. Client disconnect strictly during `pending_cpu` frees the slot immediately while
             //    VocabCache mutex is still held, and an unconstrained request can proceed on another worker.
             let preproc_disc_ok = if preproc_window_ok && vc_explicit_release && preproc_done_ok && wait_flights_idle(fix.flights) {
                 std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_locked, { a => a.store(0u64, std.sync.Ordering.Release) })
@@ -1352,7 +1365,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                 false
             }
 
-            // 3. Block the single max_queue=1 slot in the engine (`items=1, pending_preproc=0`);
+            // 3. Block the single max_queue=1 slot in the engine (`items=1, pending_cpu=0`);
             //    verify a second valid request and an invalid-model request both get 429 BEFORE preprocessing.
             let seen_before_items = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) })
             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(1u64, std.sync.Ordering.Release) })
@@ -1786,7 +1799,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
 
         scope {
             let t_engine = fork {
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_mode, { a => a.load(std.sync.Ordering.Acquire) })
                     if m == 0u64 {
                         for _ in 0u64..18u64 {
@@ -1955,7 +1968,7 @@ test "LoRA aliases appear in /v1/models, route to adapter_id 0/1/2, echo request
             let t_engine = fork {
                 let adapters_ref = seen_adapters.share()
                 defer std.sync.Shared.release_mutex(move adapters_ref)
-                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     let aid = req.adapter_id
                     std.sync.Shared.with_mutex(adapters_ref, { mut v => v.push(aid) })
                     if req.max_new_tokens > 0u32 {

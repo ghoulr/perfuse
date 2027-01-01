@@ -39,7 +39,8 @@ __global__ void apply_logit_mask_kernel(
     T* row = logits + static_cast<size_t>(s) * vocab_size;
     const T neg_inf = neg_inf_val<T>();
 
-    for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
+    // Split wide rows across blocks without changing the packed mask stride.
+    for (unsigned i = blockIdx.y * blockDim.x + threadIdx.x; i < unsigned(vocab_size); i += gridDim.y * blockDim.x) {
         const uint32_t word = row_mask[i >> 5];
         if (((word >> (i & 31)) & 1u) == 0u) {
             row[i] = neg_inf;

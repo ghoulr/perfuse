@@ -197,21 +197,24 @@ priv fn flight_cancel_and_close(move f: FlightState) {
 
 priv linear struct FlightsStore {
     items: Vec<FlightState>
-    pending_preproc: Set<u64>
+    embeddings: Vec<EmbeddingFlight>
+    pending_cpu: Set<u64>
     next_seq: u64
 }
 
 priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
     std.sync.Shared.new_mutex(FlightsStore {
         items: Vec.new_linear<FlightState>(),
-        pending_preproc: Set.new<u64>(),
+        embeddings: Vec.new_linear<EmbeddingFlight>(),
+        pending_cpu: Set.new<u64>(),
         next_seq: 1u64,
     })
 }
 
 priv fn flights_store_drop(move s: std.sync.Shared<std.sync.Mutex<FlightsStore>>) {
     std.sync.Shared.release_mutex_with(move s, { move store =>
-        let FlightsStore { items, .. } = move store
+        let FlightsStore { items, embeddings, .. } = move store
+        std.Vec.drain_with(move embeddings, { move f => detach_embedding(move f).cancel() })
         std.Vec.drain_with(move items, { move f => flight_cancel_and_close(move f) })
     })
 }
@@ -857,6 +860,7 @@ priv fn prepare_images(
 }
 
 priv struct LlmPreprocConfig {
+    embedding: Option<EmbeddingCodec> = .None
     trace_timing: bool = false
     image_input: Option<ImageInput>
     image_dir: str
@@ -906,7 +910,7 @@ priv fn validate_prompt_ids(prompt_ids: [u32], max_seq_len: u32) fails { Error }
 /// release the channel and offload job outside it.
 priv fn take_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fid: u64) -> Option<FlightState> {
     std.sync.Shared.with_mutex(flights, { mut st =>
-        if st.pending_preproc.remove(fid) { return Option<FlightState>.None }
+        if st.pending_cpu.remove(fid) { return Option<FlightState>.None }
         for i in 0u64..st.items.len() {
             if st.items[i].id == fid {
                 return (try st.items.swap_remove(i)).ok()
@@ -919,14 +923,14 @@ priv fn take_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fid:
 priv fn rollback_failed_enqueue(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     fid: u64,
-    move item: engine.Request,
+    move item: engine.Command,
     move sse_job: Option<http.OffloadJob<http.Outcome>>,
     err: Error,
 ) {
     // Roll back FlightState BEFORE dropping item (which closes ev_ch) so the reactor
     // cannot observe ChannelClosed and return 500 before we answer 429/500.
     let detached = take_flight(flights, fid)
-    engine.Request.drop_unused(move item)
+    engine.Command.drop_unused(move item)
     let .Some(f) = move detached else {
         cancel_opt_job(move sse_job)
         return
@@ -944,14 +948,14 @@ priv fn rollback_failed_enqueue(
 }
 
 /// Submits a preprocessed worker request to the inference engine.
-/// Atomically converts the pre-reserved `pending_preproc` slot into a registered `FlightState`
+/// Atomically converts the pre-reserved `pending_cpu` slot into a registered `FlightState`
 /// (with `deferred_job` for non-streaming) under one mutex critical section BEFORE `cmd_tx.try_send`,
 /// rolling back if enqueueing fails. Returns whether the reactor must be woken.
 priv fn submit_generation(
     prepare_ns: u64,
     meta: http.RequestMeta,
     move prep: PreparedGeneration,
-    cmd_tx: std.sync.Sink<engine.Request>,
+    cmd_tx: std.sync.Sink<engine.Command>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     move job: http.OffloadJob<http.Outcome>,
 ) -> bool needs { std.sys.Clock } {
@@ -1007,9 +1011,9 @@ priv fn submit_generation(
     }
 
     // Single critical section: verify client is still open and hand off its reserved slot
-    // from `pending_preproc` to `items` BEFORE engine enqueue.
+    // from `pending_cpu` to `items` BEFORE engine enqueue.
     let registered = std.sync.Shared.with_mutex(flights, { mut st =>
-        if !st.pending_preproc.remove(fid) {
+        if !st.pending_cpu.remove(fid) {
             return false
         }
         let s = st.next_seq
@@ -1072,7 +1076,7 @@ priv fn submit_generation(
         return false
     }
 
-    match cmd_tx.try_send(move eng_req) {
+    match cmd_tx.try_send(engine.Command.generate(move eng_req)) {
         .Ok(()) => ()
         .Err(.Full { item }) => {
             rollback_failed_enqueue(
@@ -1252,12 +1256,17 @@ priv fn poll_deferred_non_stream_flights(
     completed
 }
 
-// ---- Independent CPU worker pool for LLM request preprocessing ------------
+// ---- CPU worker pool for preparation and embedding serialization ----------
+
+priv enum LlmPayload {
+    Prepare(http.Request)
+    Encode(EmbeddingOutput, Result<Vec<Vec<f32>>, core.EngineError>)
+}
 
 priv linear struct LlmWork {
     job: http.OffloadJob<http.Outcome>
     meta: http.RequestMeta
-    req: http.Request
+    payload: LlmPayload
 }
 
 priv struct LlmPoolState {
@@ -1492,15 +1501,15 @@ priv fn llm_state_try_submit(
                 let .Some(owned_req) = std.mem.replace(mut req_slot, Option<http.Request>.None) else {
                     return (.Some(http.Overloaded { in_flight: opts.max_in_flight, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option<http.OffloadJob<http.Outcome>>.Some(move job))
                 }
-                match work_ch.try_send(LlmWork { job: move job, meta, req: move owned_req }) {
+                match work_ch.try_send(LlmWork { job: move job, meta, payload: .Prepare(move owned_req) }) {
                     .Ok(()) => (Option<http.Overloaded>.None, Option<http.OffloadJob<http.Outcome>>.None)
                     .Err(send_err) => {
                         let back = match move send_err {
                             .Full { item } => move item
                             .Closed { item } => move item
                         }
-                        let LlmWork { job: back_job, meta: _, req: back_req } = move back
-                        req_slot = .Some(move back_req)
+                        let LlmWork { job: back_job, payload, .. } = move back
+                        if move payload is .Prepare(back_req) { req_slot = .Some(move back_req) }
                         (.Some(http.Overloaded { in_flight: opts.max_in_flight, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option<http.OffloadJob<http.Outcome>>.Some(move back_job))
                     }
                 }
@@ -1598,24 +1607,43 @@ priv fn llm_pool_recv(p: LlmWorkerPool) -> Option<LlmWork> {
     })
 }
 
+priv fn finish_cpu(
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, id: u64,
+    move job: http.OffloadJob<http.Outcome>, move reply: http.Response,
+) {
+    let open = std.sync.Shared.with_mutex(flights, { mut st => st.pending_cpu.remove(id) })
+    if open { let _ = job.complete(http.Outcome.Reply(move reply)) } else { job.cancel() }
+}
+
 priv fn llm_worker_loop(
     pool: LlmWorkerPool,
     cfg: LlmPreprocConfig,
     tok: tokenizer.Vocabulary,
-    cmd_tx: std.sync.Sink<engine.Request>,
+    cmd_tx: std.sync.Sink<engine.Command>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) needs { std.sys.Clock, std.sys.Fs, Language } {
     while !std.tasks.scope_cancelled() {
         let next = llm_pool_recv(pool)
         let .Some(work) = move next else { break }
-        let LlmWork { job, meta, req } = move work
-        let still_open = std.sync.Shared.with_mutex(flights, { st => st.pending_preproc.contains(meta.request_id) })
+        let LlmWork { job, meta, payload } = move work
+        let still_open = std.sync.Shared.with_mutex(flights, { st => st.pending_cpu.contains(meta.request_id) })
         if !still_open {
             job.cancel()
             continue
         }
+        let req = match move payload {
+            .Prepare(r) => move r
+            .Encode(output, result) => {
+                finish_cpu(flights, meta.request_id, move job, embedding_reply(output, move result))
+                continue
+            }
+        }
         let body = req.body_bytes()
+        if meta.route_id == EMBED_ROUTE {
+            submit_embedding(body, cfg, meta, move job, cmd_tx, flights)
+            continue
+        }
         let prepare_ns = if cfg.trace_timing { std.sys.Clock.now() } else { 0u64 }
         let prep_res: Result<PreparedGeneration, Error> = try {
             let prep = if meta.route_id == 3u32 {
@@ -1628,14 +1656,7 @@ priv fn llm_worker_loop(
             err => Result<PreparedGeneration, Error>.Err(err)
         }
         match move prep_res {
-            .Err(err) => {
-                let open = std.sync.Shared.with_mutex(flights, { mut st => st.pending_preproc.remove(meta.request_id) })
-                if open {
-                    let _ = job.complete(http.Outcome.Reply(error_reply(err)))
-                } else {
-                    job.cancel()
-                }
-            }
+            .Err(err) => finish_cpu(flights, meta.request_id, move job, error_reply(err))
             .Ok(prep) => {
                 if submit_generation(prepare_ns, meta, move prep, cmd_tx, flights, move job) {
                     llm_pool_wake(pool)
@@ -1649,7 +1670,7 @@ priv fn llm_pool_run(
     pool: LlmWorkerPool,
     cfg_shared: std.sync.Shared<LlmPreprocConfig>,
     tok_shared: std.sync.Shared<tokenizer.Vocabulary>,
-    cmd_tx: std.sync.Sink<engine.Request>,
+    cmd_tx: std.sync.Sink<engine.Command>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Language } {
@@ -1670,9 +1691,10 @@ priv fn llm_pool_run(
                 defer flights_store_drop(move wf)
                 let wvc = vocab_cache.share()
                 defer vocab_cache_drop(move wvc)
-                let cfg_local = std.sync.Shared.with<LlmPreprocConfig, LlmPreprocConfig>(wcfg, { x => x.clone() })
-                std.sync.Shared.with<tokenizer.Vocabulary, ()>(wt, { vocab =>
-                    llm_worker_loop(wp, cfg_local, vocab, wtx, wf, wvc)
+                std.sync.Shared.with<LlmPreprocConfig, ()>(wcfg, { cfg =>
+                    std.sync.Shared.with<tokenizer.Vocabulary, ()>(wt, { vocab =>
+                        llm_worker_loop(wp, cfg, vocab, wtx, wf, wvc)
+                    })
                 })
             }
             tasks.push_linear(move t)
@@ -1689,6 +1711,7 @@ priv fn llm_pool_run(
 priv layer PerfuseWorkerLane(
     llm_pool: LlmWorkerPool,
     asr_enabled: bool,
+    embeddings_enabled: bool,
     max_queue: u64,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     asr_cancel: std.sync.Shared<AsrCancelState>,
@@ -1701,7 +1724,9 @@ priv layer PerfuseWorkerLane(
     }
 
     fn max_response_bytes() -> u64 {
-        http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
+        if !embeddings_enabled { return http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+        // Allow a signed f32 with exponent and separator, per-row metadata and the envelope.
+        MAX_EMBEDDING_BATCH_SIZE * (20u64 * DEFAULT_EMBEDDING_DIMENSIONS.to_u64() + 128u64) + 4096u64
     }
 
     fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
@@ -1745,10 +1770,10 @@ priv layer PerfuseWorkerLane(
         // Reserve a slot under `max_queue` BEFORE worker preprocessing so saturated queues
         // return HTTP 429 without parsing, tokenizing, compiling grammars, or decoding images.
         let admitted = std.sync.Shared.with_mutex(flights, { mut st =>
-            if st.items.len() + st.pending_preproc.len() >= max_queue {
+            if st.items.len() + st.embeddings.len() + st.pending_cpu.len() >= max_queue {
                 false
             } else {
-                let _ = st.pending_preproc.insert(meta.request_id)
+                let _ = st.pending_cpu.insert(meta.request_id)
                 true
             }
         })
@@ -1762,7 +1787,7 @@ priv layer PerfuseWorkerLane(
         match llm_pool_try_submit(llm_pool, reactor_id, conn, meta, move req) {
             .Ok(()) => .Ok(())
             .Err((ov, back_req)) => {
-                std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+                std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_cpu.remove(meta.request_id) })
                 .Err((ov, move back_req))
             }
         }
@@ -1775,6 +1800,9 @@ priv layer PerfuseWorkerLane(
         }
         count += llm_pool_drain_into(llm_pool, reactor_id, mut out)
         count += poll_deferred_non_stream_flights(flights, tok, mut out)
+        if embeddings_enabled {
+            std.sync.Shared.with<LlmPoolInner, ()>(llm_pool.inner, { inn => poll_embeddings(flights, inn.work_ch) })
+        }
         count
     }
 
@@ -1798,10 +1826,18 @@ priv layer OpenAiExchange(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     asr_cancel: std.sync.Shared<AsrCancelState>,
     live: std.sync.Channel<LiveUpgrade>,
+    embedding: Option<EmbeddingRoute>,
 ): http.Exchange needs { asr.Backend, OutputCodec } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let llm_max_body = derive_llm_max_body(max_seq_len, vision_enabled)
+        if embedding is .Some(e) {
+            let limit = derive_llm_max_body(e.max_seq_len, e.image_input.is_some())
+            b.add(http.Method.Post, "/v1/embeddings", EMBED_ROUTE, http.RoutePolicy {
+                body_plan: http.BodyPlan.Worker { max_bytes: .Some(limit) }, max_body: .Some(limit),
+            })?
+            b.add(http.Method.Options, "/v1/embeddings", 12u32)?
+        }
         if asr_enabled && !asr.Backend.model_id().is_empty() {
             b.add(
                 http.Method.Post,
@@ -1871,10 +1907,10 @@ priv layer OpenAiExchange(
                 let asr_ok = if asr_enabled { asr.Backend.is_healthy() } else { true }
                 http.Outcome.Reply(health_reply(asr_enabled, h, asr_ok, snapshot))
             }
-            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id(), lora_names.view_of())))
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id(), lora_names.view_of(), if embedding is .Some(e) { e.model_id.clone() } else { "" })))
             3u32 | 4u32 => http.Outcome.Reply(error_reply(Error.Internal { msg: "generation worker lane is not active" }))
             10u32 => live_upgrade(req) ?? http.Outcome.Abort
-            5u32 | 6u32 | 7u32 | 9u32 => http.Outcome.Reply(http.Response.status(204u16))
+            5u32 | 6u32 | 7u32 | 9u32 | 12u32 => http.Outcome.Reply(http.Response.status(204u16))
             _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
         }
     }
@@ -1920,6 +1956,8 @@ priv layer OpenAiExchange(
             if !(reason is http.StreamCloseReason.Overflow) {
                 asr_cancel_on_close(asr_cancel, meta.request_id)
             }
+        } else if meta.route_id == EMBED_ROUTE {
+            if take_embedding(flights, meta.request_id) is .Some(f) { detach_embedding(move f).cancel() }
         } else if meta.route_id == 3u32 || meta.route_id == 4u32 {
             remove_flight(flights, meta.request_id)
         }
@@ -1990,7 +2028,7 @@ priv fn run_llm_reactor(
     preproc_cfg_shared: std.sync.Shared<LlmPreprocConfig>,
     tok_shared: std.sync.Shared<tokenizer.Vocabulary>,
     tok_copy: tokenizer.Vocabulary,
-    tx: std.sync.Sink<engine.Request>,
+    tx: std.sync.Sink<engine.Command>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
@@ -2038,10 +2076,13 @@ priv fn run_llm_reactor(
             defer vocab_cache_drop(move vc_run)
             llm_pool_run(lp_run, cfg_run, ts_run, tx_run, fl_run, vc_run)
         }
+        let route = std.sync.Shared.with<LlmPreprocConfig, Option<EmbeddingRoute>>(preproc_cfg_shared, { cfg =>
+            if cfg.embedding is .Some(e) { Option<EmbeddingRoute>.Some(e.route.clone()) } else { Option<EmbeddingRoute>.None }
+        })
         let run_err = provide {
-            OpenAiExchange(llm_pool, vision_enabled, model_id, lora_names, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
+            OpenAiExchange(llm_pool, vision_enabled, model_id, lora_names, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live, route),
             http.Ticker.None,
-            PerfuseWorkerLane(llm_pool, asr_enabled && !asr.Backend.model_id().is_empty(), max_queue, flights, asr_cancel, tok_copy),
+            PerfuseWorkerLane(llm_pool, asr_enabled && !asr.Backend.model_id().is_empty(), route.is_some(), max_queue, flights, asr_cancel, tok_copy),
             http.PipeLane.None,
         } {
             run_bound_server(move worker_srv, move worker_sig)
@@ -2069,7 +2110,7 @@ priv fn run_reactor_with_protocol(
     effective_max_seq: u32,
     max_queue: u64,
     tok_shared: std.sync.Shared<tokenizer.Vocabulary>,
-    tx: std.sync.Sink<engine.Request>,
+    tx: std.sync.Sink<engine.Command>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
@@ -2077,6 +2118,7 @@ priv fn run_reactor_with_protocol(
     defaults: GenerationDefaults,
     trace_timing: bool = false,
     lora_names: Vec<str> = [],
+    move embedding: Option<EmbeddingCodec> = .None,
 ) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2096,7 +2138,7 @@ priv fn run_reactor_with_protocol(
     defer llm_pool_release(move llm_pool)
 
     let preproc_cfg_shared = std.sync.Shared.new(LlmPreprocConfig {
-        trace_timing, image_input, image_dir: dir.clone(),
+        trace_timing, image_input, image_dir: dir.clone(), embedding: move embedding,
         model_id: model_id.clone(), lora_names: lora_names.clone(), max_seq_len: effective_max_seq, defaults,
     })
     defer std.sync.Shared.release(move preproc_cfg_shared)
@@ -2151,6 +2193,7 @@ pub fn serve_on_signals(
     tok: tokenizer.Tokenizer,
     move signals: std.sys.SignalWatcher,
     options: ServerOptions,
+    move embedding: Option<EmbeddingEndpoint> = .None,
 ) needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2164,6 +2207,7 @@ pub fn serve_on_signals(
 } fails { core.EngineError } {
     let caps = model.meta.capabilities()
     let .Some(protocol) = caps.chat_protocol else {
+        close_embedding_endpoint(move embedding)
         core.LoadedModel.close(move model)
         std.sys.Signals.close(move signals) ?? ()
         fail core.EngineError.InvalidConfig { msg: "model requires explicit language adapters via serve_with_adapters" }
@@ -2173,13 +2217,13 @@ pub fn serve_on_signals(
     provide { tokenizer.Encoding.CachedBpe(tok, cache) } {
         match protocol {
             .Qwen3ChatML if caps.has_vision => provide { PromptFormatter.Qwen3(true), OutputCodec.Qwen3Vl } {
-                serve_with_adapters(move model, tok.vocab, move signals, options)?
+                serve_with_adapters(move model, tok.vocab, move signals, options, move embedding)?
             }
             .Qwen3ChatML => provide { PromptFormatter.Qwen3(false), OutputCodec.Text } {
-                serve_with_adapters(move model, tok.vocab, move signals, options)?
+                serve_with_adapters(move model, tok.vocab, move signals, options, move embedding)?
             }
             .Qwen4XmlTools => provide { PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
-                serve_with_adapters(move model, tok.vocab, move signals, options)?
+                serve_with_adapters(move model, tok.vocab, move signals, options, move embedding)?
             }
         }
     }
@@ -2192,6 +2236,7 @@ pub fn serve_with_adapters(
     tok: tokenizer.Vocabulary,
     move signals: std.sys.SignalWatcher,
     options: ServerOptions,
+    move embedding: Option<EmbeddingEndpoint> = .None,
 ) needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2220,10 +2265,12 @@ pub fn serve_with_adapters(
             asr_enabled,
             asr.Backend.model_id(),
             asr.Backend.live_model_id(),
+            if embedding is .Some(e) { e.codec.route.model_id.clone() } else { "" },
         )?
     } catch {
         e => {
             core.LoadedModel.close(move model)
+            close_embedding_endpoint(move embedding)
             std.sys.Signals.close(move signals) ?? ()
             fail e
         }
@@ -2233,6 +2280,7 @@ pub fn serve_with_adapters(
         engine.PreparedEngine.prepare(move model, options.engine_cfg)?
     } catch {
         e => {
+            close_embedding_endpoint(move embedding)
             std.sys.Signals.close(move signals) ?? ()
             fail e
         }
@@ -2253,6 +2301,7 @@ pub fn serve_with_adapters(
     } catch {
         std.sys.IoError { .. } => {
             engine.PreparedEngine.close(move prepared)
+            close_embedding_endpoint(move embedding)
             std.sys.Signals.close(move signals) ?? ()
             fail core.EngineError.Io { msg: "failed to bind port ${options.port}" }
         }
@@ -2267,19 +2316,26 @@ pub fn serve_with_adapters(
     let default_sampling = defaults.sampling
     let max_tok_str = if defaults.max_tokens is .Some(n) { "$n" } else { "${DEFAULT_CHAT_MAX_TOKENS}/${DEFAULT_COMPLETION_MAX_TOKENS}" }
     std.sys.Stdio.eprintln("perfuse: listening on http://${host_str}:${bound_port} (model=${options.model_id}, max_seq_len=${effective_max_seq}, active_kv_tokens=${kv_cap}, max_concurrent=${options.engine_cfg.max_concurrent}, asr=${asr_enabled}, max_batched_tokens=${options.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix, vision_caching=$vision_caching, host_l2_tokens=$host_l2, temperature=${default_sampling.temperature}, top_p=${default_sampling.top_p}, top_k=${default_sampling.top_k}, seed=${default_sampling.seed}, max_tokens=$max_tok_str)")
-    let cmd_ch = std.sync.Channel.new<engine.Request>(max_queue)
+    let cmd_ch = std.sync.Channel.new<engine.Command>(max_queue)
     let cmd_tx = cmd_ch.sink()
     defer std.sync.Sink.release(move cmd_tx)
     let wake_handle = handle.share()
     defer http.ServerHandle.release(move wake_handle)
 
-    let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
-    match srv_ch.try_send(move srv) {
-        .Ok(()) => ()
-        .Err(.Full { item }) => http.BoundServer.close(move item)
-        .Err(.Closed { item }) => http.BoundServer.close(move item)
+    let (pool_model, codec) = match move embedding {
+        .None => (Option<core.LoadedModel>.None, Option<EmbeddingCodec>.None)
+        .Some(endpoint) => {
+            let EmbeddingEndpoint { model: pool, codec } = move endpoint
+            (Option<core.LoadedModel>.Some(move pool), Option<EmbeddingCodec>.Some(move codec))
+        }
     }
-    defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+    let srv_ch = std.sync.Channel.new<(http.BoundServer, Option<EmbeddingCodec>)>(1u64)
+    match srv_ch.try_send((move srv, move codec)) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => { let (s, _) = move item; http.BoundServer.close(move s) }
+        .Err(.Closed { item }) => { let (s, _) = move item; http.BoundServer.close(move s) }
+    }
+    defer std.sync.Channel.close_drain(move srv_ch, { move pair => let (s, _) = move pair; http.BoundServer.close(move s) })
 
     let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
     match sig_ch.try_send(move signals) {
@@ -2327,14 +2383,15 @@ pub fn serve_with_adapters(
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
             let lora_names = std.sync.Shared.with<Vec<str>, Vec<str>>(lora_ref, { v => v.clone() })
 
-            let srv_res: Option<http.BoundServer> = try {
-                Option<http.BoundServer>.Some(srv_ch.recv()?)
+            let srv_res: Option<(http.BoundServer, Option<EmbeddingCodec>)> = try {
+                Option<(http.BoundServer, Option<EmbeddingCodec>)>.Some(srv_ch.recv()?)
             } catch {
-                std.sync.ChannelClosed { .. } => Option<http.BoundServer>.None
+                std.sync.ChannelClosed { .. } => Option<(http.BoundServer, Option<EmbeddingCodec>)>.None
             }
             let out_err = match move srv_res {
                 .None => Option<str>.Some("failed to hand off bound server")
-                .Some(worker_srv) => {
+                .Some(pair) => {
+                    let (worker_srv, codec) = move pair
                     let sig_res: Option<std.sys.SignalWatcher> = try {
                         Option<std.sys.SignalWatcher>.Some(sig_ch.recv()?)
                     } catch {
@@ -2370,6 +2427,7 @@ pub fn serve_with_adapters(
                                 defaults,
                                 trace_timing,
                                 lora_names,
+                                move codec,
                             )
                         }
                     }
@@ -2380,7 +2438,7 @@ pub fn serve_with_adapters(
         }
         // Main thread owns PreparedEngine + CUDA context until HTTP reactor exits and closes cmd_tx.
         provide { HttpNotifier(wake_handle, meter, health, options.trace_timing) } {
-            engine.PreparedEngine.run(move prepared, move cmd_ch)
+            engine.PreparedEngine.run(move prepared, move cmd_ch, move pool_model)
         }
         match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {
             .Ok(v) => v
