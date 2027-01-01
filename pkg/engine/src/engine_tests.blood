@@ -3543,6 +3543,9 @@ test "PrefixCachePolicy: PureKv vs RecurrentAnchor mode, hit resolution, capture
     assert p_large_host.plan_prefill_capture_target(512u64, 900u64, 0u64, 2048u64, [775u64], .Some(520u64), 16u64) == .Some(768u64)
     // A short prompt needs only its final replay boundary, not an extra system split.
     assert p_large_host.plan_prefill_capture_target(0, 121, 0, 2048, [85, 116], .None, 16) == .Some(112)
+    // Preserve replay after a new image or a useful amount of additional text.
+    assert p_large_host.plan_prefill_capture_target(278, 299, 278, 21, [294], .None, 16, 291, 278) == .Some(291)
+    assert p_large_host.plan_prefill_capture_target(278, 370, 278, 92, [365], .None, 16, 0, 278) == .Some(352)
 
     // 5. Stepped chunk grid: every chunk <= 8K, every 4K in (8K..32K], every 8K > 32K
     assert p_large_host.should_capture_chunk_anchor(2048u64, 65536u64, 0u64, 16u64)
@@ -9627,10 +9630,11 @@ priv fn TestDriver.run_single(
     move images: Vec<core.Image> = [],
     sampling: core.SamplingParams = core.SamplingParams.greedy(),
     move breakpoints: Vec<u64> = [],
+    move hints: Vec<u64> = [],
 ) -> (Vec<u32>, u64) needs { core.ModelRunner, Notifier } {
     let ch = std.sync.Channel.new<TokenEvent>(32u64)
     enqueue(Request.new(move prompt, max_new, sampling,
-        std.sync.Shared.new_atomic<bool>(false), ch.sink(), move images, .None, [], move breakpoints), mut d.waiting, mut d.next_id)
+        std.sync.Shared.new_atomic<bool>(false), ch.sink(), move images, .None, move hints, move breakpoints), mut d.waiting, mut d.next_id)
     while !d.idle() { let _ = d.step(model, cfg, false) }
     let (toks, fin, cached) = collect_events_with_cache(move ch)
     assert fin == .Some(.Length)
@@ -11179,6 +11183,33 @@ test "prefill-only hits and explicit breakpoints stay local to the LoRA adapter"
             while !d.idle() { let _ = d.step(model, cfg) }
             let (tokens, reason, cached) = collect_events_with_cache(move ch)
             assert tokens.is_empty() && reason == .Some(.Length) && cached == expected
+        }
+    }
+}
+
+test "a nearby replay hint keeps the explicit document breakpoint usable after a question changes" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(512, 16, 8192, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 2, host_cache_tokens: 0, max_num_batched_tokens: 256 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+        // Fill the GPU pool with unrelated replay anchors before warming the document.
+        for i in 1u32..5u32 {
+            let _ = d.run_single(model, cfg, make_prompt(1000 * i, 103), 2, [], greedy, [], [98])
+        }
+        let warm = make_prompt(10, 285)
+        warm[278] = 42
+        let (_, cold) = d.run_single(model, cfg, warm, 0, [], greedy, [278], [280])
+        assert cold == 0
+        for question in [1u32, 1, 2] {
+            let prompt = make_prompt(10, 299)
+            prompt[282] = question
+            let (_, cached) = d.run_single(model, cfg, prompt, 2, [], greedy, [278], [294])
+            assert cached >= 278
         }
     }
 }

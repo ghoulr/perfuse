@@ -2579,6 +2579,18 @@ priv fn seq_image_tail_boundary(s: SeqState, matched: u64, cache: EngineCache) -
     .Some(aligned)
 }
 
+// Planning and publication must agree on the same replay boundary.
+priv fn SeqState.capture_target(
+    s: SeqState, cache: EngineCache, start: u64, matched: u64, limit: u64, fork: Option<u64> = .None,
+) -> Option<u64> {
+    let n = std.slice.partition_point(s.breakpoints.view_of(), { pos => pos <= start })
+    let last = if n == 0 { 0u64 } else { s.breakpoints[n - 1] }
+    cache.policy.plan_prefill_capture_target(
+        start, s.prompt_len, matched, limit, s.prefix_hints.view_of(), fork, cache.block_size.to_u64(),
+        s.last_media_end.to_u64(), last,
+    )
+}
+
 priv fn want_chunk_anchor(s: SeqState, cache: EngineCache, pos: u64, last: u64) -> bool {
     let bs = cache.block_size.to_u64()
     if !cache.policy.should_capture_chunk_anchor(pos, s.prompt_len, last, bs) { return false }
@@ -2589,9 +2601,7 @@ priv fn want_chunk_anchor(s: SeqState, cache: EngineCache, pos: u64, last: u64) 
     let gap = s.min_anchor_gap
     if gap == 0u64 { return true }
     if pos - last < gap || s.prompt_len - pos < gap { return false }
-    cache.policy.plan_prefill_capture_target(
-        pos, s.prompt_len, last, gap, s.prefix_hints.view_of(), s.fork_capture_target, bs, s.last_media_end.to_u64(),
-    ).is_none()
+    s.capture_target(cache, pos, last, gap, s.fork_capture_target).is_none()
 }
 
 // Offsets are ordered by the rendered prompt, not by the original message order.
@@ -2618,16 +2628,7 @@ ensures { take => take <= max_take && (max_take == 0 || take > 0) } {
     if target > start { return std.num.min(capped, target - start) }
     let exact_fork = seq_exact_image_fork_target(s, cache)
     let policy_fork = if exact_fork.is_some() { Option<u64>.None } else { s.fork_capture_target }
-    let best = cache.policy.plan_prefill_capture_target(
-        start,
-        s.prompt_len,
-        matched,
-        capped,
-        s.prefix_hints.view_of(),
-        policy_fork,
-        bs,
-        s.last_media_end.to_u64(),
-    )
+    let best = s.capture_target(cache, start, matched, capped, policy_fork)
     if exact_fork is .Some(ft) {
         let end_limit = start + capped
         if ft > matched && ft > start && ft < s.prompt_len && ft <= end_limit {
@@ -3446,10 +3447,7 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache, required_anchor
         if explicit > comp { return (0, false, false) }
         if explicit == comp && comp > published { return (comp, need_anchor, true) }
         let exact_fork = seq_exact_image_fork_target(s, cache)
-        let hint = cache.policy.plan_prefill_capture_target(
-            prev_comp, s.prompt_len, s.cached_tokens, comp - prev_comp, s.prefix_hints.view_of(), .None,
-            bs, s.last_media_end.to_u64(),
-        )
+        let hint = s.capture_target(cache, prev_comp, s.cached_tokens, comp - prev_comp)
         if comp > std.num.max(published, eff_anchor) &&
             (exact_fork == .Some(comp) || hint == .Some(comp) ||
                 (need_anchor && seq_image_tail_boundary(s, s.cached_tokens, cache) == .Some(comp))) {
@@ -4810,9 +4808,7 @@ priv fn try_run_grouped_prefill(
 
     // Stop at the first requested anchor, or the last full page before the sampling tail.
     let grouped_end = if cache.prefix_enabled && cache.policy.needs_state_anchor() {
-        cache.policy.plan_prefill_capture_target(
-            start, total_prompt, s.cached_tokens, total_prompt - start, s.prefix_hints.view_of(), .None, bs.to_u64(),
-        ) ?? core.align_down_block(total_prompt, bs.to_u64())
+        s.capture_target(cache, start, s.cached_tokens, total_prompt - start) ?? core.align_down_block(total_prompt, bs.to_u64())
     } else {
         total_prompt
     }

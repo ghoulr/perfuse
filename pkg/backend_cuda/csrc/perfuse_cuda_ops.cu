@@ -332,7 +332,7 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
             c_bytes <= MAX_TUNE_SCRATCH_BYTES && (a_bytes + b_bytes + c_bytes) > 0 &&
             (a_bytes + b_bytes + c_bytes) <= MAX_TUNE_SCRATCH_BYTES;
     }
-    bool want_tune = !has_bias && scratch_fits && key.m >= 128 && ops >= (1LL << 26);
+    bool want_tune = key.kind != GemmKey::Stable && !has_bias && scratch_fits && key.m >= 128 && ops >= (1LL << 26);
     if (want_tune && owner_stream != nullptr) {
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
         if (hipStreamIsCapturing(owner_stream, &cap_st) != hipSuccess ||
@@ -546,23 +546,27 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         throw std::runtime_error("INT8 split-K requires 16-byte aligned halves");
     }
     const int k_part = split_k ? key.k / 2 : key.k;
+    int rows = key.m;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Even a single hipBLASLt kernel can rotate its K traversal between row
+    // tiles. Batch independent decode tiles over the padded scratch rows.
+    if (key.kind == GemmKey::Stable) rows = 16;
+#endif
     check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, k_part, key.n, key.k), "LayoutA");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, key.m, key.k), "LayoutB");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, rows, key.k), "LayoutB");
     const auto output_type = int8 ? CUDA_R_32I : key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, key.m, key.n), "LayoutC");
-    if (split_k) {
-        // Each input half keeps its original leading dimension. Outputs are disjoint.
-        const int batch = 2;
-        const int64_t out_stride = int64_t(key.m) * key.n;
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, rows, key.n), "LayoutC");
+    if (split_k || key.m > rows) {
+        const int batch = split_k ? 2 : (key.m + rows - 1) / rows;
         auto set_batch = [&](cublasLtMatrixLayout_t desc, int64_t stride) {
             check_cublas(cublasLtMatrixLayoutSetAttribute(
                 desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)), "LayoutBatchCount");
             check_cublas(cublasLtMatrixLayoutSetAttribute(
                 desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)), "LayoutBatchStride");
         };
-        set_batch(plan.a_desc, k_part);
-        set_batch(plan.b_desc, k_part);
-        set_batch(plan.c_desc, out_stride);
+        set_batch(plan.a_desc, split_k ? k_part : 0);
+        set_batch(plan.b_desc, split_k ? k_part : int64_t(rows) * key.k);
+        set_batch(plan.c_desc, int64_t(rows) * key.n);
     }
 
     cublasLtMatmulPreference_t pref = nullptr;

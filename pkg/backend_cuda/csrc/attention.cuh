@@ -58,6 +58,10 @@ struct OnlineSoftmax {
                     // Match masked tiles: an unmasked multiply can fuse with the
                     // subtraction of the softmax center when a chunk moves.
                     float scaled = RoundScale ? __fmul_rn(a, scale) : a * scale;
+#if defined(__HIP_PLATFORM_AMD__)
+                    // HIP can lower __fmul_rn to a contractible multiply.
+                    if constexpr (RoundScale) asm volatile("" : "+v"(scaled));
+#endif
                     a = visible(r, key) ? scaled : -INFINITY;
                     maximum = fmaxf(maximum, a);
                 }

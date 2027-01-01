@@ -134,6 +134,7 @@ pub fn PrefixCachePolicy.plan_prefill_capture_target(
     fork_target: Option<u64>,
     block_size: u64,
     media_end: u64 = 0u64,
+    last_breakpoint: u64 = 0u64,
 ) -> Option<u64> {
     if !p.needs_state_anchor() || block_size == 0u64 || max_chunk == 0u64 || computed >= prompt_len {
         return .None
@@ -146,6 +147,12 @@ pub fn PrefixCachePolicy.plan_prefill_capture_target(
         let page = align_down_block(h, block_size)
         let target = if h >= media_end { std.num.max(page, media_end) } else { page }
         if target <= matched || target <= computed || target >= prompt_len || target > end_limit { continue }
+        // A nearby replay checkpoint can evict the document boundary for a few
+        // extra tokens. Keep it only if it also covers new media.
+        let covers_media = last_breakpoint < media_end && media_end <= target
+        if last_breakpoint > 0 && target > last_breakpoint && target - last_breakpoint < p.min_fork_tokens && !covers_media {
+            continue
+        }
         // The final hint can protect a short sampling tail from later forks.
         // Keep the higher threshold for preamble hints.
         let replay = h == hints[hints.len() - 1u64] && target >= p.min_fork_tokens &&
