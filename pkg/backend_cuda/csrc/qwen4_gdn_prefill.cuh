@@ -14,7 +14,11 @@ using fp16 = __half;
 static constexpr int CHUNK_SIZE = 64;
 static constexpr int HEAD_DIM = 128;
 static constexpr int PREFILL_THRESHOLD = 16;
+#if defined(__HIP_PLATFORM_AMD__)
+static constexpr int CHUNK_WINDOW = 8; // 512 tokens per MALL-resident pass
+#else
 static constexpr int CHUNK_WINDOW = 16; // 1024 tokens per L2-resident pass
+#endif
 // Per-(chunk, hv) precomputed decay scalars: [0..63]=exp(G), [64..127]=exp(G_last-G), [128]=exp(G_last).
 static constexpr int G_SCALE_STRIDE = 132;
 
@@ -118,8 +122,15 @@ __device__ __forceinline__ void store_fp16x8_transposed_64(
     put2(6, v.w);
 }
 
+__device__ __forceinline__ float permlanex16_f32(float x) {
+    uint32_t u = __float_as_uint(x);
+    u = __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+    return __uint_as_float(u);
+}
+
 // Store a wave32 WMMA F32x8 accumulator tile [16x16] transposed as FP16 into dst_T[n][k],
 // where lane holds col = n_base + (lane & 15) and rows = k_base + 2*i + (lane >> 4).
+// Uses v_permlanex16_b32 for half-wave exchange (zero ds_bpermute_b32).
 template <int COLS>
 __device__ __forceinline__ void store_f32x8_transposed_16x16(
     fp16 (*dst_T)[COLS], int n_base, int k_base, const amd_wmma::F32x8& v, int lane
@@ -131,7 +142,7 @@ __device__ __forceinline__ void store_f32x8_transposed_16x16(
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float mine = hi_half ? v[j] : v[4 + j];
-        const float peer = __shfl_xor(mine, 16, 32);
+        const float peer = permlanex16_f32(mine);
         const float ev = hi_half ? peer : v[j];
         const float od = hi_half ? v[4 + j] : peer;
         h[j] = pack_f32_to_fp16x2_finite(ev, od);
@@ -1010,7 +1021,7 @@ struct StateScanSmem {
 // Each warp holds 16 dk rows x 32 dv cols of FP32 state S (16 regs/thread).
 // W/U/L stream via cp.async while raw Q/K and precomputed exp scales prefetch into registers
 // and write scaled values directly to smem (avoiding smem read-modify-write and all expf calls).
-// Grid: (num_seqs, NV, 4), Block: 256, Dynamic Smem: sizeof(StateScanSmem) (80 KiB / 81,920 B).
+// CUDA Grid: (num_seqs, NV, 4), HIP Grid: (4, NV, num_seqs), Block: 256, Dynamic Smem: sizeof(StateScanSmem).
 __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
     const fp16* __restrict__ q_norm,       // [T, NK, 128]
     const fp16* __restrict__ k_norm,       // [T, NK, 128]
@@ -1026,9 +1037,15 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
     const uint8_t* __restrict__ seq_resets,
     int c_begin, int c_end, int NK, int NV
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const int dv_base = static_cast<int>(blockIdx.x) * 32;
+    const int hv = blockIdx.y;
+    const int s = blockIdx.z;
+#else
     const int s = blockIdx.x;
     const int hv = blockIdx.y;
     const int dv_base = static_cast<int>(blockIdx.z) * 32;
+#endif
     const int hk = hv / (NV / NK);
 
     const int tid = threadIdx.x;
@@ -1661,7 +1678,13 @@ inline cudaError_t launch_chunk_scan_d128(
         err = cudaGetLastError();
         if (err != cudaSuccess) return err;
 
-        gdn_chunk_state_scan_fused_d128_v32_w8_kernel<<<dim3(num_seqs, NV, 4), 256, sizeof(StateScanSmem), stream>>>(
+#if defined(__HIP_PLATFORM_AMD__)
+        // Dispatch dv-major per head so all 4 dv CTAs sharing W/Q/K/L/g_scale stay adjacent in MALL.
+        const dim3 scan_grid(4, NV, num_seqs);
+#else
+        const dim3 scan_grid(num_seqs, NV, 4);
+#endif
+        gdn_chunk_state_scan_fused_d128_v32_w8_kernel<<<scan_grid, 256, sizeof(StateScanSmem), stream>>>(
             scratch.q_norm,
             scratch.k_norm,
             scratch.g_scale_win,
