@@ -1,5 +1,8 @@
 #include "perfuse_cuda_ops.h"
 #include "gpu_compat.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include <hipblaslt/hipblaslt-ext.hpp>
+#endif
 #include "q5_k.cuh"
 #include "cublaslt_plan.cuh"
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
@@ -274,10 +277,12 @@ struct GemmKeyHash {
 };
 
 struct GemmPlan : perfuse::CublasLtPlan {
-    enum Kernel { Library, ResidualBf16, SmallFp8 } kernel = Library;
+    enum Kernel { Library, ResidualBf16, SmallFp8, RepeatTile } kernel = Library;
 };
 
 #if defined(__HIP_PLATFORM_AMD__)
+constexpr int stable_tile_rows = 16;
+
 struct GemmCache : std::unordered_map<GemmKey, GemmPlan, GemmKeyHash> {
     hipStream_t owner_stream = nullptr;
 };
@@ -332,7 +337,7 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
             c_bytes <= MAX_TUNE_SCRATCH_BYTES && (a_bytes + b_bytes + c_bytes) > 0 &&
             (a_bytes + b_bytes + c_bytes) <= MAX_TUNE_SCRATCH_BYTES;
     }
-    bool want_tune = key.kind != GemmKey::Stable && !has_bias && scratch_fits && key.m >= 128 && ops >= (1LL << 26);
+    bool want_tune = !has_bias && scratch_fits && key.m >= 128 && ops >= (1LL << 26);
     if (want_tune && owner_stream != nullptr) {
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
         if (hipStreamIsCapturing(owner_stream, &cap_st) != hipSuccess ||
@@ -550,7 +555,7 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
 #if defined(__HIP_PLATFORM_AMD__)
     // Even a single hipBLASLt kernel can rotate its K traversal between row
     // tiles. Batch independent decode tiles over the padded scratch rows.
-    if (key.kind == GemmKey::Stable) rows = 16;
+    if (key.kind == GemmKey::Stable) rows = stable_tile_rows;
 #endif
     check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, k_part, key.n, key.k), "LayoutA");
     check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, rows, key.k), "LayoutB");
@@ -584,7 +589,25 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
 #endif
     }
 #if defined(__HIP_PLATFORM_AMD__)
-    plan.algo = select_rocm_gemm_algo(lt, cache.owner_stream, plan, pref, workspace, dtype, output_type, key, bias != nullptr);
+    if (key.kind == GemmKey::Stable && key.m > rows) {
+        // Batch count alone can change the heuristic's split-K choice.
+        auto single = key;
+        single.m = rows;
+        plan.algo = dense_plan(cache, lt, workspace, dtype, single).algo;
+        const float alpha = 1.f, beta = key.accum ? 1.f : 0.f;
+        size_t required = 0;
+        const auto status = hipblaslt_ext::matmulIsAlgoSupported(
+            lt, plan.op_desc, &alpha, plan.a_desc, plan.b_desc, &beta,
+            plan.c_desc, plan.c_desc, plan.algo, required);
+        if (status == HIPBLAS_STATUS_INVALID_VALUE || status == HIPBLAS_STATUS_NOT_SUPPORTED ||
+            (status == HIPBLAS_STATUS_SUCCESS && required > workspace)) {
+            plan.kernel = GemmPlan::RepeatTile;
+        } else {
+            check_cublas(status, "batched projection algorithm");
+        }
+    } else {
+        plan.algo = select_rocm_gemm_algo(lt, cache.owner_stream, plan, pref, workspace, dtype, output_type, key, bias != nullptr);
+    }
 #else
     cublasLtMatmulHeuristicResult_t best{};
     // Disabling split-K alone still lets cuBLASLt change the reduction order.
@@ -3091,6 +3114,17 @@ struct Qwen3CudaState {
         bool accumulate, GemmKey::Kind kind = GemmKey::Dense
     ) {
         const GemmPlan& plan = get_or_create_plan(M, N, K, accumulate, kind);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (plan.kernel == GemmPlan::RepeatTile) {
+            // A single tile always uses the original, unbatched plan.
+            for (int row = 0; row < M; row += stable_tile_rows) {
+                auto* x = static_cast<const __nv_bfloat16*>(X) + size_t(row) * K;
+                auto* y = static_cast<__nv_bfloat16*>(Y) + size_t(row) * N;
+                run_cublas_gemm(stable_tile_rows, N, K, x, W, y, accumulate, kind);
+            }
+            return;
+        }
+#endif
         if (plan.kernel == GemmPlan::ResidualBf16) {
             bf16_small::residual<<<dim3(N/16, M/16), 32, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(X), static_cast<const __nv_bfloat16*>(W),
