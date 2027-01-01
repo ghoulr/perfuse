@@ -2,10 +2,10 @@ namespace core
 
 /// Tensor sink for the Qwen safetensors adapter. Other runners never need these operations.
 pub service QwenLoader {
-    fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
+    fn init_model(meta: ModelMeta, enable_vision: bool) -> u64 fails { EngineError }
     fn device_free_vram(_handle: u64) -> Option<u64> fails { EngineError } { .None }
     fn configure_qwen4_embed_offload(_handle: u64) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "--offload-mib auto requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "--offload auto requires the CUDA backend" }
     }
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
@@ -68,10 +68,10 @@ pub fn load_qwen_model(
     }
     if request.draft_model == "ngram" {
         if meta.qwen4.is_some() {
-            fail EngineError.InvalidConfig { msg: "--draft-model ngram is not supported for Qwen4 models" }
+            fail EngineError.InvalidConfig { msg: "--draft ngram is not supported for Qwen4 models" }
         }
         if meta.config.use_fp8 != 0u8 {
-            fail EngineError.InvalidConfig { msg: "--draft-model ngram cannot be combined with --fp8" }
+            fail EngineError.InvalidConfig { msg: "--draft ngram cannot be combined with --precision fp8" }
         }
     }
     let offload_placement = prepare_qwen_options(mut meta, caps, request)?
@@ -86,13 +86,13 @@ pub fn load_qwen_model(
                 fail EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
             }
             if meta.config.use_fp8 != 0u8 {
-                fail EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+                fail EngineError.InvalidConfig { msg: "--precision fp8 cannot be combined with prequantized weights" }
             }
             Option<FitqPlan>.Some(load_fitq_plan(meta.model_dir, fq, "qwen4_moe", caps.has_aux_weights)?)
         }
         _ => Option<FitqPlan>.None
     }
-    let handle = QwenLoader.init_model(meta)?
+    let handle = QwenLoader.init_model(meta, request.enable_vision)?
     errdefer QwenLoader.destroy_model(handle)
     if request.enable_vision && !QwenLoader.supports_images(handle) {
         fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
@@ -163,7 +163,7 @@ priv fn prepare_qwen_options(
     let .Fixed(budget_mib) = request.offload else { return .None }
     if budget_mib == 0u32 { return .None }
     if !caps.supports_weight_offload {
-        fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
+        fail EngineError.InvalidConfig { msg: "--offload is only supported for Qwen4 EXL3 models" }
     }
     meta.offload_mib = budget_mib
     let limit = if request.max_batched_tokens == 0u32 { meta.config.max_seq_len } else { request.max_batched_tokens }
@@ -306,7 +306,7 @@ pub fn ModelMeta.qwen4_input_embedding_bytes(m: ModelMeta) -> u64 fails { Engine
 }
 
 /// Estimates total zero-offload GPU VRAM needed for a Qwen4 model (weights, GPU KV + QSA index,
-/// recurrent working pool / checkpoints, and runtime workspaces) so `--offload-mib auto` can
+/// recurrent working pool / checkpoints, and runtime workspaces) so `--offload auto` can
 /// decide whether to offload `model.embed_tokens.weight`.
 priv fn estimate_qwen4_gpu_footprint_bytes(
     m: ModelMeta,

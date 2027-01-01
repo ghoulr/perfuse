@@ -275,7 +275,7 @@ priv fn transcribe(req: http.Request, cancelled: () -> bool) -> http.Response ne
     }
     let body = req.body_bytes()
     let fields = asr.parse_multipart(req.header("Content-Type") ?? "", body)?
-    if !fields.model.is_empty() && !is_supported_asr_model(fields.model, asr.Backend.model_id()) {
+    if fields.model.is_empty() || fields.model != asr.Backend.model_id() {
         fail asr.Error.NotFound { msg: "unknown transcription model" }
     }
     let format = fields.response_format

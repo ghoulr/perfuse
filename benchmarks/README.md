@@ -6,15 +6,14 @@
 
 ## 公开数据性能基线 public-v1
 
-通用推理性能统一使用无 ASR 的 `public-v1`。独占 GPU，保留视觉和前缀缓存。省略 `--asr-model` 与 `--asr-live-model`，确认启动日志为 `asr=false`。即使没有语音请求，已加载的 GPU 语音权重也会占用显存。语音和业务回放单独记录。
+通用推理性能统一使用无 ASR 的 `public-v1`。独占 GPU，保留视觉和前缀缓存。省略语音模型块，确认启动日志为 `asr=false`。即使没有语音请求，已加载的 GPU 语音权重也会占用显存。语音和业务回放单独记录。
 
 在项目根目录按[构建说明](../README.md#构建)准备服务。RTX 4090 上使用以下 35B 配置，`MODEL` 指向待测权重目录。
 
 ```sh
-build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 8000 \
-  --mtp auto --vision --offload-mib 0 --kv-cache-dtype int4 \
-  --kv-cache-tokens 4M --gpu-kv-tokens 128K --max-batched-tokens 2048 \
-  --temperature 1 --top-p 0.95 --top-k 20
+build/perfuse serve --port 8000 --model "qwen4-35b-a3b=$MODEL" \
+  --mtp auto --vision --offload 0 --kv-cache-dtype int4 \
+  --kv-cache-tokens 4M --gpu-kv-tokens 128K --max-batched-tokens 2048
 ```
 
 在另一终端运行客户端。不同量化方案之间固定输入、请求顺序、并发数和生成上限。仅测 HTTP 性能，三个数据集独立报告。首次下载需要系统 `curl`，其余步骤由 Blood 完成。推理服务使用可信网络内的 HTTP 地址，默认 `http://127.0.0.1:8000`。
@@ -96,7 +95,7 @@ python3 -I benchmarks/test_verify.py
 
 ```sh
 python3 benchmarks/parity.py --base-url http://127.0.0.1:8000 --model base \
-  --lora detect ocr marks --cache on --speculation on --output build/parity-4b.json
+  --lora base:detect base:ocr base:marks --cache on --speculation on --output build/parity-4b.json
 python3 benchmarks/parity.py --model qwen4-35b-a3b \
   --cache on --speculation on --output build/parity-35b.json
 ```
@@ -154,7 +153,7 @@ Ryzen AI Max+ 395，128 GiB 统一内存，BIOS 显存 96 GiB。使用 [Mia EXL3
 | 短对话 | 20.13 | 20.39 |
 | 代码生成 | 20.18 | 20.73 |
 
-普通解码使用默认 256K 共享预算。复测投机时增加 `--draft-model ngram --kv-cache-tokens 512K`，另存结果文件。模型按需分配缓存。ngram 从已有文本中寻找重复片段，实际收益取决于匹配率。
+普通解码使用默认 256K 共享预算。复测投机时增加 `--draft ngram --kv-cache-tokens 512K`，另存结果文件。模型按需分配缓存。ngram 从已有文本中寻找重复片段，实际收益取决于匹配率。
 
 ```sh
 build/perfuse-bench solo --model glm-5.3-flash --cases short_chat,code_gen \
@@ -179,7 +178,7 @@ build/perfuse-bench long --model glm-5.3-flash --concurrency 1 --prompt-tokens 8
 
 单独提取 [GLM-5.3-Flash-BF16](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16/tree/f9fed3bbc82291073373d67452e9f25317ef7577) 第 103–106 号分片中的 `model.language_model.layers.45.*`，共 889 个张量，约 13.84 GiB。复用 Mia 主模型的词嵌入和 EXL3 输出头。草稿专家使用原 BF16 权重，部分稠密投影在加载时转为 FP16。实测将权重拆为 28 个不超过 512 MiB 的分片，按索引逐个加载。整层放在单个文件时，本机曾触发 AMD 驱动常驻内存限制。
 
-四组都设置 `--kv-cache-tokens 32K --concurrent 4 --max-batched-tokens 2048`。普通组省略草稿选项，另三组设置 `PERFUSE_GLM5_MTP_FP8=0`，分别加 `--draft-model "$NEXTN_DIR" --mtp N`，N 为 1、2、3。每档使用相同程序，单请求贪心、关闭思考，每条输出 128 token。按上文的 `solo` 命令分别跑两个用例，改为 `--runs 3`。表中列出预热一次后三次解码速度中位数，以及各用例的 `/health` 计数增量换算的接受率（含预热）。
+四组都设置 `--kv-cache-tokens 32K --concurrent 4 --max-batched-tokens 2048`。普通组省略草稿选项，另三组设置 `PERFUSE_GLM5_MTP_FP8=0`，分别加 `--draft "$NEXTN_DIR" --mtp N`，N 为 1、2、3。每档使用相同程序，单请求贪心、关闭思考，每条输出 128 token。按上文的 `solo` 命令分别跑两个用例，改为 `--runs 3`。表中列出预热一次后三次解码速度中位数，以及各用例的 `/health` 计数增量换算的接受率（含预热）。
 
 | 每轮草稿数 | 短对话 tok/s | 接受率 | 代码生成 tok/s | 接受率 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -207,11 +206,11 @@ build/perfuse-bench long --model glm-5.3-flash --concurrency 1 --prompt-tokens 8
 
 原调度器根据每轮接受的草稿数调节宽度，短对话和代码平均每轮分别提出 2.95 和 2.97 个草稿。新策略仅对 GLM NextN 生效。以 75% 为初值，按 1/8 权重更新最近每轮的接受比例，低于 80% 选 1 个，达到 80% 选 2 个，达到 88% 选 3 个，仍受剩余 token 和 KV 预算约束。这两个阈值是实验取值。BF16 复测的平均宽度分别为 1.13 和 2.04。显式 `--mtp N` 仍可固定宽度。
 
-以下命令复现 32K 基准，默认启用 FP8 草稿专家和自动宽度。设置 `PERFUSE_GLM5_MTP_FP8=0` 可测 BF16，移除 `--draft-model` 可测普通解码。日常使用省略 `--kv-cache-tokens` 即可得到默认 256K 共享预算。
+以下命令复现 32K 基准，默认启用 FP8 草稿专家和自动宽度。设置 `PERFUSE_GLM5_MTP_FP8=0` 可测 BF16，移除 `--draft` 可测普通解码。日常使用省略 `--kv-cache-tokens` 即可得到默认 256K 共享预算。
 
 ```sh
-build/perfuse --model "$MODEL" --model-id glm-5.3-flash \
-  --draft-model "$NEXTN_DIR" --kv-cache-tokens 32K
+build/perfuse serve --model "glm-5.3-flash=$MODEL" \
+  --draft "$NEXTN_DIR" --kv-cache-tokens 32K
 ```
 
 FP8 仅覆盖草稿层的 288 个路由专家和 1 个共享专家。每个输出通道使用最大绝对值除以 448 的 FP32 缩放因子，零行取 1。GEMV 读取 E4M3 权重，用 FP32 累加，无需单独的校准集或 FP8 文件。主模型、共享输出头及草稿层的其余计算未改。加载后可用显存从 BF16 的 6,470 MiB 提升至 6,920 MiB，系统映射从 21,600 MiB 降至 15,120 MiB。
@@ -266,12 +265,12 @@ DFlash2 下两档 FITQ 单路汇总较快，四路由 EXL3 领先。自动 MTP �
 用同一个发布版程序和 CUDA 库，依次将 `MODEL` 指向各自的 Qwen4-35B-A3B 完整快照。以下配置适用于 RTX 5070 Ti 16 GiB 上的 FITQ 1.75、2.75 bpw 和 EXL3-v3 2.5 bpw。每次只运行一个服务，保持相同的分块、并发上限和 INT4 KV 池，关闭卸载和跨请求前缀复用。
 
 ```sh
-build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 38082 \
-  --offload-mib 0 --concurrent 4 --kv-cache-dtype int4 --kv-cache-tokens 8K \
+build/perfuse serve --port 38082 --concurrent 4 --model "qwen4-35b-a3b=$MODEL" --no-vision \
+  --offload 0 --kv-cache-dtype int4 --kv-cache-tokens 8K \
   --max-batched-tokens 512 --no-prefix-caching --mtp 0
 ```
 
-上面是普通解码。测内置 MTP 时将 `--mtp 0` 替换为 `--mtp auto`，测 DFlash2 时替换为 `--draft-model "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
+上面是普通解码。测内置 MTP 时将 `--mtp 0` 替换为 `--mtp auto`，测 DFlash2 时替换为 `--draft "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
 
 ```sh
 for suite in solo_35b solo_35b_extended; do
@@ -299,15 +298,15 @@ python3 benchmarks/compare_sse.py \
 
 ### 复现
 
-将 `MODEL` 指向 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 快照目录，固定零卸载（`--offload-mib 0`）并独占 GPU 运行：
+将 `MODEL` 指向 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 快照目录，固定零卸载（`--offload 0`）并独占 GPU 运行：
 
 ```sh
-build/perfuse --model "$MODEL" --port 8000 \
+build/perfuse serve --port 8000 --model "qwen4-35b-a3b=$MODEL" \
   --kv-cache-tokens 32K --no-prefix-caching \
-  --mtp --offload-mib 0 --kv-cache-dtype fp16
+  --mtp --offload 0 --kv-cache-dtype fp16
 ```
 
-> 若测 DFlash2，将 `--mtp` 替换为 `--draft-model "$DFLASH2_MODEL"`；若测可选 INT8 预填加速，追加 `--int8-prefill`。
+> 若测 DFlash2，将 `--mtp` 替换为 `--draft "$DFLASH2_MODEL"`；若测可选 INT8 预填加速，追加 `--int8-prefill`。
 
 另一终端运行流式客户端（切换引擎时保持提示集、采样、轮次与计时口径一致）：
 
@@ -439,7 +438,7 @@ build/perfuse-bench asr --base-url http://127.0.0.1:8000 \
 
 ### 同权重对照
 
-RTX 4090、CUDA 13，均使用 `cstr/cohere-transcribe-2.0-GGUF`（`2965d845`）Q5_K、`language=auto`、`clean` 模式。Perfuse 同进程常驻 35B（`--kv-cache-tokens 2K --max-seq-len 2K --max-batched-tokens 128`）+ Cohere ASR；对照组由单独启动的 CrispASR CUDA 服务提供转写：
+RTX 4090、CUDA 13，均使用 `cstr/cohere-transcribe-2.0-GGUF`（`2965d845`）Q5_K、`language=auto`、`clean` 模式。Perfuse 同进程常驻 35B（`--kv-cache-tokens 2K --context 2K --max-batched-tokens 128`）+ Cohere ASR；对照组由单独启动的 CrispASR CUDA 服务提供转写：
 
 ```sh
 CRISPASR_COHERE_V2_BATCH=1 CRISPASR_COHERE_V2_ENC_FLASH=1 \

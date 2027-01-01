@@ -249,7 +249,7 @@ priv fn cuda_status(code: i32) -> i32 needs { CudaFfi } fails { core.EngineError
 priv fn check_quantization(raw: str, fp8: u8) -> core.QuantizationKind fails { core.EngineError } {
     if raw.is_empty() { return .None }
     if fp8 != 0u8 {
-        fail core.EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+        fail core.EngineError.InvalidConfig { msg: "--precision fp8 cannot be combined with prequantized weights" }
     }
     let kind = core.parse_quantization_config(raw)?
     match kind {
@@ -279,7 +279,7 @@ priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core
 }
 
 priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
-    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
+    fn init_model(meta: core.ModelMeta, enable_vision: bool) -> u64 fails { core.EngineError } {
         let quant = check_quantization(meta.quantization_config, meta.config.use_fp8)?
         if quant is .Fitq(_) && meta.qwen4.is_none() {
             fail core.EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
@@ -306,7 +306,7 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
         if !meta.eos_token_ids.is_empty() {
             check_cuda_config(CudaFfi.configure_eos_tokens(handle, meta.eos_token_ids.view_of()))?
         }
-        if meta.vision is .Some(config) {
+        if enable_vision && meta.vision is .Some(config) {
             check_cuda_config(CudaFfi.configure_vision(handle, config))?
         }
         if meta.offload_mib > 0u32 {

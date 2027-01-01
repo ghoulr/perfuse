@@ -4,6 +4,7 @@ priv const EMBED_ROUTE: u32 = 11u32
 
 priv struct EmbeddingRoute {
     model_id: str
+    image_dir: str = ""
     image_input: Option<ImageInput>
     max_seq_len: u32
     vocab_size: u32
@@ -21,7 +22,7 @@ pub linear struct EmbeddingEndpoint {
 }
 
 pub fn EmbeddingEndpoint.new(
-    move model: core.LoadedModel, move tok: tokenizer.Tokenizer, model_id: str, image_limit: core.ImageLimit,
+    move model: core.LoadedModel, move tok: tokenizer.Tokenizer, model_id: str, image_limit: core.ImageLimit, image_dir: str = "",
 ) -> EmbeddingEndpoint needs { core.ModelRunner } fails { core.EngineError } {
     errdefer core.LoadedModel.close(move model)
     core.validate_pooling_model(model.meta)?
@@ -33,7 +34,7 @@ pub fn EmbeddingEndpoint.new(
     } else { Option<ImageInput>.None }
     let cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
     let route = EmbeddingRoute {
-        model_id: model_id.clone(), image_input,
+        model_id: model_id.clone(), image_input, image_dir: image_dir.clone(),
         max_seq_len: std.num.min(cap, model.meta.config.max_seq_len.to_u64()).to_u32(),
         vocab_size: model.meta.config.vocab_size,
     }
@@ -145,7 +146,7 @@ priv fn submit_embedding(
         let encoding = req.encoding_format
         let model_id = req.model.clone()
         let items = provide { tokenizer.Encoding.Bpe(codec.tok) } {
-            prepare_embedding_items(move req, cfg.image_dir, codec.route.image_input, codec.route.max_seq_len, codec.route.vocab_size)?
+            prepare_embedding_items(move req, codec.route.image_dir, codec.route.image_input, codec.route.max_seq_len, codec.route.vocab_size)?
         }
         (move items, dims, encoding, model_id)
     } catch {

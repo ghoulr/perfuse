@@ -304,7 +304,7 @@ pub fn scan_qwen4_offload_plan(
     dir: str, num_layers: u32, num_experts: u32, hidden_size: u32,
 ) -> Qwen4OffloadPlan needs { std.sys.Fs } fails { EngineError } {
     if num_layers == 0u32 || num_layers > 64u32 || num_experts == 0u32 || num_experts > 512u32 || hidden_size == 0u32 {
-        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 dimensions for --offload-mib" }
+        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 dimensions for --offload" }
     }
     let path = std.path.join(dir, "model.safetensors.index.json")
     let shards = if file_exists(path)? { shard_names(weight_map(read_json(path)?)?) } else {
@@ -981,7 +981,7 @@ priv fn load_config_json(
                 fail EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
             }
             if options.use_fp8 {
-                fail EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+                fail EngineError.InvalidConfig { msg: "--precision fp8 cannot be combined with prequantized weights" }
             }
         }
         let rms_norm_eps = cur.f64_or("rms_norm_eps", 1e-6)?.to_f32()
@@ -1010,7 +1010,8 @@ priv fn load_config_json(
         let vision = if vl {
             check_mrope(cur)?
             Option<VisionConfig>.Some(vision_config(root, hidden_size, vocab_size, true)?)
-        } else if is_qwen4 && options.enable_vision {
+        } else if is_qwen4 && (options.enable_vision || (options.auto_vision &&
+            !root.bool_or("language_model_only", false)? && root.opt_field("vision_config")?.is_some())) {
             if root.bool_or("language_model_only", false)? {
                 fail EngineError.InvalidConfig { msg: "checkpoint is language_model_only and has no vision encoder" }
             }
@@ -1068,6 +1069,7 @@ priv fn load_config_json(
 pub struct ModelOptions {
     pub use_fp8: bool = false
     pub enable_vision: bool = false
+    pub auto_vision: bool = false
 }
 
 /// Reads `config.json` from `model_dir` to inspect architecture and `max_position_embeddings`

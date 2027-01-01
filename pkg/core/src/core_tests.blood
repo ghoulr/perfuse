@@ -1,7 +1,7 @@
 namespace core
 
 priv layer FakeRunnerWeights: QwenLoader {
-    fn init_model(meta: ModelMeta) -> u64 fails { EngineError } {
+    fn init_model(meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         if meta.config.vocab_size == 0u32 {
             fail EngineError.InvalidConfig { msg: "empty vocab" }
         }
@@ -244,7 +244,7 @@ priv struct MtpCoreState {
 }
 
 priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): QwenLoader {
-    fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } {
+    fn init_model(_meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         77u64
     }
@@ -298,7 +298,7 @@ test "from_dir configures Qwen4 MTP before weight load and validates speculative
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
 
-        // Non-Qwen4 model must reject --draft-model mtp before calling configure_qwen4_mtp_rounds.
+        // Non-Qwen4 model must reject --draft mtp before calling configure_qwen4_mtp_rounds.
         std.sys.write_text(dir.join("config.json")?, r#"{
             "model_type": "qwen3",
             "vocab_size": 1000,
@@ -712,6 +712,7 @@ test "load_config_json gates Qwen4 vision behind enable_vision and validates MRo
             "quantization_config": { "quant_method": "exl3", "codebook": "mul1" }
         }"#)?
         let text_only = load_config_json(cfg_path, 4096u32)?
+        assert load_config_json(cfg_path, 4096u32, ModelOptions { auto_vision: true })?.vision.is_some()
         assert text_only.vision.is_none()
 
         let multimodal = load_config_json(cfg_path, 4096u32, ModelOptions { enable_vision: true })?
@@ -740,6 +741,7 @@ test "load_config_json gates Qwen4 vision behind enable_vision and validates MRo
             "num_key_value_heads": 8,
             "head_dim": 128
         }"#)?
+        assert load_config_json(lm_only, 512u32, ModelOptions { auto_vision: true })?.vision.is_none()
         assert (try load_config_json(lm_only, 512u32, ModelOptions { enable_vision: true })).is_err()
     }
 }
@@ -896,7 +898,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
         bos_token_id: 1u32,
     }
 
-    // 1. Default (neither --kv-cache-tokens nor --max-seq-len): 4096 seq, 8K GPU pool, 0 L2.
+    // 1. Default (neither --kv-cache-tokens nor --context): 4096 seq, 8K GPU pool, 0 L2.
     let p_def = q4_int4.resolve_kv_pool_plan(KvPoolRequest {})?
     assert p_def.max_seq_len == 4096u32 && p_def.total_kv_tokens == 8192u64
     assert p_def.gpu_kv_tokens == 8192u64 && p_def.active_kv_blocks == 512u32
@@ -927,7 +929,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     assert p_4m.gpu_kv_blocks_arg == 8192u32 && p_4m.host_l2_tokens == 3145728u64
     assert_plan_compatible(q4_int4, p_4m)?
 
-    // 5. Qwen4 INT4 --kv-cache-tokens 4M --gpu-kv-tokens 256K --max-seq-len 256K: pure GPU 256K + 3.75M L2.
+    // 5. Qwen4 INT4 --kv-cache-tokens 4M --gpu-kv-tokens 256K --context 256K: pure GPU 256K + 3.75M L2.
     let p_pure = q4_int4.resolve_kv_pool_plan(KvPoolRequest {
         kv_cache_tokens: 4194304u64,
         gpu_kv_tokens: 262144u64,
@@ -1554,7 +1556,7 @@ priv struct DFlash2CoreState {
 }
 
 priv layer DFlash2CoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState>>): QwenLoader {
-    fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } {
+    fn init_model(_meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         88u64
     }
@@ -2002,7 +2004,7 @@ priv struct AutoOffloadState {
 }
 
 priv layer AutoOffloadRunnerWeights(st: std.sync.Shared<std.sync.Mutex<AutoOffloadState>>): QwenLoader {
-    fn init_model(meta: ModelMeta) -> u64 fails { EngineError } {
+    fn init_model(meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             s.init_offload_mib = meta.offload_mib
             s.events.push("init")

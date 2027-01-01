@@ -141,7 +141,7 @@ pub fn transcribe_pcm16(
     language: str,
     mode: str,
     cancelled: () -> bool,
-    preview: bool = false,
+    route: Route = .File,
 ) -> str needs { Backend } fails { Error } {
     let total = pcm16_sample_count(pcm)?
     let parts: Vec<str> = []
@@ -152,7 +152,7 @@ pub fn transcribe_pcm16(
         }
         let end = next_segment_end(pcm, start, total)
         let slice = pcm[start * PCM16_BYTES_PER_SAMPLE..end * PCM16_BYTES_PER_SAMPLE]
-        let text = Backend.transcribe(slice, language, mode, cancelled, preview)?
+        let text = Backend.transcribe(slice, language, mode, cancelled, route)?
         if start == 0 && end == total { return text }
         parts.push(text)
         start = end

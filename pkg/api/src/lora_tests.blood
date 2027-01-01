@@ -1,54 +1,5 @@
 namespace api
 
-
-test "take_lora_modules_flag supports repeatable multi-value specs and rejects malformed or duplicate entries" {
-    let argv: Vec<str> = [
-        "--lora-modules", "alpha=/lora/a", "beta=/lora/b=v2",
-        "--port", "8001",
-        "--lora-modules", "gamma=/lora/c",
-        "--lora-modules=delta=/lora/d",
-    ]
-    let modules: Vec<core.LoraModule> = []
-    let i = 0u64
-    let other_args: Vec<str> = []
-    while i < argv.len() {
-        if !take_lora_modules_flag(argv, mut i, mut modules)? {
-            other_args.push(argv[i].clone())
-            i += 1u64
-        }
-    }
-    assert other_args == ["--port", "8001"]
-    assert modules.len() == 4u64
-    assert modules[0].name == "alpha" && modules[0].path == "/lora/a"
-    assert modules[1].name == "beta" && modules[1].path == "/lora/b=v2"
-    assert modules[2].name == "gamma" && modules[2].path == "/lora/c"
-    assert modules[3].name == "delta" && modules[3].path == "/lora/d"
-
-    let invalid_argv: Vec<Vec<str>> = [
-        ["--lora-modules"],
-        ["--lora-modules", "--port", "8001"],
-        ["--lora-modules="],
-        ["--lora-modules", "no_equals"],
-        ["--lora-modules", "=/lora/a"],
-        ["--lora-modules", "  =/lora/a"],
-        ["--lora-modules", "a="],
-        ["--lora-modules", "a=   "],
-        ["--lora-modules", "dup=/lora/a", "dup=/lora/b"],
-    ]
-    for bad in invalid_argv {
-        let out: Vec<core.LoraModule> = []
-        let idx = 0u64
-        assert (try take_lora_modules_flag(bad, mut idx, mut out)) is .Err(.InvalidConfig { .. })
-    }
-
-    // Duplicate across repeated flags is also rejected.
-    let dup_across: Vec<core.LoraModule> = []
-    let idx = 0u64
-    assert take_lora_modules_flag(["--lora-modules", "dup=/lora/a"], mut idx, mut dup_across)?
-    let idx2 = 0u64
-    assert (try take_lora_modules_flag(["--lora-modules=dup=/lora/b"], mut idx2, mut dup_across)) is .Err(.InvalidConfig { .. })
-}
-
 test "LoRA loading requires dense Qwen3-VL (BF16 or FP8) and allows EAGLE3 dir while rejecting ngram and mtp" {
     let probe = make_pooling_test_meta(true, 1024u32)
     probe.lora_modules = [core.LoraModule { name: "a", path: "/lora/a" }]
@@ -77,10 +28,6 @@ test "LoRA loading requires dense Qwen3-VL (BF16 or FP8) and allows EAGLE3 dir w
 @tag("architecture")
 test "an embedding endpoint has an independent identity from generation adapters and audio" {
     let modules = [core.LoraModule { name: "writer", path: "/models/adapter" }]
-    assert parse_named_path("embed=/models/a=b", "--embedding-model")? == ("embed", "/models/a=b")
-    for invalid in ["bare", "=dir", "embed=", " =dir"] {
-        assert (try parse_named_path(invalid, "--embedding-model")) is .Err(.InvalidConfig { .. })
-    }
     for name in ["base", "writer", "file", "live"] {
         assert (try extract_lora_names(modules, "base", true, "file", "live", name)) is .Err(.InvalidConfig { .. })
     }

@@ -237,7 +237,7 @@ pub fn validate_lora_modules(modules: [LoraModule]) fails { EngineError } {
     }
 }
 
-priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
+priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str, vision: bool) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
     let config_path = std.path.join(dir, "adapter_config.json")
     let cfg = parse_adapter_config(read_lora_json(config_path)?, config_path)?
 
@@ -246,19 +246,24 @@ priv fn load_lora_dir(handle: u64, adapter_id: u32, dir: str) needs { QwenLoader
     defer SafetensorsFile.close(move file)
     validate_lora_tensors(file.tensors.view_of(), cfg.rank, weights_path)?
 
+    let loaded = false
     for entry in file.tensors {
         let name = strip_lora_prefix(entry.name)
+        if !vision && name.starts_with("model.visual.") { continue }
+        loaded = true
         let rows = entry.shape[0].to_u32()
         let cols = entry.shape[1].to_u32()
         QwenLoader.load_lora(handle, adapter_id, name, file.tensor_bytes(entry), rows, cols, entry.dtype, cfg.scale)?
     }
+    if !loaded { fail EngineError.InvalidConfig { msg: "vision-only LoRA requires vision: $dir" } }
 }
 
 priv fn load_lora_modules(handle: u64, meta: ModelMeta) needs { QwenLoader, std.sys.Fs } fails { EngineError } {
     if meta.lora_modules.is_empty() { return }
+    let vision = QwenLoader.supports_images(handle)
     let index = 0u64
     for module in meta.lora_modules {
-        load_lora_dir(handle, (index + 1u64).to_u32(), module.path)?
+        load_lora_dir(handle, (index + 1u64).to_u32(), module.path, vision)?
         index += 1u64
     }
 }
@@ -268,9 +273,9 @@ pub fn ModelMeta.validate_lora(meta: ModelMeta, request: LoadRequest) fails { En
     validate_lora_modules(meta.lora_modules.view_of())?
     if !meta.resolve_arch_spec()?.supports_lora ||
         request.prefill != .Native || request.offload != .Fixed(0u32) {
-        fail EngineError.InvalidConfig { msg: "--lora-modules requires unquantized Qwen3-VL (BF16 or --fp8) with no offload" }
+        fail EngineError.InvalidConfig { msg: "--lora requires unquantized Qwen3-VL (BF16 or --precision fp8) with no offload" }
     }
     if request.draft_model == "mtp" || request.draft_model == "ngram" {
-        fail EngineError.InvalidConfig { msg: "--lora-modules conflicts with --mtp and --draft-model ngram" }
+        fail EngineError.InvalidConfig { msg: "--lora conflicts with --mtp and --draft ngram" }
     }
 }

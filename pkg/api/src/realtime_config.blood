@@ -8,28 +8,18 @@ priv struct LiveConfig {
     silence_ms: u64 = 500u64
     prefix_ms: u64 = 300u64
     model: str = asr.DEFAULT_MODEL_ID
+    bound: bool = false
 }
 
-priv fn is_openai_asr_alias(model: str) -> bool {
-    model == "whisper-1" || model == "gpt-live-transcribe"
-        || model == "gpt-transcribe" || model == "gpt-realtime-whisper"
-        || model == "gpt-4o-transcribe" || model == "gpt-4o-mini-transcribe"
-        || model == "gpt-4o-mini-transcribe-2025-03-20" || model == "gpt-4o-mini-transcribe-2025-12-15"
-}
-
-// Accept the active ASR model, OpenAI-compatible aliases, and the legacy Cohere model ID
-// hardcoded by existing vinput clients.
-priv fn is_supported_asr_model(model: str, active_model: str) -> bool {
-    model == active_model || model == asr.DEFAULT_MODEL_ID || is_openai_asr_alias(model)
-}
-
-priv fn live_transcription(mut cfg: LiveConfig, tr: std.json.Cursor, active_model: str, final_model: str) fails { std.json.Bad, Error } {
+priv fn live_transcription(mut cfg: LiveConfig, tr: std.json.Cursor, active_model: str) fails { std.json.Bad, Error } {
+    if tr.get_field("final")?.is_some() { fail Error.BadRequest { msg: "final is deployment-only" } }
     if tr.get_field("model")? is .Some(value) {
         let model = value.as_str()?
-        if !is_supported_asr_model(model, active_model) && (final_model.is_empty() || model != final_model) {
+        if model.is_empty() || model != active_model {
             fail Error.BadRequest { msg: "unsupported transcription model" }
         }
         cfg.model = model
+        cfg.bound = true
     }
     let language = tr.get_field("language")?
     if tr.get_field("languages")? is .Some(values) {
@@ -75,17 +65,25 @@ priv fn live_config_update(
     cfg: LiveConfig,
     event: std.json.Cursor,
     active_model: str = asr.DEFAULT_MODEL_ID,
-    final_model: str = "",
+    live_kind: asr.SpeechKind = .Cohere,
+    final_kind: asr.SpeechKind = .Cohere,
 ) -> LiveConfig fails { Error } {
     try {
         let session = event.field("session")?
         if session.get_field("type")? is .Some(t) && t.as_str()? != "transcription" {
             fail Error.BadRequest { msg: "expected a transcription session" }
         }
+        if event.get_field("final")?.is_some() { fail Error.BadRequest { msg: "final is deployment-only" } }
         let audio = session.get_field("audio")?
+        if audio.is_some() && session.get_field("input_audio_transcription")?.is_some() {
+            fail Error.BadRequest { msg: "ambiguous transcription configuration" }
+        }
         let input = match audio {
             .Some(a) => a.field("input")?
             .None => session
+        }
+        if session.get_field("final")?.is_some() || input.get_field("final")?.is_some() || session.get_field("model")?.is_some() {
+            fail Error.BadRequest { msg: "specify only the realtime transcription model" }
         }
         if audio.is_some() {
             if input.get_field("format")? is .Some(fmt) {
@@ -100,20 +98,16 @@ priv fn live_config_update(
         }
         let next = cfg.clone()
         let key = if audio.is_some() { "transcription" } else { "input_audio_transcription" }
-        if input.get_field(key)? is .Some(tr) { live_transcription(mut next, tr, active_model, final_model)? }
+        if input.get_field(key)? is .Some(tr) { live_transcription(mut next, tr, active_model)? }
         if input.get_field("turn_detection")? is .Some(turn) {
             live_turn_detection(mut next, turn)?
-        } else if audio.is_some() && next.model == "gpt-live-transcribe" && cfg.model != next.model {
-            next.vad = false
         }
         if session.get_field("live_preview")? is .Some(v) { next.preview = v.as_bool()? }
         if next.preview && next.vad {
             fail Error.BadRequest { msg: "live_preview requires turn_detection: null" }
         }
         // Validate the effective routes, even if this update only toggles previews.
-        let final_id = if final_model.is_empty() { active_model } else { final_model }
-        if !asr.supports_language(final_id, next.language)
-            || (next.preview && !asr.supports_language(active_model, next.language)) {
+        if !final_kind.supports(next.language) || (next.preview && !live_kind.supports(next.language)) {
             fail Error.BadRequest { msg: "unsupported transcription language" }
         }
         next
@@ -127,10 +121,7 @@ priv fn live_session_json(cfg: LiveConfig, id: str, beta: bool) -> str {
     let sid = std.json.encode(id)
     let model = std.json.encode(cfg.model)
     let language = std.json.encode(cfg.language)
-    let tr = if !beta && (cfg.model == "gpt-live-transcribe" || cfg.model == "gpt-transcribe") {
-        let languages = if cfg.language == "auto" { "[]" } else { "[$language]" }
-        "{\"model\":$model,\"languages\":$languages}"
-    } else { "{\"model\":$model,\"language\":$language}" }
+    let tr = "{\"model\":$model,\"language\":$language}"
     let turn = if cfg.vad {
         "{\"type\":\"server_vad\",\"threshold\":${cfg.threshold},\"silence_duration_ms\":${cfg.silence_ms},\"prefix_padding_ms\":${cfg.prefix_ms}}"
     } else { "null" }

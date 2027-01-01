@@ -49,7 +49,8 @@ priv fn live_decode(job: LiveJob, cancelled: () -> bool) -> Result<str, asr.Erro
             try asr.Backend.preview(mut state, job.pcm.view_of(), cancelled)
         })
     }
-    try asr.transcribe_pcm16(job.pcm.view_of(), job.language, "clean", cancelled, job.pass is .Preview)
+    try asr.transcribe_pcm16(job.pcm.view_of(), job.language, "clean", cancelled,
+        if job.pass is .Preview || !asr.Backend.file_final() { .Live } else { .File })
 }
 
 priv fn live_infer(jobs: std.sync.Channel<LiveJob>) needs { asr.Backend } {
@@ -222,7 +223,8 @@ priv fn LiveSession.handle(mut s: LiveSession, event: std.json.Cursor, finals: s
     let kind = event.field("type")?.as_str()?
     match kind {
         "session.update" | "transcription_session.update" => {
-            let cfg = live_config_update(s.config, event, asr.Backend.live_model_id(), asr.Backend.model_id())?
+            let cfg = live_config_update(s.config, event, asr.Backend.live_model_id(),
+                asr.Backend.speech_kind(.Live), asr.Backend.speech_kind(if asr.Backend.file_final() { .File } else { .Live }))?
             if cfg.vad != s.config.vad || cfg.preview != s.config.preview {
                 if s.audio.speaking() || (!s.config.vad && s.audio.pending_bytes() > 0u64) {
                     fail Error.BadRequest { msg: "commit or clear audio before changing turn detection" }
@@ -238,7 +240,10 @@ priv fn LiveSession.handle(mut s: LiveSession, event: std.json.Cursor, finals: s
             s.beta = kind == "transcription_session.update"
             live_describe(mut s, "updated")
         }
-        "input_audio_buffer.append" => s.append(event.field("audio")?.as_str()?, finals, previews)?
+        "input_audio_buffer.append" => {
+            if !s.config.bound { fail Error.BadRequest { msg: "set transcription.model before sending audio" } }
+            s.append(event.field("audio")?.as_str()?, finals, previews)?
+        }
         "input_audio_buffer.commit" => {
             // VAD keeps a silence prefix after committing a turn. A final client
             // commit must not turn that prefix into a second transcription.

@@ -6,16 +6,16 @@
 
 参考 [vLLM bench serve](https://github.com/vllm-project/vllm/blob/main/vllm/benchmarks/serve.py) 统计服务吞吐、TTFT、TPOT 和端到端延迟。参考 [llama-bench](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) 和 [ExLlamaV3 perf](https://github.com/turboderp-org/exllamav3/blob/master/eval/perf.py) 区分预填和生成负载。这里测量 HTTP 全程，包含排队、分词和流式输出。固定长度突发请求不能代表持续到达的负载或裸内核吞吐。
 
-两端挂载同一模型目录，均保留视觉、关闭 ASR，无专家卸载，主模型 KV 为 262144 token、4 位，单序列 65536，最大并发 16，分块 2048。关闭思考，采样由服务端设为温度 0.7、top-p 0.8、top-k 20。镜像不接受请求级采样配置。两端常规 MTP 上限均为 7，各自保留原生动态策略、历史匹配和 KV 实现。固定宽度对照另跑一组。
+两端挂载同一模型目录，均保留视觉、关闭 ASR，无专家卸载，主模型 KV 为 262144 token、4 位，单序列 65536，最大并发 16，分块 2048。关闭思考，历史基线使用温度 0.7、top-p 0.8、top-k 20。本版复测前应核对 generation_config.json 或请求中的采样设置。镜像不接受请求级采样配置。两端常规 MTP 上限均为 7，各自保留原生动态策略、历史匹配和 KV 实现。固定宽度对照另跑一组。
 
 ```sh
 # Warm the memory-mapped Engram table on a host with sufficient free RAM.
 cat "$MODEL/ngram_embedding.safetensors" >/dev/null
 fincore -bo RES,SIZE,FILE "$MODEL/ngram_embedding.safetensors"
-build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 38982 \
-  --mtp auto --offload-mib 0 --kv-cache-dtype int4 --kv-cache-tokens 256K \
-  --max-seq-len 64K --max-batched-tokens 2048 --concurrent 16 --max-queue 550 \
-  --vision --image-max-pixels 0 --no-prefix-caching --temperature 0.7 --top-p 0.8 --top-k 20
+build/perfuse serve --port 38982 --concurrent 16 --max-queue 550 --model "qwen4-35b-a3b=$MODEL" \
+  --mtp auto --offload 0 --kv-cache-dtype int4 --kv-cache-tokens 256K \
+  --context 64K --max-batched-tokens 2048 \
+  --vision --image-max-pixels 0 --no-prefix-caching
 ```
 
 对照镜像使用默认模型目录名、Q4、视觉和验证图。设置 `CHECKERY_EXLLAMAV3_CHUNK_SIZE=2048`、`CHECKERY_EXLLAMAV3_SYSMEM_KV_CACHE_MB=0`、`CHECKERY_EXLLAMAV3_DRAFT_NUM_TOKENS=7`。固定宽度时 Perfuse 改为 `--mtp 1`，镜像设置 `DRAFT_NUM_TOKENS=1`、`DYNAMIC_DRAFT=false`、`DRAFT_MAX_ROWS=0`，三个变量均加前缀 `CHECKERY_EXLLAMAV3_`。需要鉴权时，客户端从 `BENCH_API_KEY` 读取令牌。
@@ -77,8 +77,8 @@ docker run --rm --device nvidia.com/gpu=0 --ipc=host --entrypoint python -w /wor
 (
   cd build/alignment
   LD_PRELOAD="$PWD/replay.so" LD_LIBRARY_PATH="$ROOT/pkg/backend_cuda/csrc/build" \
-    "$ROOT/build/perfuse" --model "$MODEL" --kv-cache-tokens 8192 --max-seq-len 4096 \
-    --kv-cache-dtype int4 --offload-mib 0 --mtp 0 --concurrent 1 --max-batched-tokens 2048 --no-prefix-caching
+    "$ROOT/build/perfuse" serve --concurrent 1 --model "qwen4-35b-a3b=$MODEL" --kv-cache-tokens 8192 --context 4096 \
+    --kv-cache-dtype int4 --offload 0 --mtp 0 --max-batched-tokens 2048 --no-prefix-caching
   OPENBLAS_NUM_THREADS=1 python3 "$ROOT/benchmarks/compare_qwen4_logits.py" ids.txt exl.f16 perfuse.f16
 )
 ```

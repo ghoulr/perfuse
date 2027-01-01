@@ -329,7 +329,7 @@ pub const DEFAULT_EMBEDDING_DIMENSIONS: u32 = 2048u32
 
 pub fn validate_pooling_model(meta: ModelMeta) fails { EngineError } {
     if !meta.resolve_arch_spec()?.supports_pooling || meta.config.hidden_size != DEFAULT_EMBEDDING_DIMENSIONS {
-        fail EngineError.InvalidConfig { msg: "--runner pooling requires a BF16 Qwen3-VL embedding model with hidden size $DEFAULT_EMBEDDING_DIMENSIONS" }
+        fail EngineError.InvalidConfig { msg: "--task embed requires a BF16 Qwen3-VL embedding model with hidden size $DEFAULT_EMBEDDING_DIMENSIONS" }
     }
 }
 

@@ -5,7 +5,7 @@ pub const ALT_EMBEDDING_DIMENSIONS: u32 = 512u32
 pub const MAX_EMBEDDING_BATCH_SIZE: u64 = 2048u64
 pub const DEFAULT_EMBEDDING_SYSTEM: str = "Represent the user's input."
 
-/// Validates that `meta` is an unquantized Qwen3-VL BF16 model supported by `--runner pooling`.
+/// Validates that `meta` is an unquantized Qwen3-VL BF16 model supported by `--task embed`.
 pub fn validate_pooling_model(meta: core.ModelMeta) fails { core.EngineError } {
     core.validate_pooling_model(meta)?
 }

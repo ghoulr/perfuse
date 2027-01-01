@@ -176,7 +176,7 @@ priv struct FitqMockState {
 }
 
 priv layer FitqMockRunner(st: std.sync.Shared<std.sync.Mutex<FitqMockState>>): QwenLoader {
-    fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } {
+    fn init_model(_meta: ModelMeta, _enable_vision: bool) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         99u64
     }
