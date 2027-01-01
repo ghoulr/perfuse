@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -43,7 +44,6 @@ __host__ __device__ __forceinline__ size_t align_up_256(size_t n) {
 
 struct ExpertPromoteDesc {
     int32_t expert_id;        // Cold miss expert promoted into `gpu_slot`
-    int32_t victim_expert_id; // Evicted expert (-1 if `gpu_slot` was free)
     int32_t gpu_slot;         // Target hot slot in [0, num_gpu_slots)
 };
 
@@ -87,10 +87,6 @@ struct MoeExpertCacheLayerView {
                num_gpu_slots > 0 && num_experts > 0;
     }
 
-    __host__ __device__ __forceinline__ int32_t* expert_to_slot() const {
-        return virt_to_gpu;
-    }
-
     __host__ __device__ __forceinline__ tiered_cache::TieredSlotTableView table() const {
         return tiered_cache::TieredSlotTableView{
             virt_to_gpu, gpu_to_virt, ref_bits, pin_epoch, clock_hand, cur_epoch,
@@ -122,7 +118,7 @@ __global__ void moe_expert_cache_plan_kernel(
     uint32_t* __restrict__ d_promote_count,
     uint32_t* __restrict__ d_copy_done,
     int num_routes,
-    int max_promotes
+    int cap
 ) {
     constexpr int MASK_WORDS = MAX_EXPERTS / 32;
     const int tid = threadIdx.x;
@@ -140,7 +136,6 @@ __global__ void moe_expert_cache_plan_kernel(
             wrapped = 1u;
         }
         *view.cur_epoch = ep;
-        *d_promote_count = 0u;
         s_epoch = ep;
         s_wrapped = wrapped;
     }
@@ -158,8 +153,6 @@ __global__ void moe_expert_cache_plan_kernel(
         }
         __syncthreads();
     }
-
-    if (num_routes <= 0 || view.num_gpu_slots <= 0) return;
 
     const uint32_t epoch = s_epoch;
     const int n_exp = view.num_experts;
@@ -181,7 +174,6 @@ __global__ void moe_expert_cache_plan_kernel(
 
     // 2. Single-thread Clock-LRU victim allocation over deduplicated cold misses.
     if (tid == 0) {
-        const int cap = min(max_promotes, view.num_gpu_slots);
         const tiered_cache::TieredSlotTableView tab = view.table();
         uint32_t hand = *view.clock_hand;
         int num_promotes = 0;
@@ -208,7 +200,7 @@ __global__ void moe_expert_cache_plan_kernel(
                     view.ptr_up[victim]   = view.host_up[victim];
                     view.ptr_down[victim] = view.host_down[victim];
                 }
-                d_promote_list[num_promotes] = ExpertPromoteDesc{e, victim, slot};
+                d_promote_list[num_promotes] = ExpertPromoteDesc{e, slot};
                 d_copy_done[num_promotes] = 0u;
                 ++num_promotes;
             }
@@ -331,10 +323,6 @@ __global__ void moe_expert_cache_warmfill_kernel(MoeExpertCacheLayerView view) {
     }
 }
 
-// ============================================================================
-// Host-Side RAII Owners (Zero-Leak, Fast-Fail)
-// ============================================================================
-
 // Exports the current GPU residency bitmask (`1` for permanently GPU-resident or
 // currently cached dynamic experts, `0` for cold host-only experts).
 // Grid: 1, Block: 256.
@@ -395,7 +383,7 @@ __global__ void moe_expert_cache_restore_plan_kernel(
             view.gpu_to_virt[s] = want;
             view.ref_bits[s] = 1u;
             view.pin_epoch[s] = 0u;
-            d_promote_list[num_promotes] = ExpertPromoteDesc{want, -1, s};
+            d_promote_list[num_promotes] = ExpertPromoteDesc{want, s};
             d_copy_done[num_promotes] = 0u;
             ++num_promotes;
         }
@@ -447,7 +435,6 @@ struct MoeExpertCacheLayer {
     uint8_t* gpu_slots = nullptr;
     uint8_t* meta_buf = nullptr;
     size_t slot_stride_bytes = 0;
-    size_t gpu_bytes = 0;
 
     // Non-owning device pointers into `meta_buf`.
     const uint32_t** host_gate = nullptr;
@@ -483,7 +470,7 @@ struct MoeExpertCacheLayer {
     MoeExpertCacheLayer& operator=(const MoeExpertCacheLayer&) = delete;
     MoeExpertCacheLayer(MoeExpertCacheLayer&& o) noexcept
         : gpu_slots(o.gpu_slots), meta_buf(o.meta_buf),
-          slot_stride_bytes(o.slot_stride_bytes), gpu_bytes(o.gpu_bytes),
+          slot_stride_bytes(o.slot_stride_bytes),
           host_gate(o.host_gate), host_up(o.host_up), host_down(o.host_down),
           gate_bytes(o.gate_bytes), up_bytes(o.up_bytes), down_bytes(o.down_bytes),
           virt_to_gpu(o.virt_to_gpu), gpu_to_virt(o.gpu_to_virt),
@@ -499,7 +486,7 @@ struct MoeExpertCacheLayer {
     }
     MoeExpertCacheLayer& operator=(MoeExpertCacheLayer&& o) noexcept {
         if (this != &o) {
-            reset();
+            this->~MoeExpertCacheLayer();
             new (this) MoeExpertCacheLayer(std::move(o));
         }
         return *this;
@@ -509,7 +496,6 @@ struct MoeExpertCacheLayer {
         gpu_slots = nullptr;
         meta_buf = nullptr;
         slot_stride_bytes = 0;
-        gpu_bytes = 0;
         host_gate = nullptr;
         host_up = nullptr;
         host_down = nullptr;
@@ -722,7 +708,6 @@ struct MoeExpertCacheLayer {
             ptr_up   = d_ptr_up;
             ptr_down = d_ptr_down;
             slot_stride_bytes = max_slot;
-            gpu_bytes = total_vram;
             num_gpu_slots = n_gpu_slots;
             num_experts = n_experts;
             initial_slot_of_expert = std::move(init_slot_map);
@@ -798,8 +783,7 @@ inline void launch_promote_experts(
         scratch.capacity < view.num_gpu_slots) {
         throw std::runtime_error("MoeExpertCacheScratch not initialized for layer slot capacity");
     }
-    const int limit = std::min(view.num_gpu_slots, scratch.capacity);
-    const int cap = (max_promotes >= 0) ? std::min(max_promotes, limit) : limit;
+    const int cap = max_promotes >= 0 ? std::min(max_promotes, view.num_gpu_slots) : view.num_gpu_slots;
 
     moe_expert_cache_plan_kernel<<<1, 256, 0, stream>>>(
         view, topk_idx, scratch.d_list, scratch.d_count, scratch.d_copy_done,

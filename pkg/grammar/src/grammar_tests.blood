@@ -1,14 +1,5 @@
 namespace grammar
 
-priv fn test_push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        b.push_byte(cp.to_u8())
-    } else {
-        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
 priv fn test_byte_to_gpt2_str(raw: [u8]) -> str {
     let b2cp: Vec<u32> = Vec.with_capacity(256u64)
     let extra = 256u32
@@ -20,11 +11,11 @@ priv fn test_byte_to_gpt2_str(raw: [u8]) -> str {
             extra += 1u32
         }
     }
-    let out = std.bytes.Bytes.new()
+    let out = std.text.Builder.new()
     for byte_val in raw {
-        test_push_utf8_cp(mut out, b2cp[byte_val.to_u64()])
+        let _ = out.push_scalar(b2cp[byte_val.to_u64()])
     }
-    (try out.to_str()).ok() ?? ""
+    std.text.Builder.finish(move out)
 }
 
 /// Builds a rich ByteLevel BPE test tokenizer with all 256 single-byte tokens,
@@ -60,10 +51,8 @@ priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } 
         let single: Vec<u8> = [b.to_u8()]
         w.field_u64(test_byte_to_gpt2_str(single.view_of()), b)
     }
-    let stars72: Vec<u8> = []
-    for _ in 0u64..72u64 { stars72.push(42u8) }
-    let boundary80: Vec<u8> = []
-    for _ in 0u64..79u64 { boundary80.push(42u8) }
+    let stars72 = Vec.filled(72, 42u8)
+    let boundary80 = Vec.filled(79, 42u8)
     boundary80.push(34u8)
     // Add multi-byte tokens (266..279 and 281..299 remain unassigned empty gaps).
     let extras: Vec<(u64, Vec<u8>)> = [
@@ -249,28 +238,24 @@ test "json_schema covers properties, required, additionalProperties, arrays, enu
     let ok_json = r#"{"version":2,"status":"ok","date":"2026-12-26","payload":{"kind":"b","msg":"你好"},"tree":{"id":1,"label":null,"children":[{"id":2,"label":"leaf"}]}}"#
     assert verify_sequence(mut m1, bytes_to_single_byte_tokens(ok_json).view_of(), eos, true)
 
-    // Invalid enum value must fail
     let g2 = compile_json_schema(schema)?
     let m2 = Matcher.new(vocab.share(), move g2)
     defer Matcher.close(move m2)
     let bad_enum = r#"{"version":2,"status":"bad""#
     assert !verify_sequence(mut m2, bytes_to_single_byte_tokens(bad_enum).view_of(), eos, false)
 
-    // Invalid date pattern must fail
     let g3 = compile_json_schema(schema)?
     let m3 = Matcher.new(vocab.share(), move g3)
     defer Matcher.close(move m3)
     let bad_date = r#"{"version":2,"status":"ok","date":"2026-1-1""#
     assert !verify_sequence(mut m3, bytes_to_single_byte_tokens(bad_date).view_of(), eos, false)
 
-    // Extra property when additionalProperties: false must fail
     let g4 = compile_json_schema(schema)?
     let m4 = Matcher.new(vocab.share(), move g4)
     defer Matcher.close(move m4)
     let bad_extra = r#"{"version":2,"status":"ok","date":"2026-12-26","payload":{"kind":"a","val":7,"extra":1}"#
     assert !verify_sequence(mut m4, bytes_to_single_byte_tokens(bad_extra).view_of(), eos, false)
 
-    // Exceeding maxItems: 2 in recursive children must fail
     let g5 = compile_json_schema(schema)?
     let m5 = Matcher.new(vocab.share(), move g5)
     defer Matcher.close(move m5)
@@ -349,7 +334,6 @@ test "qwen4 forced tool calling (required, specific function, and thinking + con
     seq_weather.push(ctrl.tool_call_close)
     assert verify_sequence(mut m_forced, seq_weather.view_of(), eos, true)
 
-    // 2. Calling get_time when get_weather is forced must fail
     let g_wrong = compile_qwen4_tool_call(tools.view_of(), .Some("get_weather"), ctrl, false)?
     let m_wrong = Matcher.new(vocab.share(), move g_wrong)
     defer Matcher.close(move m_wrong)
@@ -440,7 +424,6 @@ test "checkpoint and rollback restore exact state across thinking boundary and n
     m.fill_mask(mut mask_after.items.slice_mut(0u64, words))
     for w in 0u64..words { assert mask_before[w] == mask_after[w] }
 
-    // Complete cleanly after rollback
     let final_seq: Vec<u32> = [ctrl.think_close]
     for tid in bytes_to_single_byte_tokens("{\"a\":42,\"b\":\"ok\"}") { final_seq.push(tid) }
     assert verify_sequence(mut m, final_seq.view_of(), eos, true)
@@ -541,22 +524,15 @@ test "regression: additionalProperties excludes declared properties, prevents ty
         r#"{"aged":"ok","ag":"ok"}"#,
         r#"{}"#,
     ] {
-        let g = compile_json_schema(schema)?
-        let m = Matcher.new(vocab.share(), move g)
-        defer Matcher.close(move m)
-        assert verify_sequence(mut m, bytes_to_single_byte_tokens(ok_s).view_of(), eos, true)
+        assert schema_accepts(vocab, eos, schema, ok_s)?
     }
 
-    // Bypass & duplicate key cases must ALL be rejected!
     for bad_s in [
         r#"{"age":"invalid"}"#,
         r#"{"age":1,"age":"invalid"}"#,
         r#"{"\u0061ge":"invalid"}"#,
     ] {
-        let g = compile_json_schema(schema)?
-        let m = Matcher.new(vocab.share(), move g)
-        defer Matcher.close(move m)
-        assert !verify_sequence(mut m, bytes_to_single_byte_tokens(bad_s).view_of(), eos, true)
+        assert !schema_accepts(vocab, eos, schema, bad_s)?
     }
 
     let unicode = r#"{"type":"object","properties":{"年龄":{"type":"integer"}}}"#
@@ -578,20 +554,13 @@ test "regression: oneOf enforces mutual exclusion and rejects overlapping branch
     assert !schema_accepts(vocab, eos, r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]}"#, "{}")?
     assert !schema_accepts(vocab, eos, r#"{"oneOf":[{"const":1},{"enum":[1,2]}]}"#, "1")?
 
-    // Disjoint oneOf (disjoint types, disjoint consts, discriminated objects) must compile & match!
-    let g1 = compile_json_schema(r#"{"oneOf":[{"type":"string"},{"type":"null"}]}"#)?
-    let m1 = Matcher.new(vocab.share(), move g1)
-    defer Matcher.close(move m1)
-    assert verify_sequence(mut m1, bytes_to_single_byte_tokens("null").view_of(), eos, true)
+    assert schema_accepts(vocab, eos, r#"{"oneOf":[{"type":"string"},{"type":"null"}]}"#, "null")?
 
     let disc = r#"{"oneOf":[
         {"type":"object","properties":{"kind":{"const":"a"},"n":{"type":"integer"}},"required":["kind","n"],"additionalProperties":false},
         {"type":"object","properties":{"kind":{"const":"b"},"s":{"type":"string"}},"required":["kind","s"],"additionalProperties":false}
     ]}"#
-    let g2 = compile_json_schema(disc)?
-    let m2 = Matcher.new(vocab.share(), move g2)
-    defer Matcher.close(move m2)
-    assert verify_sequence(mut m2, bytes_to_single_byte_tokens(r#"{"kind":"b","s":"hi"}"#).view_of(), eos, true)
+    assert schema_accepts(vocab, eos, disc, r#"{"kind":"b","s":"hi"}"#)?
 }
 
 test "regression: sibling keywords are intersected or fast-fail, never silently dropped" {
@@ -608,19 +577,10 @@ test "regression: sibling keywords are intersected or fast-fail, never silently 
     assert !schema_accepts(vocab, eos, r#"{"type":"object","properties":{"a":{"type":"string"}},"anyOf":[{"type":"object"}]}"#, r#"{"a":1}"#)?
 
     // Supported intersections: type filters enum & narrows anyOf
-    let g1 = compile_json_schema(r#"{"type":"integer","enum":[1,"two",3]}"#)?
-    let m1 = Matcher.new(vocab.share(), move g1)
-    defer Matcher.close(move m1)
-    assert verify_sequence(mut m1, bytes_to_single_byte_tokens("3").view_of(), eos, true)
-    let g1b = compile_json_schema(r#"{"type":"integer","enum":[1,"two",3]}"#)?
-    let m1b = Matcher.new(vocab.share(), move g1b)
-    defer Matcher.close(move m1b)
-    assert !verify_sequence(mut m1b, bytes_to_single_byte_tokens("\"two\"").view_of(), eos, true)
-
-    let g2 = compile_json_schema(r#"{"type":"string","anyOf":[{"const":"ok"},{"const":42}]}"#)?
-    let m2 = Matcher.new(vocab.share(), move g2)
-    defer Matcher.close(move m2)
-    assert !verify_sequence(mut m2, bytes_to_single_byte_tokens("42").view_of(), eos, true)
+    let ints = r#"{"type":"integer","enum":[1,"two",3]}"#
+    assert schema_accepts(vocab, eos, ints, "3")?
+    assert !schema_accepts(vocab, eos, ints, "\"two\"")?
+    assert !schema_accepts(vocab, eos, r#"{"type":"string","anyOf":[{"const":"ok"},{"const":42}]}"#, "42")?
 }
 
 test "regression: regex non-ASCII class, control byte escaping, nested quantifier explosion, and 0x7F fast-path parity" {
@@ -637,16 +597,15 @@ test "regression: regex non-ASCII class, control byte escaping, nested quantifie
 
     // 3. Control bytes < 0x20 in regex pattern must require JSON escaping (never raw control bytes!)
     let ctrl_schema = "{\"type\":\"string\",\"pattern\":\"^\\u0001\\b\\f\\n$\"}"
-    let g_ctrl = compile_json_schema(ctrl_schema)?
-    let m_ctrl = Matcher.new(vocab.share(), move g_ctrl)
-    defer Matcher.close(move m_ctrl)
-    assert verify_sequence(mut m_ctrl, bytes_to_single_byte_tokens("\"\\u0001\\b\\f\\n\"").view_of(), eos, true)
-
-    let g_raw = compile_json_schema(ctrl_schema)?
-    let m_raw = Matcher.new(vocab.share(), move g_raw)
+    assert schema_accepts(vocab, eos, ctrl_schema, "\"\\u0001\\b\\f\\n\"")?
+    let m_raw = Matcher.new(vocab.share(), compile_json_schema(ctrl_schema)?)
     defer Matcher.close(move m_raw)
-    let raw_bad: Vec<u32> = [34u32, 1u32, 34u32] // raw 0x01 byte must be rejected!
-    assert !verify_sequence(mut m_raw, raw_bad.view_of(), eos, true)
+    m_raw.advance(34)?
+    let ctrl_mask = alloc_mask(m_raw)
+    m_raw.fill_mask(mut ctrl_mask.slice_mut(0, ctrl_mask.len()))
+    assert bit_allowed(ctrl_mask, 92)
+    assert !bit_allowed(ctrl_mask, 1)
+    assert (try m_raw.advance(1)) is .Err(.TokenRejected { token_id: 1 })
 
     // 4. Exhaustive 0x00..0xFF parity check between fast-path fill_mask and PDA advance inside JSON string (including 0x7F!)
     let g_str = compile_json_object()
@@ -703,7 +662,6 @@ test "regression: Qwen4 tool parameters share root $defs and enforce string patt
     ok_seq.push(ctrl.tool_call_close)
     assert verify_sequence(mut m, ok_seq.view_of(), eos, true)
 
-    // Violating date pattern or code maxLength must be rejected!
     let g_bad = compile_qwen4_tool_call(tools.view_of(), .Some("book_trip"), ctrl, false)?
     let m_bad = Matcher.new(vocab.share(), move g_bad)
     defer Matcher.close(move m_bad)
@@ -745,7 +703,6 @@ test "regression round 2: untyped oneOf, exact int const/enum, unknown regex esc
     assert schema_accepts(vocab, eos, r#"{"type":"string","pattern":"^[\\x41]$"}"#, r#""A""#)?
     assert schema_accepts(vocab, eos, r#"{"type":"string","pattern":"^[\\u4E2D]$"}"#, r#""中""#)?
 
-    // 7. Large enum (600 strings) trie-merges cleanly and never hits MAX_EPS_VISITED deadlock!
     let ew = std.json.Writer.with_capacity(8192u64)
     ew.begin_object()
     ew.key("enum")
@@ -753,11 +710,7 @@ test "regression round 2: untyped oneOf, exact int const/enum, unknown regex esc
     for i in 0u64..600u64 { ew.str("item_$i") }
     ew.end_array()
     ew.end_object()
-    let big_enum_schema = ew.finish()
-    let g_big = compile_json_schema(big_enum_schema)?
-    let m_big = Matcher.new(vocab.share(), move g_big)
-    defer Matcher.close(move m_big)
-    assert verify_sequence(mut m_big, bytes_to_single_byte_tokens("\"item_599\"").view_of(), eos, true)
+    assert schema_accepts(vocab, eos, ew.finish(), "\"item_599\"")?
 
     // 4. Nullable string with const="ok" must allow ONLY "ok" and REJECT "null"!
     let t_const: Vec<ToolDef> = [
@@ -782,7 +735,6 @@ test "regression round 2: untyped oneOf, exact int const/enum, unknown regex esc
     seq_null.push(ctrl.tool_call_close)
     assert !verify_sequence(mut m_null, seq_null.view_of(), eos, true)
 
-    // 5. Root-level $ref on function.parameters!
     let t_root_ref: Vec<ToolDef> = [
         ToolDef {
             name: "run_op",
@@ -815,21 +767,14 @@ test "regression round 3: deep const oneOf, type:[null] & contradictory null bra
     let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
     defer std.sync.Shared.release(move vocab)
 
-    // 1. Deeply nested identical consts (depth 20 > old limit 16, <= 48) in oneOf must be detected as equal and rejected!
-    let deep_a = ""
-    let deep_b = ""
-    for _ in 0u64..20u64 { deep_a.push("["); deep_b.push("[") }
-    deep_a.push("1")
-    deep_b.push("1")
-    for _ in 0u64..20u64 { deep_a.push("]"); deep_b.push("]") }
-    assert !schema_accepts(vocab, eos, "{\"oneOf\":[{\"const\":$deep_a},{\"const\":$deep_b}]}", deep_a)?
+    let deep = "${std.text.repeat("[", 20)}1${std.text.repeat("]", 20)}"
+    assert schema_accepts(vocab, eos, "{\"oneOf\":[{\"const\":$deep},false]}", deep)?
+    assert !schema_accepts(vocab, eos, "{\"oneOf\":[{\"const\":$deep},{\"const\":$deep}]}", deep)?
 
-    // Deep equality remains conservative beyond the static analysis limit.
-    let huge = ""
-    for _ in 0u64..50u64 { huge.push("[") }
-    huge.push("1")
-    for _ in 0u64..50u64 { huge.push("]") }
-    assert !schema_accepts(vocab, eos, "{\"oneOf\":[{\"const\":$huge},{\"const\":$huge}]}", huge)?
+    // Beyond the static literal limit, use the evaluator directly to avoid the PDA stack bound.
+    let huge = "${std.text.repeat("[", 50)}1${std.text.repeat("]", 50)}"
+    assert validate_json_schema("{\"oneOf\":[{\"const\":$huge},false]}", huge)?
+    assert !validate_json_schema("{\"oneOf\":[{\"const\":$huge},{\"const\":$huge}]}", huge)?
 
     // 2. Qwen4 tool union: type: ["null"] works in raw XML mode; contradictory {"type":"null","enum":[1]} fails fast!
     let t_null_arr: Vec<ToolDef> = [
@@ -868,7 +813,6 @@ test "regression round 3: deep const oneOf, type:[null] & contradictory null bra
     ]
     assert (try compile_qwen4_tool_call(t_bad_null.view_of(), .Some("f_bad"), ctrl, false)).is_err()
 
-    // 3. Large Qwen4 XML string enum (600 shared-prefix items) trie-merges cleanly without hitting MAX_EPS_VISITED!
     let ew = std.json.Writer.with_capacity(8192u64)
     ew.begin_object()
     ew.field_str("type", "object")
@@ -1293,10 +1237,7 @@ test "compact JSON limits structural whitespace, preserves strings/escapes, thin
 }
 
 priv fn alloc_dirty_masks(rows: u64, words: u64) -> Vec<u32> {
-    let total = rows * words
-    let out: Vec<u32> = Vec.with_capacity(total)
-    for _ in 0u64..total { out.push(0xFFFFFFFFu32) }
-    out
+    Vec.filled(rows * words, 0xFFFFFFFFu32)
 }
 
 priv fn assert_row_eq(masks: [u32], row: u64, words: u64, expected: [u32]) {

@@ -277,13 +277,7 @@ void moe_fitq_small_gu_kernel(
         if constexpr (IS_T1) {
             if (wid < b_cnt) {
                 const int b = b_chunk + wid;
-                const int col = b * 128 + lane * 4;
-                float v[4];
-                proj_detail::load_half4_f32(x + col, v);
-                uint32_t packed;
-                float2 meta;
-                proj_detail::quantize_block128(v, gu_views[e].in_signs, col, lane, packed, meta);
-                s_a[wid][0][lane] = packed;
+                const float2 meta = proj_detail::quantize_a8_warp(x, gu_views[e].in_signs, b, lane, s_a[wid][0]);
                 if (lane == 0) {
                     stcg_f2(&meta_x[(static_cast<size_t>(g) * n128_i + g128) * n_blocks + b], meta);
                 }
@@ -446,10 +440,8 @@ void moe_fitq_small_down_kernel(
     alignas(16) __shared__ int32_t s_blk[WK == 2 ? MAX_B : 1][WK == 2 ? 128 : 1];
 
     Nt2AsyncState as;
-    if (b_cnt > 0) {
-        as.init_prefetch0(dn_data, words, n_tiles, n_tile_base, b_begin, lane,
-                          smem.work.w[0][wid], smem.work.w[1][wid]);
-    }
+    as.init_prefetch0(dn_data, words, n_tiles, n_tile_base, b_begin, lane,
+                      smem.work.w[0][wid], smem.work.w[1][wid]);
 
     const int total_u32 = cnt * n_blocks * 32;
     for (int idx = tid; idx < total_u32; idx += TOTAL_W * 32) {
@@ -491,11 +483,9 @@ void moe_fitq_small_down_kernel(
         }
     };
 
-    if (b_cnt > 0) {
-        stream_nt2_blocks<RM>(
-            words, b_cnt, lane, cnt, as,
-            smem.work.w[0][wid], smem.work.w[1][wid], &smem.work.a[b_begin], on_blk);
-    }
+    stream_nt2_blocks<RM>(
+        words, b_cnt, lane, cnt, as,
+        smem.work.w[0][wid], smem.work.w[1][wid], &smem.work.a[b_begin], on_blk);
     __syncthreads();
 
     const View dn = dn_views[e];
@@ -523,7 +513,7 @@ void moe_fitq_small_down_kernel(
             proj_detail::had128(v, lane);
             proj_detail::apply_signs4(v, dn.out_signs, out_col);
             const int m = IS_T1 ? g : qwen4::moe_small_unpack_item(items_pk, r);
-            qwen4::moe_small_stcg_f4(down_out + static_cast<size_t>(m) * H + out_col, make_float4(v[0], v[1], v[2], v[3]));
+            perfuse_st_global_cg_f4(down_out + static_cast<size_t>(m) * H + out_col, make_float4(v[0], v[1], v[2], v[3]));
         }
     } else {
         if (wid == 0) {
@@ -549,7 +539,7 @@ void moe_fitq_small_down_kernel(
             };
             proj_detail::had128(v, lane);
             proj_detail::apply_signs4(v, dn.out_signs, out_col);
-            qwen4::moe_small_stcg_f4(down_out + static_cast<size_t>(g) * H + out_col, make_float4(v[0], v[1], v[2], v[3]));
+            perfuse_st_global_cg_f4(down_out + static_cast<size_t>(g) * H + out_col, make_float4(v[0], v[1], v[2], v[3]));
         }
     }
     __syncthreads();
@@ -564,33 +554,8 @@ void moe_fitq_small_down_kernel(
     if (s_is_last) {
         for (int t = wid; t < T; t += TOTAL_W) {
             const float* wt = topk_w + static_cast<size_t>(t) * K;
-            const float* rb = down_out + static_cast<size_t>(t) * K * H + out_col;
-            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (K == 8) {
-                float ws[8];
-                float4 vals[8];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) ws[k] = wt[k];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) vals[k] = qwen4::moe_small_ldcg_f4(rb + static_cast<size_t>(k) * H);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    acc.x += ws[k] * vals[k].x;
-                    acc.y += ws[k] * vals[k].y;
-                    acc.z += ws[k] * vals[k].z;
-                    acc.w += ws[k] * vals[k].w;
-                }
-            } else {
-                for (int k = 0; k < K; ++k) {
-                    const float w = wt[k];
-                    const float4 v = qwen4::moe_small_ldcg_f4(rb + static_cast<size_t>(k) * H);
-                    acc.x += w * v.x;
-                    acc.y += w * v.y;
-                    acc.z += w * v.z;
-                    acc.w += w * v.w;
-                }
-            }
-            *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * H + out_col) = acc;
+            *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * H + out_col) =
+                qwen4::moe_small_reduce_down_row(down_out, wt, t, K, H, out_col);
         }
     }
 }
@@ -615,10 +580,12 @@ inline bool try_run_moe(
     int T, int H, int MOE_I, int K,
     const uint32_t* uniform_gu_in_signs
 ) {
+    if (T < 1 || T > kMaxT || K < 1 || K > kMaxM / T) return false;
     const int M = T * K;
-    if (T < 1 || T > kMaxT || K < 1 || M > kMaxM) return false;
     if (H <= 0 || MOE_I <= 0 || MOE_I > 512 || (H & 127) != 0 || (MOE_I & 127) != 0) return false;
     if (!partial_buf || !a_scratch || !gu_counters || !down_counters) return false;
+    if (!proj_detail::aligned4(x) || !proj_detail::aligned4(down_out) || !proj_detail::aligned4(out) ||
+        (reinterpret_cast<uintptr_t>(partial_buf) & 15u) || (reinterpret_cast<uintptr_t>(a_scratch) & 7u)) return false;
 
     const int n_blocks = H >> 7;
     const int n128_i = MOE_I >> 7;

@@ -195,24 +195,14 @@ template<class Output>
 __device__ __forceinline__ void finish_row_had128(float (&v)[4], Pack<fp16> scale,
                                                   Output* row_dst, int stride,
                                                   int lane, bool residual) {
-    had128(v, lane);
-    // Match finish() by rounding the scale product before adding the residual.
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], __half2float(scale.v[i]));
     if ((stride & 3) == 0) {
-        auto* out = reinterpret_cast<Pack<Output>*>(row_dst);
-        Pack<Output> result;
-        if (residual) result = *out;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            result.v[i] = Output(residual ? float(result.v[i]) + v[i] : v[i]);
-        }
-        *out = result;
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            row_dst[i] = Output(residual ? float(row_dst[i]) + v[i] : v[i]);
-        }
+        return finish_column_group(v, scale, row_dst, lane, residual);
+    }
+    had128(v, lane);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float val = __fmul_rn(v[i], __half2float(scale.v[i]));
+        row_dst[i] = Output(residual ? float(row_dst[i]) + val : val);
     }
 }
 
@@ -309,19 +299,7 @@ void prefill_mul1_kernel(
     // L2-friendly CTA swizzling (group 8 M-tiles per N-block).
     int block_n128 = blockIdx.x;
     int block_my = blockIdx.y;
-    {
-        constexpr int GROUP_M = 8;
-        const int num_m = gridDim.y;
-        const int num_n = gridDim.x;
-        const int linear = blockIdx.y * num_n + blockIdx.x;
-        const int group_size = GROUP_M * num_n;
-        const int group_id = linear / group_size;
-        const int first_m = group_id * GROUP_M;
-        const int gm = min(GROUP_M, num_m - first_m);
-        const int in_group = linear - group_id * group_size;
-        block_my = first_m + (in_group % gm);
-        block_n128 = in_group / gm;
-    }
+    fitq::proj_detail::swizzle_cta_m8(block_n128, block_my);
 
     const int block_m = block_my * BM;
 

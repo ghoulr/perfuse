@@ -27,64 +27,30 @@ Build and run from the repository root after configuring CMake:
 namespace {
 
 using perfuse_test::DevBuf;
+using perfuse_test::bits_to_half;
 using perfuse_test::check_cuda;
+using perfuse_test::half_to_bits;
 using perfuse_test::require;
 
-template <typename T>
 q5_k::MatrixView upload_matrix_view(
     DevBuf& buf,
-    const std::vector<T>& host_data,
+    const std::vector<q5_k::Block>& host_data,
     int inputs,
     int outputs,
     cudaStream_t stream) {
     require(q5_k::valid_shape(inputs, outputs), "invalid Q5_K matrix shape");
-    require(host_data.size() * sizeof(T) == q5_k::matrix_bytes(inputs, outputs),
+    require(host_data.size() * sizeof(q5_k::Block) == q5_k::matrix_bytes(inputs, outputs),
             "Q5_K host byte length mismatch");
     buf.upload(host_data, stream);
     return q5_k::MatrixView{buf.as<q5_k::Block>(), inputs, outputs};
 }
 
-float fp16_bits_to_float(uint16_t h) {
-    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
-    uint32_t exp = (h >> 10) & 0x1fu;
-    uint32_t mant = h & 0x03ffu;
-    uint32_t fbits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            fbits = sign;
-        } else {
-            exp = 127 - 14;
-            while ((mant & 0x0400u) == 0) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x03ffu;
-            fbits = sign | (exp << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        fbits = sign | 0x7f800000u | (mant << 13);
-    } else {
-        fbits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &fbits, sizeof(out));
-    return out;
-}
-
-uint16_t float_to_fp16_bits(float v) {
-    __half h = __float2half_rn(v);
-    uint16_t bits = 0;
-    std::memcpy(&bits, &h, sizeof(bits));
-    return bits;
-}
-
-void reference_row(const void* src, float* dst, int64_t k) {
-    const auto* blocks = reinterpret_cast<const q5_k::Block*>(src);
-    const int64_t nb = k / q5_k::kBlockElements;
-    for (int64_t b = 0; b < nb; ++b) {
+std::vector<float> reference_matrix(const std::vector<q5_k::Block>& blocks) {
+    std::vector<float> dst(blocks.size() * q5_k::kBlockElements);
+    for (size_t b = 0; b < blocks.size(); ++b) {
         const q5_k::Block& blk = blocks[b];
-        const float d = fp16_bits_to_float(blk.d);
-        const float dmin = fp16_bits_to_float(blk.dmin);
+        const float d = __half2float(bits_to_half(blk.d));
+        const float dmin = __half2float(bits_to_half(blk.dmin));
         uint8_t sc[8];
         uint8_t mn[8];
         for (int j = 0; j < 4; ++j) {
@@ -111,16 +77,7 @@ void reference_row(const void* src, float* dst, int64_t k) {
             }
         }
     }
-}
-
-std::vector<float> reference_matrix(const std::vector<q5_k::Block>& blocks, int inputs, int outputs) {
-    std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-    const size_t nb = static_cast<size_t>(inputs / q5_k::kBlockElements);
-    for (int n = 0; n < outputs; ++n) {
-        reference_row(blocks.data() + static_cast<size_t>(n) * nb,
-                      w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-    }
-    return w_ref;
+    return dst;
 }
 
 struct ErrorStats {
@@ -139,7 +96,7 @@ ErrorStats compare_vectors(const std::vector<float>& got, const std::vector<floa
     for (size_t i = 0; i < ref.size(); ++i) {
         const double g = static_cast<double>(got[i]);
         const double r = static_cast<double>(ref[i]);
-        require(std::isfinite(g), "non-finite GPU output value");
+        require(std::isfinite(g) && std::isfinite(r), "non-finite projection or reference value");
         const double diff = std::abs(g - r);
         if (diff > max_abs) max_abs = diff;
         err_sq += diff * diff;
@@ -150,7 +107,7 @@ ErrorStats compare_vectors(const std::vector<float>& got, const std::vector<floa
     ErrorStats st;
     st.max_abs = max_abs;
     st.rel_l2 = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
-    st.cosine = (ref_sq > 0.0 && got_sq > 0.0) ? (dot / std::sqrt(ref_sq * got_sq)) : 1.0;
+    st.cosine = (ref_sq > 0.0 && got_sq > 0.0) ? dot / std::sqrt(ref_sq * got_sq) : double(ref_sq == got_sq);
     return st;
 }
 
@@ -192,15 +149,15 @@ std::vector<q5_k::Block> make_synthetic_blocks(int inputs, int outputs, uint32_t
         }
         if (i == 1) {
             // Saturated 6-bit scales/mins and alternating high/low bits.
-            blk.d = float_to_fp16_bits(0.015625f);
-            blk.dmin = float_to_fp16_bits(0.03125f);
+            blk.d = half_to_bits(__float2half_rn(0.015625f));
+            blk.dmin = half_to_bits(__float2half_rn(0.03125f));
             std::memset(blk.scales, 0xff, sizeof(blk.scales));
             for (int l = 0; l < 32; ++l) blk.qh[l] = static_cast<uint8_t>((l * 37) & 0xff);
             for (int l = 0; l < 128; ++l) blk.qs[l] = static_cast<uint8_t>((l * 53) & 0xff);
             continue;
         }
-        blk.d = float_to_fp16_bits(scale_dist(rng));
-        blk.dmin = float_to_fp16_bits(scale_dist(rng));
+        blk.d = half_to_bits(__float2half_rn(scale_dist(rng)));
+        blk.dmin = half_to_bits(__float2half_rn(scale_dist(rng)));
         for (uint8_t& s : blk.scales) s = static_cast<uint8_t>(byte_dist(rng));
         for (uint8_t& h : blk.qh) h = static_cast<uint8_t>(byte_dist(rng));
         for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(byte_dist(rng));
@@ -221,7 +178,8 @@ ErrorStats run_projection_check(
     bool use_workspace,
     uint32_t seed,
     q5_k::ComputeMode compute_mode = q5_k::ComputeMode::kExactF32,
-    size_t custom_workspace_bytes = 0) {
+    size_t custom_workspace_bytes = 0,
+    size_t x_offset = 0) {
     const int inputs = mat.inputs;
     const int outputs = mat.outputs;
     const int x_stride = inputs + x_stride_pad;
@@ -230,13 +188,13 @@ ErrorStats run_projection_check(
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
-    std::vector<InT> h_x(static_cast<size_t>(rows) * x_stride);
+    std::vector<InT> h_x(x_offset + static_cast<size_t>(rows) * x_stride);
     std::vector<float> h_x_f32(static_cast<size_t>(rows) * inputs);
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < x_stride; ++c) {
             float v = (c < inputs) ? dist(rng) : 999.0f;
             InT q = host_from_float<InT>(v);
-            h_x[static_cast<size_t>(r) * x_stride + c] = q;
+            h_x[x_offset + static_cast<size_t>(r) * x_stride + c] = q;
             if (c < inputs) {
                 h_x_f32[static_cast<size_t>(c) * rows + r] = host_to_float(q);
             }
@@ -250,13 +208,10 @@ ErrorStats run_projection_check(
 
     const float sentinel = -123.5f;
     std::vector<OutT> h_y_init(static_cast<size_t>(rows) * y_stride, host_from_float<OutT>(sentinel));
-    std::vector<float> h_res_f32(static_cast<size_t>(rows) * outputs, 0.0f);
     if (add_residual) {
         for (int r = 0; r < rows; ++r) {
             for (int n = 0; n < outputs; ++n) {
-                OutT q = host_from_float<OutT>(dist(rng) * 0.5f);
-                h_y_init[static_cast<size_t>(r) * y_stride + n] = q;
-                h_res_f32[static_cast<size_t>(r) * outputs + n] = host_to_float(q);
+                h_y_init[static_cast<size_t>(r) * y_stride + n] = host_from_float<OutT>(dist(rng) * 0.5f);
             }
         }
     }
@@ -275,7 +230,7 @@ ErrorStats run_projection_check(
         for (int r = 0; r < rows; ++r) {
             const size_t idx = static_cast<size_t>(r) * outputs + n;
             if (use_bias) acc[r] += h_bias[n];
-            if (add_residual) acc[r] += h_res_f32[idx];
+            if (add_residual) acc[r] += host_to_float(h_y_init[static_cast<size_t>(r) * y_stride + n]);
             h_ref[idx] = host_to_float(host_from_float<OutT>(static_cast<float>(acc[r])));
         }
     }
@@ -304,7 +259,7 @@ ErrorStats run_projection_check(
         opts.workspace = q5_k::WorkspaceView{ws.ptr, ws.bytes};
     }
 
-    check_cuda(q5_k::project<InT, OutT>(stream, mat, rows, d_x.as<InT>(), d_y.as<OutT>(), opts), "q5_k::project");
+    check_cuda(q5_k::project(stream, mat, rows, d_x.as<InT>() + x_offset, d_y.as<OutT>(), opts), "q5_k::project");
 
     // download() synchronizes `stream` before local DevBuf and host vectors are destroyed.
     std::vector<OutT> h_y = d_y.download<OutT>(h_y_init.size(), stream);
@@ -328,7 +283,7 @@ ErrorStats run_projection_check(
 
 void test_api_validation(cudaStream_t stream) {
     DevBuf mat_buf;
-    std::vector<uint8_t> dummy(q5_k::kBlockBytes, 0);
+    std::vector<q5_k::Block> dummy(1);
     q5_k::MatrixView mat = upload_matrix_view(mat_buf, dummy, 256, 1, stream);
 
     DevBuf d_buf;
@@ -380,24 +335,60 @@ void test_api_validation(cudaStream_t stream) {
     std::printf("[PASS] API validation and fast-fail checks\n");
 }
 
-__global__ void test_dequantize_blocks_kernel(const q5_k::Block* blocks, int num_blocks, float* out) {
-    const int b = static_cast<int>(blockIdx.x);
-    if (b < num_blocks) {
-        q5_k::detail::dequantize_block(blocks[b], static_cast<int>(threadIdx.x), out + static_cast<size_t>(b) * q5_k::kBlockElements);
-    }
+// The compiled target determines whether the opt-in path rounds inputs to BF16,
+// even when older PTX is JIT-compiled for a newer device.
+__global__ void init_rounding_probe(float* x, float* expected) {
+    constexpr float value = 1.0f + 1.0f / 512.0f;
+    x[blockIdx.x * blockDim.x + threadIdx.x] = value;
+    if (blockIdx.x || threadIdx.x) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    *expected = 1.0f;
+#else
+    *expected = value;
+#endif
+}
+
+bool test_tensor_core_dispatch(cudaStream_t stream) {
+    constexpr int rows = 9;
+    std::vector<q5_k::Block> blocks(1);
+    blocks[0].d = half_to_bits(__float2half_rn(1.0f));
+    blocks[0].scales[0] = blocks[0].qs[0] = 1; // W selects the first activation.
+    DevBuf weights, x, y;
+    const auto mat = upload_matrix_view(weights, blocks, 256, 1, stream);
+    x.alloc(rows * 256 * sizeof(float));
+    y.alloc((rows + 1) * sizeof(float));
+    init_rounding_probe<<<rows, 256, 0, stream>>>(x.as<float>(), y.as<float>() + rows);
+    check_cuda(cudaGetLastError(), "init Q5_K rounding probe");
+    q5_k::ProjectionOptions opts;
+    opts.compute_mode = q5_k::ComputeMode::kTensorCore;
+    check_cuda(q5_k::project(stream, mat, rows, x.as<float>(), y.as<float>(), opts), "Q5_K rounding probe");
+    const auto got = y.download<float>(rows + 1, stream);
+    for (int r = 0; r < rows; ++r) require(got[r] == got.back(), "wrong Q5_K opt-in rounding mode");
+    return got.back() == 1.0f;
+}
+
+__global__ void test_dequantize_blocks_kernel(const q5_k::Block* blocks, float* out) {
+    q5_k::detail::dequantize_block(blocks[blockIdx.x], static_cast<int>(threadIdx.x),
+                                   out + blockIdx.x * q5_k::kBlockElements);
 }
 
 void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
-    // 0. Exact block-level dequantize_block parity against CPU reference (used by Cohere Q5_K embeddings).
+    // Keep both buffers alive until the last download for each shape.
+    std::vector<q5_k::Block> blocks;
+    DevBuf mat_buf;
+    auto synthetic = [&](int inputs, int outputs, uint32_t seed) {
+        blocks = make_synthetic_blocks(inputs, outputs, seed);
+        const auto mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+        return std::make_pair(mat, reference_matrix(blocks));
+    };
+
+    // Exact block-level parity for Cohere Q5_K embeddings.
     {
-        const int inputs = 1024, outputs = 4;
-        auto blocks = make_synthetic_blocks(inputs, outputs, 101);
-        DevBuf mat_buf, d_out;
-        q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
-        std::vector<float> ref = reference_matrix(blocks, inputs, outputs);
-        const int num_blocks = outputs * (inputs / q5_k::kBlockElements);
+        const auto [mat, ref] = synthetic(1024, 4, 101);
+
+        DevBuf d_out;
         d_out.alloc(ref.size() * sizeof(float));
-        test_dequantize_blocks_kernel<<<num_blocks, 32, 0, stream>>>(mat.blocks, num_blocks, d_out.as<float>());
+        test_dequantize_blocks_kernel<<<blocks.size(), 32, 0, stream>>>(mat.blocks, d_out.as<float>());
         check_cuda(cudaGetLastError(), "test_dequantize_blocks_kernel");
         ErrorStats st = compare_vectors(d_out.download<float>(ref.size(), stream), ref);
         require(st.max_abs == 0.0, "synthetic dequantize_block max_abs != 0");
@@ -414,10 +405,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         double worst_rel = 0.0;
         double worst_abs = 0.0;
         for (auto [inputs, outputs] : shape_cases) {
-            auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 31 + outputs));
-            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            DevBuf mat_buf;
-            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+            const auto [mat, w_ref] = synthetic(inputs, outputs, inputs * 31 + outputs);
 
             for (int rows : row_cases) {
                 for (bool use_ws : {false, true}) {
@@ -444,10 +432,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int inputs = 2048;
             const int outputs = 255;
             const int rows = 17;
-            auto blocks = make_synthetic_blocks(inputs, outputs, 2026);
-            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            DevBuf mat_buf;
-            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+            const auto [mat, w_ref] = synthetic(inputs, outputs, 2026);
             const size_t full_ws = q5_k::recommended_workspace_bytes(rows, inputs, outputs);
             const size_t two_split_ws = static_cast<size_t>(2) * rows * outputs * sizeof(float);
             require(full_ws > two_split_ws, "expected desired split_k > 2 for partial workspace test");
@@ -464,10 +449,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
     {
         const int inputs = 1280;
         const int outputs = 193;
-        auto blocks = make_synthetic_blocks(inputs, outputs, 777);
-        std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-        DevBuf mat_buf;
-        q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+        const auto [mat, w_ref] = synthetic(inputs, outputs, 777);
 
         for (int rows : {1, 4, 17, 65}) {
             auto s_f16 = run_projection_check<__half, __half>(stream, mat, w_ref, rows, 0, 0, true, true, true, 11 + rows);
@@ -486,6 +468,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
     //    stride alignment (Vec4X true/false), split-K, and dtype coverage.
     {
         const double fp32_limit = tc_supported ? 5e-3 : 1e-5;
+        const double cosine_limit = tc_supported ? 0.9999 : 0.9999999;
         const int tc_rows[] = {9, 16, 33, 193, 257};
         const std::pair<int, int> tc_shapes[] = {
             {256, 1}, {256, 17}, {1280, 257}, {2048, 255}
@@ -493,19 +476,14 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         double worst_rel = 0.0;
         double min_cos = 1.0;
         for (auto [inputs, outputs] : tc_shapes) {
-            auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 53 + outputs));
-            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            DevBuf mat_buf;
-            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+            const auto [mat, w_ref] = synthetic(inputs, outputs, inputs * 53 + outputs);
 
             const bool can_split = (inputs / q5_k::kBlockElements) >= 2;
             for (int rows : tc_rows) {
                 if (outputs >= 255 && rows > 193) continue;
                 const size_t full_ws = static_cast<size_t>(q5_k::kMaxSplitK) * rows * outputs * sizeof(float);
-                const size_t ws_caps[2] = {size_t{0}, full_ws};
-                const int n_ws = can_split ? 2 : 1;
-                for (int wi = 0; wi < n_ws; ++wi) {
-                    const size_t ws_cap = ws_caps[wi];
+                for (size_t ws_cap : {size_t{0}, full_ws}) {
+                    if (ws_cap && !can_split) continue;
                     const bool bias = (rows % 2 == 1);
                     const bool res = (rows % 3 == 0);
                     // Exercise both 16B-aligned (x_pad=16) and unaligned (x_pad=5) paths.
@@ -515,13 +493,8 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
                         stream, mat, w_ref, rows, x_pad, y_pad, bias, res, ws_cap > 0,
                         static_cast<uint32_t>(rows * 1009 + outputs * 29 + (ws_cap > 0 ? 7 : 0)),
                         q5_k::ComputeMode::kTensorCore, ws_cap);
-                    if (!tc_supported) {
-                        require(st.rel_l2 < 1e-5 && st.cosine > 0.9999999,
-                                "FP32 path exceeded tolerance");
-                    } else {
-                        require(st.rel_l2 < fp32_limit && st.cosine > 0.9999,
-                                "TC boundary check exceeded tolerance");
-                    }
+                    require(st.rel_l2 < fp32_limit && st.cosine > cosine_limit,
+                            "opt-in projection boundary check exceeded tolerance");
                     worst_rel = std::max(worst_rel, st.rel_l2);
                     min_cos = std::min(min_cos, st.cosine);
                 }
@@ -533,10 +506,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int inputs = 1280; // nb = 5
             const int outputs = 193;
             const int rows = 38;
-            auto blocks = make_synthetic_blocks(inputs, outputs, 909);
-            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            DevBuf mat_buf;
-            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+            const auto [mat, w_ref] = synthetic(inputs, outputs, 909);
 
             const size_t one_split = static_cast<size_t>(rows) * outputs * sizeof(float);
             for (size_t ws_cap : {one_split * 2 - 1, one_split * 2, one_split * 2 + one_split / 2, one_split * 4}) {
@@ -547,49 +517,16 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
                 require(st.rel_l2 < fp32_limit && st.cosine > 0.9999, "TC partial workspace clamping failed");
             }
 
-            // Misaligned base pointer (d_x + 1, 4-byte aligned but not 16-byte aligned) with 4-multiple stride.
-            std::mt19937 rng(9191);
-            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-            std::vector<float> h_x(static_cast<size_t>(rows) * inputs + 4, 0.0f);
-            for (int r = 0; r < rows; ++r) {
-                for (int k = 0; k < inputs; ++k) {
-                    h_x[1 + static_cast<size_t>(r) * inputs + k] = dist(rng);
-                }
-            }
-            std::vector<float> h_ref(static_cast<size_t>(rows) * outputs, 0.0f);
-            for (int r = 0; r < rows; ++r) {
-                for (int n = 0; n < outputs; ++n) {
-                    double acc = 0.0;
-                    for (int k = 0; k < inputs; ++k) {
-                        acc += static_cast<double>(h_x[1 + static_cast<size_t>(r) * inputs + k]) *
-                               static_cast<double>(w_ref[static_cast<size_t>(n) * inputs + k]);
-                    }
-                    h_ref[static_cast<size_t>(r) * outputs + n] = static_cast<float>(acc);
-                }
-            }
-            DevBuf d_x_raw;
-            DevBuf d_y;
-            d_x_raw.upload(h_x, stream);
-            d_y.alloc(h_ref.size() * sizeof(float));
-            DevBuf ws;
-            ws.alloc(one_split * 3);
-            q5_k::ProjectionOptions opts;
-            opts.workspace = q5_k::WorkspaceView{ws.ptr, ws.bytes};
-            opts.compute_mode = q5_k::ComputeMode::kTensorCore;
-            check_cuda(q5_k::project<float>(stream, mat, rows, d_x_raw.as<float>() + 1, d_y.as<float>(), opts),
-                       "misalign TC project");
-            std::vector<float> h_got = d_y.download<float>(h_ref.size(), stream);
-            ErrorStats st_ma = compare_vectors(h_got, h_ref);
+            const auto st_ma = run_projection_check<float, float>(
+                stream, mat, w_ref, rows, 0, 0, false, false, true, 9191,
+                q5_k::ComputeMode::kTensorCore, one_split * 3, 1);
             require(st_ma.rel_l2 < fp32_limit && st_ma.cosine > 0.9999,
                     "TC misaligned base pointer (d_x + 1) failed");
         }
         // Check non-FP32 I/O under kTensorCore.
         {
             const int inputs = 1280, outputs = 193;
-            auto blocks = make_synthetic_blocks(inputs, outputs, 888);
-            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
-            DevBuf mat_buf;
-            q5_k::MatrixView mat = upload_matrix_view(mat_buf, blocks, inputs, outputs, stream);
+            const auto [mat, w_ref] = synthetic(inputs, outputs, 888);
             for (int rows : {13, 75, 195}) {
                 const size_t ws_cap = static_cast<size_t>(q5_k::kMaxSplitK) * rows * outputs * sizeof(float);
                 auto s16 = run_projection_check<__half, __half>(
@@ -726,7 +663,6 @@ void test_real_gguf(
     std::map<std::pair<int, int>, const GgufTensorInfo*> shape_reps;
     size_t total_q5k_bytes = 0;
 
-    int max_inputs = 0;
     for (const auto& t : gguf.tensors) {
         if (t.type != q5_k::kGgmlTypeQ5K) continue;
         require(t.dims.size() == 2, "expected 2D Q5_K tensor: " + t.name);
@@ -736,19 +672,15 @@ void test_real_gguf(
         const int inputs = static_cast<int>(t.dims[0]);
         const int outputs = static_cast<int>(t.dims[1]);
         require(q5_k::valid_shape(inputs, outputs), "invalid Q5_K shape: " + t.name);
-        max_inputs = std::max(max_inputs, inputs);
         total_q5k_bytes += q5_k::matrix_bytes(inputs, outputs);
         q5k_tensors.push_back(&t);
-        auto key = std::make_pair(inputs, outputs);
-        if (shape_reps.find(key) == shape_reps.end()) {
-            shape_reps.emplace(key, &t);
-        }
+        shape_reps.try_emplace(std::make_pair(inputs, outputs), &t);
     }
 
     std::printf("[INFO] GGUF Q5_K tensors=%zu, unique_shapes=%zu, total_compressed=%.3f GiB (%zu bytes)\n",
                 q5k_tensors.size(), shape_reps.size(),
                 static_cast<double>(total_q5k_bytes) / (1024.0 * 1024.0 * 1024.0), total_q5k_bytes);
-    require(max_inputs > 0, "no Q5_K tensors found in GGUF");
+    require(!q5k_tensors.empty(), "no Q5_K tensors found in GGUF");
 
     // Verify full matrix projection across EVERY unique Cohere Q5_K shape.
     size_t max_ws_seen = 0;
@@ -757,7 +689,7 @@ void test_real_gguf(
         const int inputs = shape.first;
         const int outputs = shape.second;
         const size_t nbytes = q5_k::matrix_bytes(inputs, outputs);
-        std::vector<uint8_t> raw(nbytes);
+        std::vector<q5_k::Block> raw(nbytes / sizeof(q5_k::Block));
         f.seekg(static_cast<std::streamoff>(gguf.data_offset + t->offset));
         f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
         require(static_cast<bool>(f), "read full tensor failed: " + t->name);
@@ -765,12 +697,7 @@ void test_real_gguf(
         DevBuf mat_buf;
         q5_k::MatrixView mat = upload_matrix_view(mat_buf, raw, inputs, outputs, stream);
 
-        std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-        const size_t rbytes = q5_k::row_bytes(inputs);
-        for (int n = 0; n < outputs; ++n) {
-            reference_row(raw.data() + static_cast<size_t>(n) * rbytes,
-                          w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-        }
+        const auto w_ref = reference_matrix(raw);
 
         // Choose representative decode & prefill row counts; cap huge N=16384 CPU ref cost cleanly.
         std::vector<int> row_tests = (outputs >= 16384)
@@ -930,8 +857,7 @@ int main(int argc, char** argv) {
         cudaStream_t stream = nullptr;
         check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
 
-        bool tc_supported = false;
-        check_cuda(q5_k::detail::query_tc_kernel_supported<float, float>(tc_supported), "query Q5_K kernel");
+        const bool tc_supported = test_tensor_core_dispatch(stream);
         test_api_validation(stream);
         test_synthetic_suite(stream, tc_supported);
         if (!gguf_path.empty()) {

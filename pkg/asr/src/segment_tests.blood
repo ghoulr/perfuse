@@ -20,31 +20,18 @@ priv fn make_tone_pcm(n_samples: u64, amp: u16) -> Vec<u8> {
     out
 }
 
-priv fn collect_cuts(pcm: [u8]) -> Vec<(u64, u64)> fails { Error } {
+priv fn collect_cuts(pcm: [u8]) -> Vec<u64> fails { Error } {
     let total = pcm16_sample_count(pcm)?
-    let out: Vec<(u64, u64)> = Vec.new()
+    let out: Vec<u64> = []
     let start = 0u64
     while start < total {
         let end = next_segment_end(pcm, start, total)
-        out.push((start, end))
+        assert end > start && end <= total
+        assert end - start >= MIN_BALANCED_SEG_SAMPLES && end - start <= COHERE_MAX_AUDIO_SAMPLES
+        out.push(end)
         start = end
     }
     out
-}
-
-priv fn assert_valid_partition(segs: [(u64, u64)], total_samples: u64, min_seg: u64) {
-    assert !segs.is_empty()
-    let (first_start, _) = segs[0]
-    assert first_start == 0u64
-    let prev_end = 0u64
-    for (start, end) in segs {
-        assert start == prev_end
-        assert end > start
-        let len = end - start
-        assert len >= min_seg && len <= COHERE_MAX_AUDIO_SAMPLES
-        prev_end = end
-    }
-    assert prev_end == total_samples
 }
 
 test "next_segment_end preserves single segment up to 35s and balances +1, 57.08s, >2MiB, silence, and tails" {
@@ -54,28 +41,25 @@ test "next_segment_end preserves single segment up to 35s and balances +1, 57.08
     // 1. Exact 35 s stays a single segment.
     let segs_35s = collect_cuts(silence.view_of()[..COHERE_MAX_AUDIO_SAMPLES * 2u64])?
     assert segs_35s.len() == 1u64
-    assert segs_35s[0].0 == 0u64 && segs_35s[0].1 == COHERE_MAX_AUDIO_SAMPLES
+    assert segs_35s[0] == COHERE_MAX_AUDIO_SAMPLES
 
     // 2. 35 s + 1 sample balances into 2 healthy segments (no tiny tail).
     let segs_plus1 = collect_cuts(silence.view_of()[..(COHERE_MAX_AUDIO_SAMPLES + 1u64) * 2u64])?
     assert segs_plus1.len() == 2u64
-    assert_valid_partition(segs_plus1.view_of(), COHERE_MAX_AUDIO_SAMPLES + 1u64, MIN_BALANCED_SEG_SAMPLES)
-    assert segs_plus1[0].1 == 280000u64
+    assert segs_plus1[0] == 280000u64
 
     // 3. 35 s + 1 sample with a silence only at 34.9 s still refuses a tiny tail.
     let pcm_tail = make_tone_pcm(COHERE_MAX_AUDIO_SAMPLES + 1u64, 5000u16)
     fill_pcm_sample(mut pcm_tail, 556800u64, 560000u64, 0u16)
     let segs_tail = collect_cuts(pcm_tail.view_of())?
     assert segs_tail.len() == 2u64
-    assert_valid_partition(segs_tail.view_of(), COHERE_MAX_AUDIO_SAMPLES + 1u64, MIN_BALANCED_SEG_SAMPLES)
 
     // 4. 57.08 s (913318 samples) prefers a 400 ms silence centered at 30.0 s (476800..483200).
     let pcm_57s = make_tone_pcm(913318u64, 5000u16)
     fill_pcm_sample(mut pcm_57s, 476800u64, 483200u64, 0u16)
     let segs_57s = collect_cuts(pcm_57s.view_of())?
     assert segs_57s.len() == 2u64
-    assert_valid_partition(segs_57s.view_of(), 913318u64, MIN_BALANCED_SEG_SAMPLES)
-    assert segs_57s[0].1 >= 478400u64 && segs_57s[0].1 <= 481600u64
+    assert segs_57s[0] >= 478400u64 && segs_57s[0] <= 481600u64
 
     // 5. Longer sentence pause (400 ms at 25.0 s) beats a brief micro-pause (120 ms at target ~28.5 s).
     fill_pcm_sample(mut pcm_57s, 476800u64, 483200u64, 5000u16)
@@ -83,7 +67,7 @@ test "next_segment_end preserves single segment up to 35s and balances +1, 57.08
     fill_pcm_sample(mut pcm_57s, 396800u64, 403200u64, 0u16)
     let segs_two = collect_cuts(pcm_57s.view_of())?
     assert segs_two.len() == 2u64
-    assert segs_two[0].1 >= 398400u64 && segs_two[0].1 <= 401600u64
+    assert segs_two[0] >= 398400u64 && segs_two[0] <= 401600u64
 
     // 5b. Silence straddling the 35 s candidate upper bound (34.94..35.06 s = 559040..560960)
     //     still lands inside the silence because the energy window is centered on the cut.
@@ -92,20 +76,18 @@ test "next_segment_end preserves single segment up to 35s and balances +1, 57.08
     fill_pcm_sample(mut pcm_57s, 559040u64, 560960u64, 0u16)
     let segs_edge = collect_cuts(pcm_57s.view_of())?
     assert segs_edge.len() == 2u64
-    assert segs_edge[0].1 >= 559040u64 && segs_edge[0].1 <= 560000u64
+    assert segs_edge[0] >= 559040u64 && segs_edge[0] <= 560000u64
 
     // 5c. Exact 70 s (2 * 560000) and 70 s - 1 sample stay at 2 valid segments.
     let segs_70s = collect_cuts(silence.view_of()[..1120000u64 * 2u64])?
     assert segs_70s.len() == 2u64
-    assert segs_70s[0].1 == 560000u64 && segs_70s[1].1 == 1120000u64
+    assert segs_70s[0] == 560000u64 && segs_70s[1] == 1120000u64
     let segs_70s_m1 = collect_cuts(silence.view_of()[..1119999u64 * 2u64])?
     assert segs_70s_m1.len() == 2u64
-    assert_valid_partition(segs_70s_m1.view_of(), 1119999u64, MIN_BALANCED_SEG_SAMPLES)
 
     // 6. > 2 MiB continuous recording (75 s = 1200000 samples = 2.4 MB PCM) splits into 3 valid segments.
     let segs_75s = collect_cuts(silence.view_of())?
     assert segs_75s.len() == 3u64
-    assert_valid_partition(segs_75s.view_of(), 1200000u64, MIN_BALANCED_SEG_SAMPLES)
 }
 
 test "join_transcripts merges Latin, CJK, punctuation, Korean, and empty segments cleanly" {

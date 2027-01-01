@@ -88,14 +88,11 @@ struct DevBuf {
         }
     }
 
-    bool ensure(size_t n) {
-        if (n <= bytes) return false;
+    void ensure(size_t n) {
+        if (n <= bytes) return;
         reset();
-        if (n > 0) {
-            detail::check_cuda(cudaMalloc(&ptr, n), "cudaMalloc");
-            bytes = n;
-        }
-        return true;
+        detail::check_cuda(cudaMalloc(&ptr, n), "cudaMalloc");
+        bytes = n;
     }
 
     template <typename T>
@@ -251,6 +248,9 @@ struct EffectiveExpertView {
     const uint32_t* const* up_ptrs = nullptr;   // [E]
     const uint32_t* const* down_ptrs = nullptr; // [E]
     const uint8_t* resident = nullptr;          // [E] 1=VRAM/staged, 0=host
+    const uint32_t* staged_count = nullptr;
+
+    __device__ bool prefetched(int cold_expert) const { return resident[cold_expert] != 0; }
 };
 
 struct PrefetchStats {
@@ -603,8 +603,6 @@ __global__ void moe_prefetch_copy_kernel(
 }
 
 // Default pluggable sink: reusable double-buffered GPU staging slots shared across all layers.
-// A dynamic LRU expert cache branch can implement the same 3-method Sink interface
-// (enqueue_stage, effective_view, staged_count_ptr) to promote directly into LRU hot slots.
 struct StagingPrefetchSink {
     struct SlotBuf {
         detail::DevBuf staging_gate; // [max_slots, slot_gate_u4] uint4
@@ -623,7 +621,6 @@ struct StagingPrefetchSink {
     size_t slot_gate_u4 = 0;
     size_t slot_up_u4 = 0;
     size_t slot_down_u4 = 0;
-    size_t total_vram_bytes = 0;
 
     void init(int E, int slots, size_t max_gate_bytes, size_t max_up_bytes, size_t max_down_bytes) {
         reset();
@@ -636,9 +633,7 @@ struct StagingPrefetchSink {
         slot_up_u4 = max_up_bytes / 16u;
         slot_down_u4 = max_down_bytes / 16u;
 
-        total_vram_bytes = 0;
-        for (int b = 0; b < 2; ++b) {
-            auto& sb = bufs[b];
+        for (auto& sb : bufs) {
             sb.staging_gate.ensure(static_cast<size_t>(max_slots) * max_gate_bytes);
             sb.staging_up.ensure(static_cast<size_t>(max_slots) * max_up_bytes);
             sb.staging_down.ensure(static_cast<size_t>(max_slots) * max_down_bytes);
@@ -648,27 +643,13 @@ struct StagingPrefetchSink {
             sb.eff_resident.ensure(static_cast<size_t>(E) * sizeof(uint8_t));
             sb.plan_experts.ensure(static_cast<size_t>(max_slots) * sizeof(int32_t));
             sb.plan_count.ensure(sizeof(uint32_t));
-            total_vram_bytes += sb.staging_gate.bytes + sb.staging_up.bytes + sb.staging_down.bytes +
-                sb.eff_gate.bytes + sb.eff_up.bytes + sb.eff_down.bytes +
-                sb.eff_resident.bytes + sb.plan_experts.bytes + sb.plan_count.bytes;
         }
     }
 
     void reset() {
-        for (int b = 0; b < 2; ++b) {
-            bufs[b].staging_gate.reset();
-            bufs[b].staging_up.reset();
-            bufs[b].staging_down.reset();
-            bufs[b].eff_gate.reset();
-            bufs[b].eff_up.reset();
-            bufs[b].eff_down.reset();
-            bufs[b].eff_resident.reset();
-            bufs[b].plan_experts.reset();
-            bufs[b].plan_count.reset();
-        }
+        for (auto& sb : bufs) sb = {};
         max_slots = 0;
         slot_gate_u4 = slot_up_u4 = slot_down_u4 = 0;
-        total_vram_bytes = 0;
     }
 
     void enqueue_stage(
@@ -715,12 +696,9 @@ struct StagingPrefetchSink {
             sb.eff_gate.as<const uint32_t*>(),
             sb.eff_up.as<const uint32_t*>(),
             sb.eff_down.as<const uint32_t*>(),
-            sb.eff_resident.as<uint8_t>()
+            sb.eff_resident.as<uint8_t>(),
+            sb.plan_count.as<uint32_t>()
         };
-    }
-
-    const uint32_t* staged_count_ptr(int buf_idx) const {
-        return bufs[buf_idx].plan_count.as<uint32_t>();
     }
 };
 
@@ -767,8 +745,6 @@ __global__ void moe_router_topk_softmax_bonus_kernel(
 
     __shared__ float sh_val[8];
     __shared__ int sh_idx[8];
-    __shared__ int s_win_e;
-    __shared__ float s_win_raw;
     __shared__ int32_t s_sel_idx[MAX_TOPK];
     __shared__ float s_sel_raw[MAX_TOPK];
 
@@ -790,15 +766,12 @@ __global__ void moe_router_topk_softmax_bonus_kernel(
             int wi = (lane < 8) ? sh_idx[lane] : INT_MAX;
             detail::warp_reduce_argmax(wv, wi);
             if (lane == 0) {
-                s_win_e = wi;
-                float wr = (wi < E) ? row[wi] : -INFINITY;
-                s_win_raw = isnan(wr) ? -INFINITY : wr;
                 s_sel_idx[k_slot] = wi;
-                s_sel_raw[k_slot] = s_win_raw;
+                s_sel_raw[k_slot] = load_raw(wi);
             }
         }
         __syncthreads();
-        const int chosen = s_win_e;
+        const int chosen = s_sel_idx[k_slot];
         if (e0 == chosen) avail0 = false;
         if (e1 == chosen) avail1 = false;
     };
@@ -898,12 +871,12 @@ inline void launch_router_topk_softmax_bonus(
 // Optional Diagnostic Telemetry Kernel (Only Launched When Stats Enabled)
 // ============================================================================
 
+template <typename ExpertView>
 __global__ void moe_prefetch_stats_kernel(
     const int32_t* __restrict__ pred_topk_idx, // [T, K]
     const int32_t* __restrict__ real_topk_idx, // [T, K]
     const uint8_t* __restrict__ static_resident,// [E]
-    const uint8_t* __restrict__ eff_resident,   // [E]
-    const uint32_t* __restrict__ staged_count,  // [1] or nullptr
+    ExpertView view,
     unsigned long long* __restrict__ stats,     // [6]
     int T, int E, int K
 ) {
@@ -926,7 +899,7 @@ __global__ void moe_prefetch_stats_kernel(
         if (in_pred) ++l_pred_hits;
         if (static_resident[e] == 0u) {
             ++l_cold;
-            if (eff_resident[e] != 0u) ++l_cold_hits;
+            if (view.prefetched(e)) ++l_cold_hits;
         }
     }
     #pragma unroll
@@ -942,9 +915,7 @@ __global__ void moe_prefetch_stats_kernel(
         atomicAdd(&stats[2], static_cast<unsigned long long>(l_cold));
         atomicAdd(&stats[3], static_cast<unsigned long long>(l_cold_hits));
         atomicAdd(&stats[4], 1ull);
-        if (staged_count) {
-            atomicAdd(&stats[5], static_cast<unsigned long long>(*staged_count));
-        }
+        atomicAdd(&stats[5], static_cast<unsigned long long>(*view.staged_count));
     }
 }
 
@@ -984,7 +955,6 @@ struct PrefetchCoordinator {
     int K = 0;
     bool prefetch_ready = false;
     bool has_any_cold = false;
-    size_t total_vram = 0;
 
     cudaStream_t prefetch_stream = nullptr;
     cudaEvent_t input_ready[2] = {nullptr, nullptr};
@@ -1005,7 +975,6 @@ struct PrefetchCoordinator {
     bool bonus_enabled() const { return bcfg.enabled && has_any_cold && layer_bonus.ptr != nullptr; }
     bool stats_enabled() const { return prefetch_ready && pcfg.enable_stats && stats_dev.ptr != nullptr; }
     const BonusConfig& bonus_config() const { return bcfg; }
-    size_t vram_bytes() const { return total_vram; }
 
     bool layer_has_cold(int layer_idx) const {
         return layer_idx >= 0 && static_cast<size_t>(layer_idx) < layer_meta.size() &&
@@ -1020,30 +989,20 @@ struct PrefetchCoordinator {
         return layer_bonus.as<float>() + layer_idx;
     }
 
-    EffectiveExpertView effective_view(int layer_idx) const {
+    auto effective_view(int layer_idx) const {
         return sink.effective_view(layer_idx, layer_idx & 1);
-    }
-
-    const int32_t* pred_topk_ptr(int layer_idx) const {
-        return pred_bufs[layer_idx & 1].pred_topk_idx.as<int32_t>();
     }
 
     void init(
         int n_layers, int hidden_size, int num_experts, int topk,
         const std::vector<LayerExpertSpec>& specs,
         cudaStream_t init_stream,
-        const PrefetchConfig* override_pcfg = nullptr,
-        const BonusConfig* override_bcfg = nullptr
+        const PrefetchConfig* prefetch_config,
+        const BonusConfig* bonus_config
     ) {
         destroy(false);
-        if (override_pcfg && override_bcfg) {
-            pcfg = *override_pcfg;
-            bcfg = *override_bcfg;
-        } else {
-            load_config_from_env(pcfg, bcfg);
-            if (override_pcfg) pcfg = *override_pcfg;
-            if (override_bcfg) bcfg = *override_bcfg;
-        }
+        pcfg = *prefetch_config;
+        bcfg = *bonus_config;
 
         if (!pcfg.enable_prefetch && !bcfg.enabled) return;
 
@@ -1094,7 +1053,6 @@ struct PrefetchCoordinator {
 
         // Allocate per-layer device metadata (needed by prefetch and/or bonus).
         layer_meta.resize(static_cast<size_t>(n_layers));
-        total_vram = 0;
         std::vector<uint32_t> g_u4(E), u_u4(E), d_u4(E);
         for (int l = 0; l < n_layers; ++l) {
             const auto& sp = specs[l];
@@ -1130,14 +1088,12 @@ struct PrefetchCoordinator {
             lm.view.up_u4 = lm.up_u4.as<uint32_t>();
             lm.view.down_u4 = lm.down_u4.as<uint32_t>();
             lm.view.has_cold = cold;
-            total_vram += lm.static_resident.bytes + lm.gate_u4.bytes + lm.up_u4.bytes + lm.down_u4.bytes;
         }
 
         if (bcfg.enabled) {
             layer_bonus.ensure(static_cast<size_t>(n_layers) * sizeof(float));
             detail::check_cuda(cudaMemsetAsync(layer_bonus.ptr, 0, layer_bonus.bytes, init_stream),
                                "zero layer_bonus");
-            total_vram += layer_bonus.bytes;
         }
 
         if (!pcfg.enable_prefetch || !any_cold_after_l0) {
@@ -1148,21 +1104,17 @@ struct PrefetchCoordinator {
         const int desired_slots = (pcfg.max_slots > 0) ? pcfg.max_slots : (2 * K);
         const int slots = std::max(1, std::min(desired_slots, max_cold_in_layer));
         sink.init(E, slots, max_gate_bytes, max_up_bytes, max_down_bytes);
-        total_vram += sink.total_vram_bytes;
 
-        for (int b = 0; b < 2; ++b) {
-            pred_bufs[b].pred_in.ensure(static_cast<size_t>(MAX_PREFETCH_T) * H * sizeof(__half));
-            pred_bufs[b].pred_logits.ensure(static_cast<size_t>(MAX_PREFETCH_T) * E * sizeof(float));
-            pred_bufs[b].pred_topk_idx.ensure(static_cast<size_t>(MAX_PREFETCH_T) * K * sizeof(int32_t));
-            total_vram += pred_bufs[b].pred_in.bytes + pred_bufs[b].pred_logits.bytes +
-                pred_bufs[b].pred_topk_idx.bytes;
+        for (auto& pb : pred_bufs) {
+            pb.pred_in.ensure(static_cast<size_t>(MAX_PREFETCH_T) * H * sizeof(__half));
+            pb.pred_logits.ensure(static_cast<size_t>(MAX_PREFETCH_T) * E * sizeof(float));
+            pb.pred_topk_idx.ensure(static_cast<size_t>(MAX_PREFETCH_T) * K * sizeof(int32_t));
         }
 
         if (pcfg.enable_stats) {
             stats_dev.ensure(6 * sizeof(unsigned long long));
             detail::check_cuda(cudaMemsetAsync(stats_dev.ptr, 0, stats_dev.bytes, init_stream),
                                "zero moe_prefetch stats");
-            total_vram += stats_dev.bytes;
         }
 
         detail::check_cuda(cudaStreamCreateWithFlags(&prefetch_stream, cudaStreamNonBlocking),
@@ -1224,13 +1176,11 @@ struct PrefetchCoordinator {
             return;
         }
         const int b = layer_idx & 1;
-        const auto eff = sink.effective_view(layer_idx, b);
         moe_prefetch_stats_kernel<<<1, 32, 0, compute_stream>>>(
             pred_bufs[b].pred_topk_idx.as<int32_t>(),
             real_topk_idx,
             layer_meta[layer_idx].view.static_resident,
-            eff.resident,
-            sink.staged_count_ptr(b),
+            effective_view(layer_idx),
             stats_dev.as<unsigned long long>(),
             T, E, K);
         detail::check_cuda(cudaGetLastError(), "moe_prefetch_stats_kernel");
@@ -1290,9 +1240,7 @@ struct PrefetchCoordinator {
         for (int b = 0; b < 2; ++b) {
             if (input_ready[b]) { cudaEventDestroy(input_ready[b]); input_ready[b] = nullptr; }
             if (prefetch_done[b]) { cudaEventDestroy(prefetch_done[b]); prefetch_done[b] = nullptr; }
-            pred_bufs[b].pred_in.reset();
-            pred_bufs[b].pred_logits.reset();
-            pred_bufs[b].pred_topk_idx.reset();
+            pred_bufs[b] = {};
         }
         if (prefetch_stream) {
             cudaStreamDestroy(prefetch_stream);
@@ -1305,7 +1253,6 @@ struct PrefetchCoordinator {
         num_layers = H = E = K = 0;
         prefetch_ready = false;
         has_any_cold = false;
-        total_vram = 0;
     }
 };
 

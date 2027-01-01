@@ -22,9 +22,7 @@
 #pragma clang diagnostic pop
 #endif
 
-// ============================================================================
 // Runtime API Types, Enums, and Constants (CUDA -> HIP)
-// ============================================================================
 
 using cudaError_t = hipError_t;
 using cudaStream_t = hipStream_t;
@@ -32,14 +30,10 @@ using cudaEvent_t = hipEvent_t;
 using cudaGraph_t = hipGraph_t;
 using cudaGraphExec_t = hipGraphExec_t;
 using cudaGraphNode_t = hipGraphNode_t;
-using cudaGraphNodeParams = hipGraphNodeParams;
 using cudaDeviceProp = hipDeviceProp_t;
 using cudaFuncAttributes = hipFuncAttributes;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
-using cudaStreamCaptureMode = hipStreamCaptureMode;
-using cudaStreamAttrValue = hipStreamAttrValue;
 using cudaDataType_t = hipDataType;
-using cudaDataType = hipDataType;
 
 #define cudaSuccess hipSuccess
 #define CUDART_VERSION 0
@@ -59,8 +53,6 @@ using cudaDataType = hipDataType;
 #define cudaHostRegisterMapped hipHostRegisterMapped
 
 #define cudaStreamNonBlocking hipStreamNonBlocking
-#define cudaStreamPerThread hipStreamPerThread
-#define cudaStreamAttributePriority hipStreamAttributePriority
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
@@ -75,12 +67,9 @@ using cudaDataType = hipDataType;
 #define cudaEventWaitExternal hipEventWaitExternal
 
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
-#define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
-#define cudaSharedmemCarveoutMaxShared 100
 
 #define cudaDevAttrCanMapHostMemory hipDeviceAttributeCanMapHostMemory
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
-#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 
@@ -91,9 +80,7 @@ using cudaDataType = hipDataType;
 #define CUDA_R_8I HIP_R_8I
 #define CUDA_R_8F_E4M3 HIP_R_8F_E4M3
 
-// ============================================================================
 // Runtime API Functions (CUDA -> HIP)
-// ============================================================================
 
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
@@ -145,7 +132,6 @@ inline hipError_t cudaFuncGetAttributes(hipFuncAttributes* attr, T func) {
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamQuery hipStreamQuery
-#define cudaStreamSetAttribute hipStreamSetAttribute
 #define cudaLaunchHostFunc hipLaunchHostFunc
 
 // ROCm 7.1 hipStreamWaitEvent(..., hipEventWaitExternal) segfaults inside
@@ -181,19 +167,14 @@ inline hipError_t cudaStreamWaitEvent(
 #define cudaEventElapsedTime hipEventElapsedTime
 
 #define cudaStreamBeginCapture hipStreamBeginCapture
-#define cudaStreamBeginCaptureToGraph hipStreamBeginCaptureToGraph
 #define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamIsCapturing hipStreamIsCapturing
 #define cudaStreamUpdateCaptureDependencies hipStreamUpdateCaptureDependencies
 
-#define cudaGraphCreate hipGraphCreate
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphGetNodes hipGraphGetNodes
-#define cudaGraphGetRootNodes hipGraphGetRootNodes
-#define cudaGraphAddNode hipGraphAddNode
-#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
 
 inline hipError_t cudaGraphInstantiate(
     hipGraphExec_t* pGraphExec, hipGraph_t graph, unsigned long long flags = 0) {
@@ -214,9 +195,7 @@ inline hipError_t cudaStreamGetCaptureInfo(
         stream, pCaptureStatus, pId, pGraph, pDependencies, pNumDependencies);
 }
 
-// ============================================================================
 // cuBLASLt -> hipBLASLt Mappings
-// ============================================================================
 
 using cublasStatus_t = hipblasStatus_t;
 using cublasOperation_t = hipblasOperation_t;
@@ -263,14 +242,11 @@ using cublasLtEpilogue_t = hipblasLtEpilogue_t;
 #define cublasLtMatmulAlgoGetHeuristic hipblasLtMatmulAlgoGetHeuristic
 #define cublasLtMatmul hipblasLtMatmul
 
-// ============================================================================
 // BF16 / FP16 / FP8 Type Aliases and Conversion Helpers
-// ============================================================================
 
 using __nv_bfloat16 = __hip_bfloat16;
 using __nv_bfloat162 = __hip_bfloat162;
 using __nv_bfloat16_raw = __hip_bfloat16_raw;
-using __nv_bfloat162_raw = __hip_bfloat162_raw;
 
 __host__ __device__ static inline __hip_bfloat16 __float2bfloat16_rn(float f) {
     return __float2bfloat16(f);
@@ -280,7 +256,6 @@ __host__ __device__ static inline __hip_bfloat162 __floats2bfloat162_rn(float a,
     return __float22bfloat162_rn(make_float2(a, b));
 }
 
-using __nv_fp8_e4m3 = __hip_fp8_e4m3;
 using __nv_fp8_storage_t = __hip_fp8_storage_t;
 using __nv_fp8x2_storage_t = __hip_fp8x2_storage_t;
 
@@ -291,9 +266,7 @@ using __nv_fp8x2_storage_t = __hip_fp8x2_storage_t;
 #define __nv_cvt_fp8_to_halfraw __hip_cvt_fp8_to_halfraw
 #define __nv_cvt_fp8x2_to_halfraw2 __hip_cvt_fp8x2_to_halfraw2
 
-// ============================================================================
 // Wave32 Warp-Sync & Device Intrinsic Compatibility (32-bit CUDA Masks)
-// ============================================================================
 // ROCm 7.1 warp-sync templates require a 64-bit mask (static_assert(sizeof == 8)).
 // On wave32 AMD GPUs (e.g. RDNA 3.5 / gfx1151), lanes execute in lockstep under the
 // hardware EXEC mask, so 32-bit mask overloads map directly onto wave32 primitives.
@@ -318,14 +291,6 @@ __device__ __forceinline__ unsigned int __ballot_sync(unsigned int mask, int pre
 
 __device__ __forceinline__ unsigned int __ballot_sync(int mask, int pred) {
     return __ballot_sync(static_cast<unsigned int>(mask), pred);
-}
-
-__device__ __forceinline__ int __all_sync(unsigned int mask, int pred) {
-    return (static_cast<unsigned int>(__ballot(pred)) & mask) == mask;
-}
-
-__device__ __forceinline__ int __all_sync(int mask, int pred) {
-    return __all_sync(static_cast<unsigned int>(mask), pred);
 }
 
 __device__ __forceinline__ int __any_sync(unsigned int mask, int pred) {
@@ -456,9 +421,7 @@ __device__ __forceinline__ unsigned int __reduce_or_sync(int mask, unsigned int 
     return ::__reduce_or_sync(static_cast<unsigned long long>(static_cast<unsigned int>(mask)), val);
 }
 
-// ============================================================================
 // Cache-Coherent / Streaming Load & Store Intrinsics (CUDA -> HIP)
-// ============================================================================
 
 template <typename T>
 __device__ __forceinline__ T __ldcg(const T* ptr) {
@@ -521,9 +484,7 @@ __device__ __forceinline__ T __ldlu(const T* ptr) {
 
 #endif // defined(__HIP_PLATFORM_AMD__)
 
-// ============================================================================
 // Portable Inline Device Memory & Atomic Helpers (Shared Across CUDA / ROCm)
-// ============================================================================
 
 __device__ __forceinline__ uint4 perfuse_ld_global_cs_u4(const uint4* p) {
 #if defined(__HIP_PLATFORM_AMD__)

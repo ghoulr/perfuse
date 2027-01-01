@@ -222,6 +222,24 @@ test "architecture contract checks the same codec before explicit and automatic 
 }
 
 @tag("architecture")
+test "architecture cannot reduce admission capacity to zero" {
+    let meta = dense_meta(128, false)
+    meta.architecture = .Some(core.ArchSpec { default_model_id: "independent", prefix_stable: true, max_concurrent: 0 })
+    let st = std.sync.Shared.new_mutex(SpecMockState {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st, .None) } {
+        let model = core.LoadedModel.from_handle(1, move meta, 128, core.KV_BLOCK_SIZE)
+        match (try PreparedEngine.prepare(move model, Config {})) {
+            .Ok(engine) => {
+                PreparedEngine.close(move engine)
+                assert false
+            }
+            .Err(e) => assert "$e".contains("max_concurrent")
+        }
+    }
+}
+
+@tag("architecture")
 test "architecture contract keeps all explicitly resident pages when prefix reuse is off" {
     let meta = dense_meta(128, false)
     meta.kv_cache_dtype = .Int4

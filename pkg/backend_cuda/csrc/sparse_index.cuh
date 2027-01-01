@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sparse_index {
@@ -96,9 +97,6 @@ struct LayerTopologyDesc {
 //   sum_h ReLU(q_h . (s_b * k_b)) = s_b * sum_h ReLU(q_h . k_b)   for s_b >= 0
 // so inner dot products and Tensor Core MMAs need ZERO per-element scale
 // multiplication — multiply by s_b * rsqrt(DK) once after ReLU head folding.
-// FP8 E4M3's 4-bit exponent preserves full mantissa precision on normal channels
-// even under 50x-200x RMSNorm channel outliers, while per-pool FP16 scale prevents
-// overflow for arbitrary weight magnitudes.
 // ============================================================================
 
 inline void check_sparse_cuda(cudaError_t err, const char* what) {
@@ -110,12 +108,6 @@ inline void check_sparse_cuda(cudaError_t err, const char* what) {
 struct SparseIndexView {
     uint8_t* data = nullptr;  // [num_pools, dk] FP8 E4M3 bytes, 16-byte aligned rows
     fp16* scales = nullptr;   // [num_pools], non-negative FP16 per-pool absmax/448 scale
-    size_t num_pools = 0;
-    int dk = 0;
-
-    __host__ __device__ __forceinline__ bool valid() const {
-        return data != nullptr && scales != nullptr && num_pools > 0 && dk > 0;
-    }
 };
 
 struct SparseIndexStore {
@@ -131,32 +123,17 @@ struct SparseIndexStore {
     SparseIndexStore(const SparseIndexStore&) = delete;
     SparseIndexStore& operator=(const SparseIndexStore&) = delete;
 
-    SparseIndexStore(SparseIndexStore&& o) noexcept
-        : data(o.data), scales(o.scales), num_pools(o.num_pools), dk(o.dk),
-          data_bytes(o.data_bytes), scales_bytes(o.scales_bytes) {
-        o.data = nullptr;
-        o.scales = nullptr;
-        o.num_pools = 0;
-        o.dk = 0;
-        o.data_bytes = 0;
-        o.scales_bytes = 0;
-    }
+    SparseIndexStore(SparseIndexStore&& o) noexcept { *this = std::move(o); }
 
     SparseIndexStore& operator=(SparseIndexStore&& o) noexcept {
         if (this != &o) {
             reset();
-            data = o.data;
-            scales = o.scales;
-            num_pools = o.num_pools;
-            dk = o.dk;
-            data_bytes = o.data_bytes;
-            scales_bytes = o.scales_bytes;
-            o.data = nullptr;
-            o.scales = nullptr;
-            o.num_pools = 0;
-            o.dk = 0;
-            o.data_bytes = 0;
-            o.scales_bytes = 0;
+            data = std::exchange(o.data, nullptr);
+            scales = std::exchange(o.scales, nullptr);
+            num_pools = std::exchange(o.num_pools, 0);
+            dk = std::exchange(o.dk, 0);
+            data_bytes = std::exchange(o.data_bytes, 0);
+            scales_bytes = std::exchange(o.scales_bytes, 0);
         }
         return *this;
     }
@@ -194,7 +171,7 @@ struct SparseIndexStore {
     size_t total_bytes() const { return data_bytes + scales_bytes; }
 
     SparseIndexView view() const {
-        return SparseIndexView{data, scales, num_pools, dk};
+        return SparseIndexView{data, scales};
     }
 
     static constexpr uint32_t data_page_bytes(uint32_t pools_per_blk, uint32_t head_dim) {
@@ -371,15 +348,13 @@ inline int qsa_chunk_tokens(bool tiered_active, size_t max_pools) {
 }
 
 // ============================================================================
-// QSA Scoring & Selection Kernels (8-bit int8 + FP16 scales)
+// QSA Scoring & Selection Kernels (FP8 E4M3 + FP16 scales)
 // ============================================================================
 
 // Fast Path 1: Multi-sequence Tensor Core QSA pool scoring for DK=128, H_idx=4.
 // Grid: (splits, ceil(ct / 16)), Block: 128 (4 warps, 4 tokens/warp = one m16n8k16 M-tile).
-// Streams 32-pool int8 K tiles via double-buffered cp.async into 8 KiB XOR-swizzled smem
-// (half the bytes of FP16!), loads all 32 pools with a single ldmatrix_x4 per k-chunk,
-// unpacks int8 -> half2 in registers with zero shuffles, and multiplies by pooled_k_scales
-// once inside fold_4heads after ReLU head folding.
+// Stream FP8 K tiles via double-buffered cp.async into 8 KiB XOR-swizzled smem,
+// unpack to half2 in registers and apply pooled_k_scales after ReLU head folding.
 // Graph-safe: reads query_starts and context_lens on device.
 template <bool WithCacheBonus = false>
 __global__ void qsa_score_pools_d128_h4_mma_kernel(
@@ -799,7 +774,6 @@ __global__ void qsa_select_topk_kernel(
 }
 
 // Generic fallback: arbitrary DK / H_idx (H_idx * DK <= 1024) reading FP8 E4M3 + FP16 scales.
-// Scores all visible complete pools and selects exact top-block_topk pools (score desc, index asc).
 // Grid: chunk_T, Block: 256.
 template <bool WithCacheBonus = false>
 __global__ void qsa_select_blocks_kernel(
@@ -894,7 +868,7 @@ __global__ void qsa_select_blocks_kernel(
 
 struct QsaIndexedSelector {
     template <bool WithCacheBonus = false>
-    static inline void select_impl(
+    static inline void select(
         cudaStream_t stream,
         const fp16* idx_q,
         const SparseIndexView& index_view,
@@ -969,28 +943,6 @@ struct QsaIndexedSelector {
         }
     }
 
-    static inline void select(
-        cudaStream_t stream,
-        const fp16* idx_q,
-        const SparseIndexView& index_view,
-        const uint32_t* query_starts,
-        const uint32_t* context_lens,
-        const int32_t* block_tables,
-        uint32_t* score_scratch,
-        int32_t* sel_blocks,
-        int32_t* sel_counts,
-        int T, int num_seqs, int max_blocks_stride,
-        int max_pools, int block_size, int cr,
-        int idx_h, int idx_dk, int block_topk,
-        int qsa_chunk, bool use_mma
-    ) {
-        select_impl<false>(
-            stream, idx_q, index_view, query_starts, context_lens, block_tables,
-            score_scratch, sel_blocks, sel_counts,
-            T, num_seqs, max_blocks_stride, max_pools, block_size, cr,
-            idx_h, idx_dk, block_topk, qsa_chunk, use_mma);
-    }
-
     static inline void select_with_bonus(
         cudaStream_t stream,
         const fp16* idx_q,
@@ -1011,14 +963,14 @@ struct QsaIndexedSelector {
         int slot_tokens
     ) {
         if (virt_to_gpu != nullptr && cache_bonus != nullptr) {
-            select_impl<true>(
+            select<true>(
                 stream, idx_q, index_view, query_starts, context_lens, block_tables,
                 score_scratch, sel_blocks, sel_counts,
                 T, num_seqs, max_blocks_stride, max_pools, block_size, cr,
                 idx_h, idx_dk, block_topk, qsa_chunk, use_mma,
                 virt_to_gpu, cache_bonus, sub_per_block, slot_tokens);
         } else {
-            select_impl<false>(
+            select<false>(
                 stream, idx_q, index_view, query_starts, context_lens, block_tables,
                 score_scratch, sel_blocks, sel_counts,
                 T, num_seqs, max_blocks_stride, max_pools, block_size, cr,

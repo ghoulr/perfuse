@@ -128,6 +128,21 @@ __device__ __forceinline__ void store_mma_epilogue_4w(
     }
 }
 
+__device__ __forceinline__ void stage_a8(
+    int8_t* dst, const int8_t* src, int row, int rows, int inputs, int k_byte, bool aligned16
+) {
+    const bool valid = row < rows;
+    const int8_t* p = src + static_cast<size_t>(valid ? row : 0) * inputs + k_byte;
+    if (aligned16) {
+        qwen4::cp_async_cg_16_zfill(dst, p, valid ? 16 : 0);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            reinterpret_cast<uint64_t*>(dst)[i] = valid ? reinterpret_cast<const uint64_t*>(p)[i] : 0ull;
+        }
+    }
+}
+
 // Dense INT8 Tensor Core (mma.m16n8k32.s8) block-128 A8 projection for packed FITQ codes (rows > 8).
 // 4 warps (128 threads), BM in {32, 64}, BN = 128, BK = 128, 2-stage cp.async.cg pipeline,
 // ldmatrix.x4 for A (loaded once per k32 across both N-tiles), 0-ULP identical to project_a8_dp4a_kernel.
@@ -171,7 +186,6 @@ void project_a8_mma_kernel(
     const int n_blocks = inputs >> 7;
     const int b_begin = SplitK ? static_cast<int>((static_cast<uint32_t>(n_blocks) * blockIdx.z) / gridDim.z) : 0;
     const int b_end = SplitK ? static_cast<int>((static_cast<uint32_t>(n_blocks) * (blockIdx.z + 1u)) / gridDim.z) : n_blocks;
-    if (b_begin >= b_end) return;
 
     const bool a_aligned16 = (reinterpret_cast<uintptr_t>(a_in) & 15u) == 0u;
     const bool w_aligned16 = (reinterpret_cast<uintptr_t>(m.data) & 15u) == 0u;
@@ -207,20 +221,8 @@ void project_a8_mma_kernel(
         #pragma unroll
         for (int r_off = 0; r_off < BM; r_off += 16) {
             const int r = r_off + load_r;
-            const int gr = block_r + r;
             int8_t* dst_a = &smem.pipe.a[stage][r][swizzle_128b(r, load_c16)];
-            if (a_aligned16) {
-                const bool valid = gr < rows;
-                qwen4::cp_async_cg_16_zfill(dst_a, a_in + static_cast<size_t>(valid ? gr : 0) * inputs + k_byte, valid ? 16 : 0);
-            } else if (gr < rows) {
-                const uint64_t* src8 = reinterpret_cast<const uint64_t*>(
-                    a_in + static_cast<size_t>(gr) * inputs + k_byte);
-                *reinterpret_cast<uint64_t*>(dst_a) = src8[0];
-                *reinterpret_cast<uint64_t*>(dst_a + 8) = src8[1];
-            } else {
-                *reinterpret_cast<uint64_t*>(dst_a) = 0ull;
-                *reinterpret_cast<uint64_t*>(dst_a + 8) = 0ull;
-            }
+            stage_a8(dst_a, a_in, block_r + r, rows, inputs, k_byte, a_aligned16);
         }
         if constexpr (!SplitK) {
             if (tid < BM) {
@@ -418,7 +420,6 @@ void project_a8_mma_plain8_kernel(
     const int n_blocks = inputs >> 7;
     const int b_begin = SplitK ? static_cast<int>((static_cast<uint32_t>(n_blocks) * blockIdx.z) / gridDim.z) : 0;
     const int b_end = SplitK ? static_cast<int>((static_cast<uint32_t>(n_blocks) * (blockIdx.z + 1u)) / gridDim.z) : n_blocks;
-    if (b_begin >= b_end) return;
 
     const int h_begin = b_begin * 2;
     const int h_end = b_end * 2;
@@ -446,20 +447,8 @@ void project_a8_mma_plain8_kernel(
         #pragma unroll
         for (int r_off = 0; r_off < BM; r_off += 32) {
             const int r = r_off + load_r;
-            const int gr = block_r + r;
             int8_t* dst_a = &smem.pipe.a[stage][r][swizzle_64b(r, load_c16)];
-            if (a_aligned16) {
-                const bool valid = gr < rows;
-                qwen4::cp_async_cg_16_zfill(dst_a, a_in + static_cast<size_t>(valid ? gr : 0) * inputs + k_byte, valid ? 16 : 0);
-            } else if (gr < rows) {
-                const uint64_t* src8 = reinterpret_cast<const uint64_t*>(
-                    a_in + static_cast<size_t>(gr) * inputs + k_byte);
-                *reinterpret_cast<uint64_t*>(dst_a) = src8[0];
-                *reinterpret_cast<uint64_t*>(dst_a + 8) = src8[1];
-            } else {
-                *reinterpret_cast<uint64_t*>(dst_a) = 0ull;
-                *reinterpret_cast<uint64_t*>(dst_a + 8) = 0ull;
-            }
+            stage_a8(dst_a, a_in, block_r + r, rows, inputs, k_byte, a_aligned16);
         }
         #pragma unroll
         for (int n_off = 0; n_off < 128; n_off += 32) {

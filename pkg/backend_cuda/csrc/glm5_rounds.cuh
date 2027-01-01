@@ -5,8 +5,7 @@
 namespace glm5 {
 
 constexpr int round_rows = 4;
-constexpr int round_layers = 45;
-constexpr int round_kda_layers = round_layers - round_layers / 4;
+constexpr int round_kda_layers = layer_count - layer_count / 4;
 
 struct RoundResult {
     uint32_t tokens[round_rows];
@@ -95,7 +94,7 @@ __global__ void restore_states(RoundStates states, const uint8_t* snapshots, int
     auto* dst = static_cast<uint4*>(states.dst[layer]);
     auto* src = reinterpret_cast<const uint4*>(snapshots + layer * round_layer_bytes +
                                                 (count-1) * Kda::slot_bytes);
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < Kda::slot_bytes / sizeof(uint4)) dst[i] = src[i];
 }
 
@@ -111,7 +110,7 @@ struct Rounds {
     template<class S>
     void remember(S& st, const uint32_t* tokens, int rows, int sl, int start, const uint32_t* prev) {
         size_t capacity = st.cfg.max_seq_len;
-        history.ensure(4 * capacity * sizeof(uint32_t));
+        history.ensure(max_sequences * capacity * sizeof(uint32_t));
         record_history<<<(rows+255)/256, 256, 0, st.stream>>>(
             history.as<uint32_t>() + sl * capacity + start, tokens, rows, prev);
         check_cuda(cudaGetLastError(), "record GLM history");
@@ -129,7 +128,7 @@ struct Rounds {
         } bound;
         if (rows > 1) {
             int k = 0;
-            for (int i = 0; i < round_layers; ++i) {
+            for (int i = 0; i < layer_count; ++i) {
                 if (i % 4 == 3) continue;
                 auto& layer = st.glm.layers[i].kda;
                 states.dst[k] = layer.slot_data(slot);
@@ -138,7 +137,8 @@ struct Rounds {
                 ++k;
             }
         }
-        st.glm.run(st, input, rows, slot, pos, logits.as<__half>());
+        const Segment single{slot, pos, 0, rows};
+        st.glm.forward(st, input, rows, &single, 1, nullptr, rows, logits.as<__half>());
         return states;
     }
 
@@ -158,7 +158,7 @@ struct Rounds {
         int sl = st.penalty_state.standalone_seq_map.at(s.seq_id);
         if (!s.drafts || s.drafts >= round_rows || !s.kv_position || s.kv_position != s.rope_position ||
             uint64_t(s.kv_position) + s.drafts >= st.cfg.max_seq_len || s.anchor >= st.cfg.vocab_size ||
-            sl < 0 || sl >= 4 || st.glm.length[sl] != int(s.kv_position) || !history.ptr)
+            sl < 0 || sl >= max_sequences || st.glm.length[sl] != int(s.kv_position) || !history.ptr)
             throw std::runtime_error("invalid GLM draft width, anchor or position");
 
         host.ensure(sizeof(RoundResult));

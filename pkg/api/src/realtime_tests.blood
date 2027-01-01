@@ -33,11 +33,12 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     assert std.json.Cursor.new(messages[0]).field("type")?.as_str()? == "session.created"
     let input = std.json.Cursor.new(messages[0]).field("session")?.field("audio")?.field("input")?
     assert input.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
-    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#)?
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","audio":"AAA="}"#)?
     live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"x-asr-zh-en"}}}}}"#)?
     let binding: Vec<str> = []
     live_read(fd, mut ws, mut binding, 2u64)?
     assert std.json.Cursor.new(binding[0]).field("type")?.as_str()? == "error"
+    assert std.json.Cursor.new(binding[0]).field("error")?.field("message")?.as_str()? == "set transcription.model before sending audio"
     assert std.json.Cursor.new(binding[1]).field("type")?.as_str()? == "session.updated"
     let pcm = std.bytes.Bytes.new()
     for _ in 0u64..2400u64 { pcm.push_u16_le(4096u16) }
@@ -166,6 +167,38 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     ws.close(http.WsClose.normal(), [2u8; 4])?
     std.sys.Net.send(fd, ws.tx_view())?
     assert ApiMockAsrCtrl.wait_slow_release()
+}
+
+test "realtime incremental preview retains all frames while stale jobs fill the queue" {
+    let previews = std.sync.Channel.new<LiveJob>(LIVE_MAX_PEERS)
+    defer std.sync.Channel.close_drain(move previews, { move job => live_drop_job(move job) })
+    for peer in 0u64..=LIVE_MAX_PEERS {
+        let s = LiveSession {
+            slot: 0, id: "$peer", beta: false, config: LiveConfig { preview: true, vad: false },
+            replies: std.sync.Shared.new(std.sync.Channel.new<LiveResult>(LIVE_QUEUE_SIZE)),
+            stream: std.sync.Shared.new_mutex(asr.PreviewState.new(0)),
+            current: std.sync.Shared.new(std.sync.Atomic.new<u64>(0)),
+            audio: asr.LiveAudio.new(), tx: std.bytes.Bytes.new(), preview_mode: asr.zipformer_preview(),
+        }
+        defer {
+            let LiveSession { replies, current, stream, .. } = move s
+            std.sync.Shared.with<std.sync.Channel<LiveResult>, ()>(replies, { ch => ch.close() })
+            std.sync.Shared.release_mutex(move stream)
+            std.sync.Shared.release_atomic(move current)
+            live_release(move replies)
+        }
+        s.audio.append(Vec.filled<u8>(300 * 48, 1).view_of())
+        live_try_preview(mut s, previews)
+        if peer < LIVE_MAX_PEERS { assert s.preview_pending; continue }
+        assert !s.preview_pending
+        while previews.try_recv() is .Ok(job) { live_drop_job(move job) }
+        s.audio.append(Vec.filled<u8>(160 * 48, 2).view_of())
+        live_try_preview(mut s, previews)
+        let .Ok(job) = previews.try_recv() else { assert false; return }
+        defer live_drop_job(move job)
+        assert s.preview_pending && job.incremental && job.pcm.len() == 460 * 32
+        assert std.bytes.eq(job.pcm.view_of(), s.audio.commit().view_of())
+    }
 }
 
 test "realtime WebSocket upgrades and transcribes PCM on a pause" {

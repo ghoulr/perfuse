@@ -8,12 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace tiered_prefetch {
 
 using fp16 = __half;
+using tiered_cache::check_tiered_cuda;
 
 // ============================================================================
 // Phase 4: Topology-Driven Cross-Layer Async KV Prefetch & PrefetchPredictor L1
@@ -43,12 +43,6 @@ constexpr int MAX_PREFETCH_Q_LEN = 16;
 // Caps prefetch_scores to <= 16 MiB even at 1M context (262,144 pools * 4 B * 16).
 constexpr int MAX_PREFETCH_SCORE_ROWS = 16;
 
-inline void check_prefetch_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
-    }
-}
-
 // Clears `prev_idx_q_valid` across all KV layers for any active sequence with `seq_resets[s] != 0`.
 // Runs on `compute_stream` at step start so stale predictor state from a prior request never leaks.
 // Grid: 1, Block: 256. Graph-safe.
@@ -69,6 +63,16 @@ __global__ void clear_reset_slots_kernel(
                 prev_idx_q_valid[static_cast<size_t>(slot) * num_kv_layers + k] = 0u;
             }
         }
+    }
+}
+
+__device__ __forceinline__ void copy_query(fp16* dst, const fp16* src, int elems) {
+    if ((elems & 7) == 0) {
+        const auto* src4 = reinterpret_cast<const uint4*>(src);
+        auto* dst4 = reinterpret_cast<uint4*>(dst);
+        for (int i = threadIdx.x; i < (elems >> 3); i += blockDim.x) dst4[i] = src4[i];
+    } else {
+        for (int i = threadIdx.x; i < elems; i += blockDim.x) dst[i] = src[i];
     }
 }
 
@@ -102,18 +106,7 @@ __global__ void save_prev_idx_q_kernel(
     const size_t entry = static_cast<size_t>(slot) * num_kv_layers + kv_idx;
     fp16* dst = prev_idx_q + entry * static_cast<size_t>(q_elems);
 
-    if ((q_elems & 7) == 0) {
-        const int n_vec = q_elems >> 3;
-        const uint4* src4 = reinterpret_cast<const uint4*>(src);
-        uint4* dst4 = reinterpret_cast<uint4*>(dst);
-        for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
-            dst4[i] = src4[i];
-        }
-    } else {
-        for (int i = threadIdx.x; i < q_elems; i += blockDim.x) {
-            dst[i] = src[i];
-        }
-    }
+    copy_query(dst, src, q_elems);
     if (threadIdx.x == 0) {
         prev_idx_q_valid[entry] = 1u;
     }
@@ -174,18 +167,7 @@ __global__ void prefetch_prepare_kernel(
     if (valid) {
         const fp16* src = prev_idx_q + entry * static_cast<size_t>(q_elems);
         fp16* dst = prefetch_q + static_cast<size_t>(s) * static_cast<size_t>(q_elems);
-        if ((q_elems & 7) == 0) {
-            const int n_vec = q_elems >> 3;
-            const uint4* src4 = reinterpret_cast<const uint4*>(src);
-            uint4* dst4 = reinterpret_cast<uint4*>(dst);
-            for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
-                dst4[i] = src4[i];
-            }
-        } else {
-            for (int i = threadIdx.x; i < q_elems; i += blockDim.x) {
-                dst[i] = src[i];
-            }
-        }
+        copy_query(dst, src, q_elems);
     }
 }
 
@@ -217,7 +199,6 @@ public:
     int q_elems = 0;
     int block_topk = 0;
     int qsa_sparse_threshold = 0;
-    bool any_async_trigger = false;
 
     // Topology-driven trigger map: trigger_kv_at_layer[l] == k iff
     // prefetch_trigger_layer[k] == l && layer_of_kv[k] > l, else -1.
@@ -273,7 +254,6 @@ public:
         q_elems = 0;
         block_topk = 0;
         qsa_sparse_threshold = 0;
-        any_async_trigger = false;
     }
 
     void init(
@@ -320,19 +300,18 @@ public:
             q_elems = indexer_n_heads * indexer_head_dim;
             block_topk = qsa_topk;
             qsa_sparse_threshold = sparse_threshold;
-            any_async_trigger = true;
             trigger_kv_at_layer = std::move(trig_map);
             kv_has_async_trigger = std::move(has_trig);
 
-            check_prefetch_cuda(cudaStreamCreateWithFlags(&prefetch_stream, cudaStreamNonBlocking),
-                                "create kv prefetch_stream");
+            check_tiered_cuda(cudaStreamCreateWithFlags(&prefetch_stream, cudaStreamNonBlocking),
+                              "create kv prefetch_stream");
             trigger_ev.resize(static_cast<size_t>(num_kv_layers), nullptr);
             ready_ev.resize(static_cast<size_t>(num_kv_layers), nullptr);
             for (int k = 0; k < num_kv_layers; ++k) {
-                check_prefetch_cuda(
+                check_tiered_cuda(
                     cudaEventCreateWithFlags(&trigger_ev[static_cast<size_t>(k)], cudaEventDisableTiming),
                     "create prefetch trigger_ev");
-                check_prefetch_cuda(
+                check_tiered_cuda(
                     cudaEventCreateWithFlags(&ready_ev[static_cast<size_t>(k)], cudaEventDisableTiming),
                     "create prefetch ready_ev");
             }
@@ -344,7 +323,7 @@ public:
     }
 
     bool active() const noexcept {
-        return prefetch_stream != nullptr && any_async_trigger;
+        return prefetch_stream != nullptr;
     }
 
     int trigger_kv_for_layer(int layer_idx) const noexcept {
@@ -374,7 +353,7 @@ public:
 
     void grow_pool(int new_cap, cudaStream_t stream) {
         if (!active() || new_cap <= pool_capacity) return;
-        check_prefetch_cuda(cudaStreamSynchronize(prefetch_stream), "sync prefetch_stream before grow_pool");
+        check_tiered_cuda(cudaStreamSynchronize(prefetch_stream), "sync prefetch_stream before grow_pool");
         const size_t q_slot_elems = static_cast<size_t>(num_kv_layers) * static_cast<size_t>(q_elems);
         const size_t q_slot_bytes = q_slot_elems * sizeof(fp16);
         const size_t v_slot_bytes = static_cast<size_t>(num_kv_layers) * sizeof(uint8_t);
@@ -382,27 +361,27 @@ public:
         fp16* next_q = nullptr;
         uint8_t* next_v = nullptr;
         try {
-            check_prefetch_cuda(cudaMalloc(&next_q, static_cast<size_t>(new_cap) * q_slot_bytes),
-                                "alloc prefetch prev_idx_q");
-            check_prefetch_cuda(cudaMalloc(&next_v, static_cast<size_t>(new_cap) * v_slot_bytes),
-                                "alloc prefetch prev_idx_q_valid");
+            check_tiered_cuda(cudaMalloc(&next_q, static_cast<size_t>(new_cap) * q_slot_bytes),
+                              "alloc prefetch prev_idx_q");
+            check_tiered_cuda(cudaMalloc(&next_v, static_cast<size_t>(new_cap) * v_slot_bytes),
+                              "alloc prefetch prev_idx_q_valid");
             if (pool_capacity > 0) {
-                check_prefetch_cuda(
+                check_tiered_cuda(
                     cudaMemcpyAsync(next_q, prev_idx_q,
                                     static_cast<size_t>(pool_capacity) * q_slot_bytes,
                                     cudaMemcpyDeviceToDevice, stream),
                     "grow prefetch prev_idx_q");
-                check_prefetch_cuda(
+                check_tiered_cuda(
                     cudaMemcpyAsync(next_v, prev_idx_q_valid,
                                     static_cast<size_t>(pool_capacity) * v_slot_bytes,
                                     cudaMemcpyDeviceToDevice, stream),
                     "grow prefetch prev_idx_q_valid");
             }
-            check_prefetch_cuda(
+            check_tiered_cuda(
                 cudaMemsetAsync(next_q + static_cast<size_t>(pool_capacity) * q_slot_elems,
                                 0, static_cast<size_t>(new_cap - pool_capacity) * q_slot_bytes, stream),
                 "zero prefetch prev_idx_q");
-            check_prefetch_cuda(
+            check_tiered_cuda(
                 cudaMemsetAsync(next_v + static_cast<size_t>(pool_capacity) * num_kv_layers,
                                 0, static_cast<size_t>(new_cap - pool_capacity) * v_slot_bytes, stream),
                 "zero prefetch prev_idx_q_valid");
@@ -429,41 +408,29 @@ public:
     // Returns true if any device buffer moved (caller must invalidate captured graphs).
     bool ensure_step_scratch(int num_seqs, int max_pools) {
         if (!active() || num_seqs <= 0 || max_pools <= 0) return false;
-        const int need_seqs = num_seqs;
-        const int need_score_rows = std::min(need_seqs, MAX_PREFETCH_SCORE_ROWS);
-        const bool grow_seq = (need_seqs > cap_seqs);
+        const int need_score_rows = std::min(num_seqs, MAX_PREFETCH_SCORE_ROWS);
+        const bool grow_seq = (num_seqs > cap_seqs);
         const bool grow_scores = (need_score_rows > cap_score_rows) || (max_pools > cap_max_pools);
         if (!grow_seq && !grow_scores) return false;
 
-        check_prefetch_cuda(cudaStreamSynchronize(prefetch_stream), "sync prefetch_stream before scratch grow");
+        check_tiered_cuda(cudaStreamSynchronize(prefetch_stream), "sync prefetch_stream before scratch grow");
 
         if (grow_seq) {
             free_seq_scratch();
-            const int target_seqs = std::max(need_seqs, cap_seqs);
+            const size_t n = static_cast<size_t>(num_seqs);
             try {
-                check_prefetch_cuda(
-                    cudaMalloc(&prefetch_q, static_cast<size_t>(target_seqs) * static_cast<size_t>(q_elems) * sizeof(fp16)),
-                    "alloc prefetch_q");
-                check_prefetch_cuda(
-                    cudaMalloc(&prefetch_sel_blocks, static_cast<size_t>(target_seqs) * static_cast<size_t>(block_topk) * sizeof(int32_t)),
-                    "alloc prefetch_sel_blocks");
-                check_prefetch_cuda(
-                    cudaMalloc(&prefetch_sel_counts, static_cast<size_t>(target_seqs) * sizeof(int32_t)),
-                    "alloc prefetch_sel_counts");
-                check_prefetch_cuda(
-                    cudaMalloc(&prefetch_starts, static_cast<size_t>(target_seqs + 1) * sizeof(uint32_t)),
-                    "alloc prefetch_starts");
-                check_prefetch_cuda(
-                    cudaMalloc(&prefetch_select_ctx, static_cast<size_t>(target_seqs) * sizeof(uint32_t)),
-                    "alloc prefetch_select_ctx");
-                check_prefetch_cuda(
-                    cudaMalloc(&prefetch_skip_dense, static_cast<size_t>(target_seqs) * sizeof(uint8_t)),
-                    "alloc prefetch_skip_dense");
+                check_tiered_cuda(cudaMalloc(&prefetch_q, n * q_elems * sizeof(fp16)), "alloc prefetch_q");
+                check_tiered_cuda(cudaMalloc(&prefetch_sel_blocks, n * block_topk * sizeof(int32_t)),
+                                  "alloc prefetch_sel_blocks");
+                check_tiered_cuda(cudaMalloc(&prefetch_sel_counts, n * sizeof(int32_t)), "alloc prefetch_sel_counts");
+                check_tiered_cuda(cudaMalloc(&prefetch_starts, (n + 1) * sizeof(uint32_t)), "alloc prefetch_starts");
+                check_tiered_cuda(cudaMalloc(&prefetch_select_ctx, n * sizeof(uint32_t)), "alloc prefetch_select_ctx");
+                check_tiered_cuda(cudaMalloc(&prefetch_skip_dense, n * sizeof(uint8_t)), "alloc prefetch_skip_dense");
             } catch (...) {
                 free_seq_scratch();
                 throw;
             }
-            cap_seqs = target_seqs;
+            cap_seqs = num_seqs;
         }
 
         if (grow_scores) {
@@ -475,7 +442,7 @@ public:
             const int target_pools = std::max(max_pools, cap_max_pools);
             cap_score_rows = 0;
             cap_max_pools = 0;
-            check_prefetch_cuda(
+            check_tiered_cuda(
                 cudaMalloc(&prefetch_scores,
                            static_cast<size_t>(target_rows) * static_cast<size_t>(target_pools) * sizeof(uint32_t)),
                 "alloc prefetch_scores");
@@ -487,7 +454,7 @@ public:
 
     void invalidate_slot(int slot, cudaStream_t stream) {
         if (!active() || slot < 0 || slot >= pool_capacity || !prev_idx_q_valid) return;
-        check_prefetch_cuda(
+        check_tiered_cuda(
             cudaMemsetAsync(prev_idx_q_valid + static_cast<size_t>(slot) * num_kv_layers,
                             0, static_cast<size_t>(num_kv_layers) * sizeof(uint8_t), stream),
             "invalidate prefetch slot");
@@ -502,7 +469,7 @@ public:
         if (!active() || num_seqs <= 0 || !prev_idx_q_valid) return;
         clear_reset_slots_kernel<<<1, 256, 0, compute_stream>>>(
             prev_idx_q_valid, seq_slots, seq_resets, num_seqs, num_kv_layers);
-        check_prefetch_cuda(cudaGetLastError(), "clear_reset_slots_kernel");
+        check_tiered_cuda(cudaGetLastError(), "clear_reset_slots_kernel");
     }
 
     void save_prev_idx_q(
@@ -519,7 +486,7 @@ public:
             idx_q, query_starts, seq_slots,
             prev_idx_q, prev_idx_q_valid,
             num_seqs, num_kv_layers, kv_idx, q_elems, use_first_row);
-        check_prefetch_cuda(cudaGetLastError(), "save_prev_idx_q_kernel");
+        check_tiered_cuda(cudaGetLastError(), "save_prev_idx_q_kernel");
     }
 
     // Launches cross-layer async prefetch for KV layer `kv_idx` on `prefetch_stream`,
@@ -552,15 +519,15 @@ public:
         }
 
         const size_t k = static_cast<size_t>(kv_idx);
-        check_prefetch_cuda(cudaEventRecord(trigger_ev[k], compute_stream), "record prefetch trigger_ev");
-        check_prefetch_cuda(cudaStreamWaitEvent(prefetch_stream, trigger_ev[k], 0), "prefetch_stream wait trigger_ev");
+        check_tiered_cuda(cudaEventRecord(trigger_ev[k], compute_stream), "record prefetch trigger_ev");
+        check_tiered_cuda(cudaStreamWaitEvent(prefetch_stream, trigger_ev[k], 0), "prefetch_stream wait trigger_ev");
 
         prefetch_prepare_kernel<<<num_seqs, 256, 0, prefetch_stream>>>(
             prev_idx_q, prev_idx_q_valid,
             query_starts, context_lens, seq_slots, seq_resets,
             prefetch_q, prefetch_starts, prefetch_select_ctx, prefetch_skip_dense,
             num_seqs, num_kv_layers, kv_idx, q_elems, qsa_sparse_threshold);
-        check_prefetch_cuda(cudaGetLastError(), "prefetch_prepare_kernel");
+        check_tiered_cuda(cudaGetLastError(), "prefetch_prepare_kernel");
 
         const int qsa_chunk = std::min(num_seqs, cap_score_rows);
         sparse_index::QsaIndexedSelector::select_with_bonus(
@@ -576,7 +543,7 @@ public:
 
         prefetch_mask_invalid_counts_kernel<<<(num_seqs + 63) / 64, 64, 0, prefetch_stream>>>(
             prefetch_sel_counts, prefetch_skip_dense, num_seqs);
-        check_prefetch_cuda(cudaGetLastError(), "prefetch_mask_invalid_counts_kernel");
+        check_tiered_cuda(cudaGetLastError(), "prefetch_mask_invalid_counts_kernel");
 
         // Cache bonus was already applied inline by `select_with_bonus`; pass score_scratch=nullptr
         // so `launch_promote_kv` promotes selected cold sub-slots without double-counting bonus.
@@ -592,13 +559,13 @@ public:
             num_kv_heads, block_size, cr, block_topk,
             true, nullptr, 0, 0);
 
-        check_prefetch_cuda(cudaEventRecord(ready_ev[k], prefetch_stream), "record prefetch ready_ev");
+        check_tiered_cuda(cudaEventRecord(ready_ev[k], prefetch_stream), "record prefetch ready_ev");
     }
 
     // Joins `prefetch_stream` back onto `compute_stream` before KV layer `kv_idx` reads/writes `tiered_view`.
     void wait_ready(cudaStream_t compute_stream, int kv_idx) const {
         if (!has_async_trigger_for_kv(kv_idx)) return;
-        check_prefetch_cuda(
+        check_tiered_cuda(
             cudaStreamWaitEvent(compute_stream, ready_ev[static_cast<size_t>(kv_idx)], 0),
             "compute_stream wait prefetch ready_ev");
     }

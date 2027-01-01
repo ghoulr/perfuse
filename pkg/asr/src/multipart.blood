@@ -52,7 +52,6 @@ priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
         }
         let matched_key = std.bytes.eq_ignore_ascii_case(header_val, kstart, kend, param_name)
         if i < n && header_val[i] == 34u8 {
-            // Quoted string value
             i += 1u64
             let out = std.bytes.Bytes.new()
             let closed = false
@@ -158,24 +157,17 @@ priv fn match_boundary_line(body: [u8], pos: u64, dash_boundary: [u8]) -> Option
         return .None
     }
     let cur = pos + dlen
-    if cur + 1u64 < blen && body[cur] == 45u8 && body[cur + 1u64] == 45u8 {
-        let after = cur + 2u64
-        while after < blen && is_ascii_ws(body[after]) {
-            after += 1u64
-        }
-        if after == blen || body[after] == 10u8 || (after + 1u64 < blen && body[after] == 13u8 && body[after + 1u64] == 10u8) {
-            return .Some((true, after))
-        }
-        return .None
-    }
+    let closing = std.bytes.starts_with(body[cur..], b"--")
+    if closing { cur += 2 }
     while cur < blen && is_ascii_ws(body[cur]) {
         cur += 1u64
     }
+    if closing && cur == blen { return .Some((true, cur)) }
     if cur + 1u64 < blen && body[cur] == 13u8 && body[cur + 1u64] == 10u8 {
-        return .Some((false, cur + 2u64))
+        return .Some((closing, cur + 2u64))
     }
     if cur < blen && body[cur] == 10u8 {
-        return .Some((false, cur + 1u64))
+        return .Some((closing, cur + 1u64))
     }
     .None
 }
@@ -194,6 +186,8 @@ priv fn find_first_boundary(body: [u8], dash_boundary: [u8]) -> Option<(bool, u6
 /// Finds the next boundary delimiter after `part_start`.
 /// Returns `(part_end, is_closing, next_part_start)`.
 priv fn find_next_boundary(body: [u8], part_start: u64, dash_boundary: [u8]) -> Option<(u64, bool, u64)> {
+    // With LF delimiters a CR immediately before the LF belongs to the payload.
+    let crlf = part_start >= 2 && body[part_start - 2] == 13
     let search = part_start
     let blen = body.len()
     while search < blen {
@@ -201,11 +195,7 @@ priv fn find_next_boundary(body: [u8], part_start: u64, dash_boundary: [u8]) -> 
         if found == blen { break }
         if found > part_start && body[found - 1u64] == 10u8 {
             if match_boundary_line(body, found, dash_boundary) is .Some((is_closing, next_start)) {
-                let part_end = if found >= part_start + 2u64 && body[found - 2u64] == 13u8 {
-                    found - 2u64
-                } else {
-                    found - 1u64
-                }
+                let part_end = if crlf && found >= part_start + 2 && body[found - 2] == 13 { found - 2 } else { found - 1 }
                 return .Some((part_end, is_closing, next_start))
             }
         }
@@ -245,9 +235,8 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> MultipartSummary fails 
     let response_format = ""
     let language = ""
     let transcript_mode = ""
-    let saw_closing = false
 
-    while cur < body.len() {
+    loop {
         let .Some((part_end, is_closing, next_start)) = find_next_boundary(body, cur, dash_bytes) else {
             fail Error.BadRequest { msg: "malformed multipart/form-data body: missing closing boundary" }
         }
@@ -271,16 +260,10 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> MultipartSummary fails 
         } else if field_name == "response_format" {
             response_format = text_field(field_name, val)?
         }
-        if is_closing {
-            saw_closing = true
-            break
-        }
+        if is_closing { break }
         cur = next_start
     }
 
-    if !saw_closing {
-        fail Error.BadRequest { msg: "malformed multipart/form-data body: missing closing boundary" }
-    }
     if !has_file {
         fail Error.BadRequest { msg: "missing required multipart field 'file'" }
     }

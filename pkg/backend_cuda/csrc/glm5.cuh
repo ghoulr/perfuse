@@ -194,12 +194,6 @@ struct Engine {
         }
         check_cuda(cudaGetLastError(), "GLM forward");
     }
-
-    template<class S>
-    void run(S& st, const uint32_t* tokens, int rows, int slot, int pos, __half* logits) {
-        const Segment single{slot, pos, 0, rows};
-        forward(st, tokens, rows, &single, 1, nullptr, rows, logits);
-    }
 };
 
 } // namespace glm5

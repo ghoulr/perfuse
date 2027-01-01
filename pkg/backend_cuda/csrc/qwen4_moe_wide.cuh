@@ -219,7 +219,7 @@ void moe_wide_gate_up_kernel(
             const int kb = sp * 2 + kb_sub;
             const int k0 = kb * 8;
             const uint32_t* tile_ptr = tr + (static_cast<size_t>(k0) * cols + n_tile_base) * STEP
-                                     + moe_grouped_word<Rate2>(lane);
+                                     + exl3::mul1_sub4_word<Rate2>(lane);
 
             uint32_t w0 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr)        : *tile_ptr;
             uint32_t w1 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr + STEP) : *(tile_ptr + STEP);
@@ -253,11 +253,11 @@ void moe_wide_gate_up_kernel(
                 const bool has_next = (ks + 1 < 8);
                 if (has_next) tile_ptr += k_stride;
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
+                exl3::decode_mul1_sub4_warp<Rate2>(w0, lane, b0);
                 if (has_next) w0 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr) : *tile_ptr;
                 const amd_wmma::F16x16 bf0 = amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
                 sp_sum_w[0] = amd_wmma::mma_exact(f0, bf0, sp_sum_w[0]);
-                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
+                exl3::decode_mul1_sub4_warp<Rate2>(w1, lane, b1);
                 if (has_next) w1 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr + STEP) : *(tile_ptr + STEP);
                 const amd_wmma::F16x16 bf1 = amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
                 sp_sum_w[1] = amd_wmma::mma_exact(f0, bf1, sp_sum_w[1]);
@@ -274,11 +274,11 @@ void moe_wide_gate_up_kernel(
                 const bool has_next = (ks + 1 < 8);
                 if (has_next) tile_ptr += k_stride;
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
+                exl3::decode_mul1_sub4_warp<Rate2>(w0, lane, b0);
                 if (has_next) w0 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr) : *tile_ptr;
                 mma_m16n8k16<fp16>(sp_sum[0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(sp_sum[0][1], f0, b0[2], b0[3]);
-                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
+                exl3::decode_mul1_sub4_warp<Rate2>(w1, lane, b1);
                 if (has_next) w1 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr + STEP) : *(tile_ptr + STEP);
                 mma_m16n8k16<fp16>(sp_sum[1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sp_sum[1][1], f0, b1[2], b1[3]);
@@ -460,7 +460,7 @@ void moe_wide_down_kernel(
     load_a(0, 0);
     __syncthreads();
 
-    const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + moe_grouped_word<Rate2>(lane);
+    const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_sub4_word<Rate2>(lane);
     uint32_t w0 = load_w(tile_ptr);
     uint32_t w1 = load_w(tile_ptr + STEP);
 
@@ -477,11 +477,11 @@ void moe_wide_down_kernel(
                 if (has_next) tile_ptr += k_stride;
                 const amd_wmma::F16x16 f0 = amd_wmma::load_f16_32b(&smem.a[cur][r16][ks * 16]);
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
+                exl3::decode_mul1_sub4_warp<Rate2>(w0, lane, b0);
                 if (has_next) w0 = load_w(tile_ptr);
                 const amd_wmma::F16x16 bf0 = amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
                 acc[0] = amd_wmma::mma_exact(f0, bf0, acc[0]);
-                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
+                exl3::decode_mul1_sub4_warp<Rate2>(w1, lane, b1);
                 if (has_next) w1 = load_w(tile_ptr + STEP);
                 const amd_wmma::F16x16 bf1 = amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
                 acc[1] = amd_wmma::mma_exact(f0, bf1, acc[1]);
@@ -520,11 +520,11 @@ void moe_wide_down_kernel(
                 uint32_t f0[4];
                 moe_grouped_ldmatrix_x4(f0, &smem.a[cur][ldm_row0][ks * 16 + ldm_col0]);
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
+                exl3::decode_mul1_sub4_warp<Rate2>(w0, lane, b0);
                 if (has_next) w0 = load_w(tile_ptr);
                 mma_m16n8k16<fp16>(acc[0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(acc[0][1], f0, b0[2], b0[3]);
-                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
+                exl3::decode_mul1_sub4_warp<Rate2>(w1, lane, b1);
                 if (has_next) w1 = load_w(tile_ptr + STEP);
                 mma_m16n8k16<fp16>(acc[1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(acc[1][1], f0, b1[2], b1[3]);

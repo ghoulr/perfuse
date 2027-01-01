@@ -190,10 +190,6 @@ struct DFlash2Config {
     }
 };
 
-// ============================================================================
-// Device Math & RNG Helpers
-// ============================================================================
-
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -245,10 +241,6 @@ template <>
 __device__ __forceinline__ float load_as_f32<__nv_bfloat16>(__nv_bfloat16 v) {
     return __bfloat162float(v);
 }
-
-// ============================================================================
-// CUDA Kernels
-// ============================================================================
 
 __global__ void rmsnorm_kernel(
     const __nv_bfloat16* x,
@@ -612,16 +604,47 @@ __global__ void silu_mul_kernel(
     out[idx] = __float2bfloat16(silu_g * u);
 }
 
-// Writes a contiguous range of projected context KV rows [0, count) for one slot starting at start_pos.
-// Grid: (num_kv_heads, count), Block: (32).
-__global__ void ctx_kv_write_run_kernel(
+struct ContextRun {
+    int slot, start_pos;
+
+    __device__ bool locate(int row, int, int& dst, int& pos) const {
+        dst = slot;
+        pos = start_pos + row;
+        return true;
+    }
+};
+
+struct VerifyBatch {
+    const int32_t* slots;
+    const int32_t* anchors;
+    const uint32_t* counts;
+    int capacity, stride;
+
+    __device__ int accepted(int b) const {
+        return static_cast<int>(min(counts[b], static_cast<uint32_t>(stride)));
+    }
+
+    __device__ bool locate(int row, int window, int& slot, int& pos) const {
+        const int b = row / stride;
+        const int j = row % stride;
+        slot = slots[b];
+        if (slot < 0 || slot >= capacity) return false;
+        // Keep only the newest accepted rows so no two writes alias a ring slot.
+        const int count = accepted(b);
+        if (j < count - window || j >= count) return false;
+        pos = anchors[b] + j;
+        return true;
+    }
+};
+
+template <typename Rows>
+__global__ void ctx_kv_write_kernel(
     const __nv_bfloat16* __restrict__ kv_proj_out,
     const __nv_bfloat16* __restrict__ k_norm_w,
     const double* __restrict__ inv_freq,
     __nv_bfloat16* __restrict__ k_ring,
     __nv_bfloat16* __restrict__ v_ring,
-    int slot,
-    int start_pos,
+    Rows rows,
     int num_kv_heads,
     int head_dim,
     int sliding_window,
@@ -629,8 +652,9 @@ __global__ void ctx_kv_write_run_kernel(
 ) {
     const int kvh = blockIdx.x;
     const int t = blockIdx.y;
+    int slot, pos;
+    if (!rows.locate(t, sliding_window, slot, pos)) return;
     const int kv_dim = num_kv_heads * head_dim;
-    const int pos = start_pos + t;
     const int ring_pos = ((sliding_window & (sliding_window - 1)) == 0)
         ? (pos & (sliding_window - 1)) : (pos % sliding_window);
 
@@ -646,7 +670,7 @@ __global__ void ctx_kv_write_run_kernel(
     }
 }
 
-__global__ void update_ring_state_run_kernel(
+__device__ __forceinline__ void update_ring_state(
     int32_t* __restrict__ d_ring_valid_start,
     int32_t* __restrict__ d_ring_valid_end,
     int slot,
@@ -665,6 +689,13 @@ __global__ void update_ring_state_run_kernel(
     d_ring_valid_end[slot] = end_pos;
 }
 
+__global__ void update_ring_state_run_kernel(
+    int32_t* __restrict__ starts, int32_t* __restrict__ ends, int slot,
+    int first, int kept, int end, int window
+) {
+    update_ring_state(starts, ends, slot, first, kept, end, window);
+}
+
 __global__ void reset_slot_kernel(
     int32_t* __restrict__ d_ring_valid_start,
     int32_t* __restrict__ d_ring_valid_end,
@@ -675,84 +706,20 @@ __global__ void reset_slot_kernel(
     d_ring_valid_end[slot] = start_pos;
 }
 
-// GPU-resident conditional verify-batch KV write: writes ONLY the newest surviving accepted lanes
-// [first_keep .. acc - 1] within the sliding window so acc > sliding_window never aliases a ring slot.
-// Grid: (num_kv_heads, B * verify_stride), Block: (32).
-__global__ void ctx_kv_write_verify_batch_kernel(
-    const __nv_bfloat16* __restrict__ kv_proj_out,
-    const __nv_bfloat16* __restrict__ k_norm_w,
-    const double* __restrict__ inv_freq,
-    const int32_t* __restrict__ d_seq_slots,
-    const int32_t* __restrict__ d_anchor_positions,
-    const uint32_t* __restrict__ d_accept_counts,
-    __nv_bfloat16* __restrict__ k_ring,
-    __nv_bfloat16* __restrict__ v_ring,
-    int pool_capacity,
-    int num_kv_heads,
-    int head_dim,
-    int verify_stride,
-    int sliding_window,
-    float eps
-) {
-    const int kvh = blockIdx.x;
-    const int t = blockIdx.y;
-    const int b = t / verify_stride;
-    const int j = t % verify_stride;
-    const int slot = d_seq_slots[b];
-    if (slot < 0 || slot >= pool_capacity) return;
-    uint32_t acc = d_accept_counts[b];
-    if (acc > static_cast<uint32_t>(verify_stride)) acc = static_cast<uint32_t>(verify_stride);
-    const uint32_t sw = static_cast<uint32_t>(sliding_window);
-    const uint32_t first_keep = (acc > sw) ? (acc - sw) : 0u;
-    const uint32_t ju = static_cast<uint32_t>(j);
-    if (ju < first_keep || ju >= acc) return;
-
-    const int kv_dim = num_kv_heads * head_dim;
-    const int pos = d_anchor_positions[b] + j;
-    const int ring_pos = ((sliding_window & (sliding_window - 1)) == 0)
-        ? (pos & (sliding_window - 1)) : (pos % sliding_window);
-
-    const __nv_bfloat16* row = kv_proj_out + static_cast<size_t>(t) * (2 * kv_dim);
-    const __nv_bfloat16* k_src = row + kvh * head_dim;
-    const __nv_bfloat16* v_src = row + kv_dim + kvh * head_dim;
-    const size_t dst_off = ((static_cast<size_t>(slot) * sliding_window + ring_pos) * num_kv_heads + kvh) * head_dim;
-
-    norm_rope_head_bf16(k_src, k_norm_w, inv_freq, k_ring + dst_off, head_dim, pos, eps);
-    __nv_bfloat16* v_dst = v_ring + dst_off;
-    for (int i = threadIdx.x; i < head_dim; i += 32) {
-        v_dst[i] = v_src[i];
-    }
-}
-
 __global__ void update_ring_state_verify_batch_kernel(
-    const int32_t* __restrict__ d_seq_slots,
-    const int32_t* __restrict__ d_anchor_positions,
-    const uint32_t* __restrict__ d_accept_counts,
+    VerifyBatch rows,
     int32_t* __restrict__ d_ring_valid_start,
     int32_t* __restrict__ d_ring_valid_end,
     int B,
-    int pool_capacity,
-    int verify_stride,
     int sliding_window
 ) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
-    int slot = d_seq_slots[b];
-    if (slot < 0 || slot >= pool_capacity) return;
-    int anchor = d_anchor_positions[b];
-    uint32_t acc_u = d_accept_counts[b];
-    if (acc_u > static_cast<uint32_t>(verify_stride)) acc_u = static_cast<uint32_t>(verify_stride);
-    int acc = static_cast<int>(acc_u);
-
-    int old_start = d_ring_valid_start[slot];
-    int old_end = d_ring_valid_end[slot];
-    int start = (old_end == anchor) ? old_start : anchor;
-    int end = anchor + acc;
-    int min_valid = (end > sliding_window) ? (end - sliding_window) : 0;
-    if (start < min_valid) start = min_valid;
-    if (start > end) start = end;
-    d_ring_valid_start[slot] = start;
-    d_ring_valid_end[slot] = end;
+    int slot = rows.slots[b];
+    if (slot < 0 || slot >= rows.capacity) return;
+    int anchor = rows.anchors[b];
+    update_ring_state(d_ring_valid_start, d_ring_valid_end, slot, anchor, anchor,
+                      anchor + rows.accepted(b), sliding_window);
 }
 
 __global__ void extract_pred_rows_kernel(
@@ -1153,10 +1120,6 @@ __global__ void selector_walk_kernel(
     }
 }
 
-// ============================================================================
-// cuBLASLt BF16 GEMM Planner (CUDA-Graph Capturable)
-// ============================================================================
-
 struct GemmKey {
     int m = 0;
     int n = 0;
@@ -1253,10 +1216,6 @@ struct Bf16GemmCache {
         ), "dflash2 cublasLtMatmul");
     }
 };
-
-// ============================================================================
-// DFlash2 Native CUDA Engine
-// ============================================================================
 
 struct DFlash2LayerWeights {
     DFlash2Buf input_layernorm;         // [H] BF16
@@ -1680,10 +1639,6 @@ struct DFlash2Engine {
         }
     }
 
-    // ========================================================================
-    // Sliding-Window Ring KV Pool (Elastic Grow & Idle Trim)
-    // ========================================================================
-
     static int next_pool_capacity(int cur, int needed) {
         if (needed <= cur) return cur;
         const int stepped = (cur == 0) ? 1
@@ -1837,9 +1792,31 @@ struct DFlash2Engine {
         check_cuda(cudaGetLastError(), "reset_slot_kernel");
     }
 
-    // ========================================================================
-    // Context KV Materialization (Prefill Ragged + Post-Verify GPU Batch)
-    // ========================================================================
+    template <typename Rows>
+    void project_ctx_kv(cublasLtHandle_t lt, cudaStream_t stream, const __nv_bfloat16* aux,
+                        int count, Rows rows) {
+        const int H = cfg.hidden_size;
+        auto* hidden = ws_ctx_hidden.as<__nv_bfloat16>();
+        auto* kv = ws_ctx_kv.as<__nv_bfloat16>();
+        gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
+                       count, H, cfg.num_context_features * H, aux, fc_weight.as<__nv_bfloat16>(), hidden);
+        rmsnorm_kernel<<<count, 256, 0, stream>>>(
+            hidden, hidden_norm.as<__nv_bfloat16>(), hidden, H, cfg.rms_norm_eps);
+        check_cuda(cudaGetLastError(), "dflash2 ctx hidden_norm");
+
+        const dim3 grid(cfg.num_key_value_heads, count);
+        for (int d = 0; d < cfg.num_hidden_layers; ++d) {
+            const auto& lw = layers[d];
+            const auto* kv_w = lw.qkv_proj.as<__nv_bfloat16>() + static_cast<size_t>(cfg.q_dim()) * H;
+            gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
+                           count, 2 * cfg.kv_dim(), H, hidden, kv_w, kv);
+            ctx_kv_write_kernel<<<grid, 32, 0, stream>>>(
+                kv, lw.k_norm.as<__nv_bfloat16>(), d_inv_freq.as<double>(),
+                k_ring[d].as<__nv_bfloat16>(), v_ring[d].as<__nv_bfloat16>(), rows,
+                cfg.num_key_value_heads, cfg.head_dim, cfg.sliding_window, cfg.rms_norm_eps);
+            check_cuda(cudaGetLastError(), "ctx_kv_write_kernel");
+        }
+    }
 
     // Materializes one contiguous sequence run [start_pos, start_pos + count) into ring `slot`.
     // Runs longer than sliding_window project only the last sliding_window rows.
@@ -1861,8 +1838,6 @@ struct DFlash2Engine {
 
         const int H = cfg.hidden_size;
         const int K_ctx = cfg.num_context_features;
-        const int Q = cfg.q_dim();
-        const int KV = cfg.kv_dim();
         const int W = cfg.sliding_window;
         const int keep = std::min(count, W);
         const int skip = count - keep;
@@ -1874,39 +1849,7 @@ struct DFlash2Engine {
             const __nv_bfloat16* aux_ptr =
                 d_aux_hidden + static_cast<size_t>(skip + off) * (static_cast<size_t>(K_ctx) * H);
 
-            gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
-                           chunk, H, K_ctx * H,
-                           aux_ptr, fc_weight.as<__nv_bfloat16>(), ws_ctx_hidden.as<__nv_bfloat16>());
-            rmsnorm_kernel<<<chunk, 256, 0, stream>>>(
-                ws_ctx_hidden.as<__nv_bfloat16>(),
-                hidden_norm.as<__nv_bfloat16>(),
-                ws_ctx_hidden.as<__nv_bfloat16>(),
-                H, cfg.rms_norm_eps
-            );
-            check_cuda(cudaGetLastError(), "dflash2 ctx hidden_norm");
-
-            for (int d = 0; d < cfg.num_hidden_layers; ++d) {
-                const auto& lw = layers[static_cast<size_t>(d)];
-                const __nv_bfloat16* kv_w = lw.qkv_proj.as<__nv_bfloat16>() + static_cast<size_t>(Q) * H;
-                gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
-                               chunk, 2 * KV, H,
-                               ws_ctx_hidden.as<__nv_bfloat16>(), kv_w, ws_ctx_kv.as<__nv_bfloat16>());
-                dim3 grid(cfg.num_key_value_heads, chunk);
-                ctx_kv_write_run_kernel<<<grid, 32, 0, stream>>>(
-                    ws_ctx_kv.as<__nv_bfloat16>(),
-                    lw.k_norm.as<__nv_bfloat16>(),
-                    d_inv_freq.as<double>(),
-                    k_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
-                    v_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
-                    slot,
-                    kept_first_pos + off,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                    W,
-                    cfg.rms_norm_eps
-                );
-                check_cuda(cudaGetLastError(), "ctx_kv_write_run_kernel");
-            }
+            project_ctx_kv(lt, stream, aux_ptr, chunk, ContextRun{slot, kept_first_pos + off});
         }
 
         update_ring_state_run_kernel<<<1, 1, 0, stream>>>(
@@ -1953,9 +1896,7 @@ struct DFlash2Engine {
         }
     }
 
-    // 100% GPU-resident post-verify batched context KV commit (zero CPU sync, CUDA-Graph safe).
-    // Precondition: callers must pass distinct active sequence slots in d_seq_slots (matching
-    // qwen4_mtp::sequence_slots); out-of-range slots (< 0 or >= pool_capacity) are safely ignored.
+    // Active slots in d_seq_slots must be distinct.
     // verify_stride == 0 defaults to cfg.block_size; otherwise supports any uniform stride W + 1
     // (including partial blocks W < block_size - 1 and 31-token wide suffix stride = 32).
     void materialize_ctx_kv_verify_batch(
@@ -1987,68 +1928,14 @@ struct DFlash2Engine {
             throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch: B * verify_stride exceeds ctx_chunk_rows");
         }
 
-        const int M = static_cast<int>(M64);
-        const int H = cfg.hidden_size;
-        const int K_ctx = cfg.num_context_features;
-        const int Q = cfg.q_dim();
-        const int KV = cfg.kv_dim();
-
-        // ctx_hidden = RMSNorm(aux_hidden @ fc^T, hidden_norm, eps)
-        gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
-                       M, H, K_ctx * H,
-                       d_aux_hidden, fc_weight.as<__nv_bfloat16>(), ws_ctx_hidden.as<__nv_bfloat16>());
-        rmsnorm_kernel<<<M, 256, 0, stream>>>(
-            ws_ctx_hidden.as<__nv_bfloat16>(),
-            hidden_norm.as<__nv_bfloat16>(),
-            ws_ctx_hidden.as<__nv_bfloat16>(),
-            H, cfg.rms_norm_eps
-        );
-        check_cuda(cudaGetLastError(), "dflash2 verify ctx hidden_norm");
-
-        for (int d = 0; d < cfg.num_hidden_layers; ++d) {
-            const auto& lw = layers[static_cast<size_t>(d)];
-            const __nv_bfloat16* kv_w = lw.qkv_proj.as<__nv_bfloat16>() + static_cast<size_t>(Q) * H;
-            gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
-                           M, 2 * KV, H,
-                           ws_ctx_hidden.as<__nv_bfloat16>(), kv_w, ws_ctx_kv.as<__nv_bfloat16>());
-            dim3 grid(cfg.num_key_value_heads, M);
-            ctx_kv_write_verify_batch_kernel<<<grid, 32, 0, stream>>>(
-                ws_ctx_kv.as<__nv_bfloat16>(),
-                lw.k_norm.as<__nv_bfloat16>(),
-                d_inv_freq.as<double>(),
-                d_seq_slots,
-                d_anchor_positions,
-                d_accept_counts,
-                k_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
-                v_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
-                pool_capacity,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
-                stride,
-                cfg.sliding_window,
-                cfg.rms_norm_eps
-            );
-            check_cuda(cudaGetLastError(), "ctx_kv_write_verify_batch_kernel");
-        }
-
+        const VerifyBatch rows{d_seq_slots, d_anchor_positions, d_accept_counts, pool_capacity, stride};
+        project_ctx_kv(lt, stream, d_aux_hidden, static_cast<int>(M64), rows);
         const int grid_b = (B + 31) / 32;
         update_ring_state_verify_batch_kernel<<<grid_b, 32, 0, stream>>>(
-            d_seq_slots,
-            d_anchor_positions,
-            d_accept_counts,
-            d_ring_valid_start.as<int32_t>(),
-            d_ring_valid_end.as<int32_t>(),
-            B,
-            pool_capacity,
-            stride,
-            cfg.sliding_window
+            rows, d_ring_valid_start.as<int32_t>(), d_ring_valid_end.as<int32_t>(), B, cfg.sliding_window
         );
         check_cuda(cudaGetLastError(), "update_ring_state_verify_batch_kernel");
     }
-
-    // ========================================================================
-    // Parallel Block Forward (CUDA-Graph Capturable)
-    // ========================================================================
 
     // Convenience helper to build [B * block_size, H] BF16 embeddings for [anchor, MASK, ..., MASK]
     // from target embed_tokens (FP16, BF16, or FITQ int8row U8 + FP16 scales).
@@ -2245,10 +2132,6 @@ struct DFlash2Engine {
             check_cuda(cudaGetLastError(), "dflash2 extract_pred_rows");
         }
     }
-
-    // ========================================================================
-    // Candidate Top-K Extraction & Path Selector Walk (CUDA-Graph Capturable)
-    // ========================================================================
 
     template <typename T>
     void extract_topk_candidates(

@@ -91,8 +91,6 @@ void test_mixed_batch_and_zero_guard(int vocab_size, bool verification = false) 
     h_logits[3 * vocab_size + 0] = from_float<T>(40.0f);
     h_logits[3 * vocab_size + 42] = from_float<T>(-15.0f);
 
-    std::vector<T> orig_row1(h_logits.begin() + vocab_size, h_logits.begin() + 2 * vocab_size);
-
     // 3 mask rows packed for seqs 0, 2, 3 (seq 1 has offset -1)
     std::vector<uint32_t> h_masks(static_cast<size_t>(3) * mask_words, 0u);
     std::vector<int32_t> h_offsets = {0, -1, mask_words, 2 * mask_words};
@@ -116,41 +114,22 @@ void test_mixed_batch_and_zero_guard(int vocab_size, bool verification = false) 
     DevBuf d_logits, d_masks, d_offsets, d_params, d_out;
     d_logits.upload(h_logits);
     d_masks.upload(h_masks);
-    d_offsets.upload(h_offsets);
+    if (!verification) d_offsets.upload(h_offsets);
 
     dim3 grid(NS, verification ? 32 : 1);
     perfuse_logit_mask::apply_logit_mask_kernel<T><<<grid, 256>>>(
         d_logits.as<T>(), d_masks.as<uint32_t>(), verification ? nullptr : d_offsets.as<int32_t>(), NS, vocab_size);
     check_cuda(cudaGetLastError(), "apply_logit_mask_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync apply_logit_mask_kernel");
-
     auto after = d_logits.download<T>(h_logits.size());
 
-    // Verify Row 0: only 19 and vocab_size - 3 finite; everything else -inf
-    for (int v = 0; v < vocab_size; ++v) {
-        float val = to_float(after[v]);
-        if (v == 19 || v == vocab_size - 3) {
-            require(std::isfinite(val), "row0 allowed token must stay finite");
-        } else {
-            require(std::isinf(val) && val < 0.0f, "row0 disallowed token must be -inf");
-        }
-    }
-    // Verify Row 1 untouched
-    for (int v = 0; v < vocab_size; ++v) {
-        require(to_float(after[vocab_size + v]) == to_float(orig_row1[v]), "row1 unconstrained must be untouched");
-    }
-    // Verify Row 2 (all-zero mask): every logit in [0, vocab_size) is -inf (never degrades to unconstrained!)
-    for (int v = 0; v < vocab_size; ++v) {
-        float val = to_float(after[2 * vocab_size + v]);
-        require(std::isinf(val) && val < 0.0f, "row2 all-zero mask must set all logits to -inf");
-    }
-    // Verify Row 3: only token 42 finite
-    for (int v = 0; v < vocab_size; ++v) {
-        float val = to_float(after[3 * vocab_size + v]);
-        if (v == 42) {
-            require(std::isfinite(val), "row3 single allowed token must stay finite");
-        } else {
-            require(std::isinf(val) && val < 0.0f, "row3 disallowed token must be -inf");
+    for (int row = 0; row < NS; ++row) {
+        for (int v = 0; v < vocab_size; ++v) {
+            const bool allowed = (row == 0 && (v == 19 || v == vocab_size - 3)) ||
+                                 row == 1 || (row == 3 && v == 42);
+            const int i = row * vocab_size + v;
+            const float expected = allowed ? to_float(h_logits[i]) : -INFINITY;
+            require(to_float(after[i]) == expected,
+                    "unexpected masked logit at row " + std::to_string(row) + " token " + std::to_string(v));
         }
     }
 
@@ -160,7 +139,6 @@ void test_mixed_batch_and_zero_guard(int vocab_size, bool verification = false) 
     d_out.alloc(NS * sizeof(uint32_t));
     sample_logits_kernel<T><<<NS, 256>>>(d_logits.as<T>(), d_params.as<GpuSamplingParams>(), d_out.as<uint32_t>(), NS, vocab_size);
     check_cuda(cudaGetLastError(), "sample_logits_kernel(greedy)");
-    check_cuda(cudaDeviceSynchronize(), "sync greedy");
     auto ids = d_out.download<uint32_t>(NS);
     require(ids[0] == static_cast<uint32_t>(vocab_size - 3), "greedy row0 must pick highest allowed token");
     require(ids[1] == 13u, "greedy row1 unconstrained must pick 13");

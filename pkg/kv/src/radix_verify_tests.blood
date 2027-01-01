@@ -72,11 +72,13 @@ priv fn check_radix_invariants(
     let gpu_leaves = 0u64
     let host_leaves = 0u64
     let ckpt_nodes = 0u64
+    let live_nodes = 0u64
     let nkeys = c.nodes.keys_view()
     let nvals = c.nodes.values_view()
     for i in 0u64..nkeys.len() {
         let nid = nkeys[i]
         let n = nvals[i]
+        if !n.invalidated { live_nodes += 1 }
         match n.kv_residency {
             .Gpu => {
                 let .Some(b) = n.gpu_block else { return .Some("Gpu node missing block") }
@@ -140,10 +142,21 @@ priv fn check_radix_invariants(
     }
     let ikeys = c.index.keys_view()
     let ivals = c.index.values_view()
+    let indexed: Set<u64> = Set.new()
     for i in 0u64..ikeys.len() {
         let .Some(n) = c.nodes.get_view(ivals[i]) else { return .Some("dangling index") }
-        if n.invalidated || n.key != ikeys[i] { return .Some("stale index") }
+        if n.invalidated || n.key != ikeys[i] || !indexed.insert(ivals[i]) { return .Some("stale index") }
     }
+    for first in c.alternatives.keys_view() {
+        let .Some(head) = c.nodes.get_view(first) else { return .Some("dangling alternative head") }
+        if c.index.lookup(head.key) != .Some(first) { return .Some("unindexed alternative head") }
+        let .Some(ids) = c.alternatives.get_view(first) else { return .Some("missing alternatives") }
+        for id in ids {
+            let .Some(n) = c.nodes.get_view(id) else { return .Some("dangling alternative") }
+            if n.invalidated || n.key != head.key || !indexed.insert(id) { return .Some("stale alternative") }
+        }
+    }
+    if indexed.len() != live_nodes { return .Some("unindexed live node") }
     let rc_keys = c.retired_checkpoints.keys_view()
     let rc_vals = c.retired_checkpoints.values_view()
     for i in 0u64..rc_keys.len() {
@@ -416,8 +429,6 @@ priv struct IsoHarness {
     img0: Option<ImageFeatureLease>
     img1: Option<ImageFeatureLease>
     next_id: u64
-    hit_a0: bool
-    hit_a1: bool
     vhit_a0: bool
     vhit_a1: bool
 }
@@ -499,7 +510,8 @@ priv fn check_iso_harness(h: IsoHarness) -> Option<str> {
                 h.cache.has_exact_checkpoint_at_units(units.view_of(), aid) {
                 return .Some("cross-adapter has_exact_checkpoint leak")
             }
-            if h.cache.has_diverging_partial_child(0u64, 0u64, units.view_of(), 0u64, 1u64, aid) {
+            let fork = [units[0], CacheUnit.Text { token_id: 99 }]
+            if h.cache.has_diverging_partial_child(0, 0, fork, 0, 1, aid) {
                 return .Some("cross-adapter has_diverging_partial_child leak")
             }
         }
@@ -527,8 +539,6 @@ priv fn replay_iso_ops(requires_checkpoint: bool, ops: [IsoOp]) -> IsoHarness {
         img0: .None,
         img1: .None,
         next_id: 10u64,
-        hit_a0: false,
-        hit_a1: false,
         vhit_a0: false,
         vhit_a1: false,
     }
@@ -563,10 +573,8 @@ priv fn IsoHarness.apply(mut h: IsoHarness, op: IsoOp) -> bool {
             let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed, aid)
             if l.matched_tokens == 0u64 { h.cache.release_lease(move l); return false }
             if is_a0 {
-                h.hit_a0 = true
                 set_lease(mut h.cache, mut h.l0, .Some(move l))
             } else {
-                h.hit_a1 = true
                 set_lease(mut h.cache, mut h.l1, .Some(move l))
             }
             true
@@ -701,7 +709,8 @@ test "bounded exhaustive verification of multi-adapter KV radix and vision cache
             IsoOp.VisionInsertA0, IsoOp.VisionReleaseA0, IsoOp.VisionInsertA0,
             IsoOp.VisionInsertA1, IsoOp.VisionReleaseA1, IsoOp.VisionInsertA1,
         ])
-        assert h.hit_a0 && h.hit_a1 && h.vhit_a0 && h.vhit_a1
+        assert h.vhit_a0 && h.vhit_a1
+        assert h.cache.has_diverging_partial_child(0, 0, text_units([10, 99]).view_of(), 0, 1)
         assert check_iso_harness(h).is_none()
         assert check_idle_invariants(h.close()).is_none()
     }

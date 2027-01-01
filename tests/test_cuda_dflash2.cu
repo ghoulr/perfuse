@@ -1,23 +1,4 @@
 /*
-Verification & benchmark suite for Native CUDA DFlash2 Backbone Engine (qwen4_dflash2.cuh):
-  - Test 1A: Exact CPU FP32 reference vs GPU for individual kernels:
-    * conv_prepare & conv_finish_add_rmsnorm (multi-block boundary reset & BF16 rounding)
-    * qkv_norm_rope_block (per-head QK-Norm + full NeoX RoPE across large positions)
-    * swa_causal_attn (D=128 fast path & D=64 generic path, ring wrap-around past sliding_window,
-      sliding window truncation, and stale-ring guard)
-    * extract_topk_candidates (FP16 & BF16, V=248320 + small/tail V, exact tie-breaking to lowest id,
-      NaN/-inf immunity, output_multiplier + softcap)
-    * selector_score_and_walk (greedy + stochastic with shared uniforms + Philox reproducibility & distribution)
-  - Test 1B: Full 5-layer DFlash2Engine end-to-end vs CPU reference:
-    * Weight loader validation (BF16/F16/F32 conversion + fast-fail on unknown/duplicate/mismatch/missing)
-    * materialize_ctx_kv_ragged (long prefill > sliding_window truncation + multi-seq)
-    * forward_block (pred_bf16, pred_fp16, full_bf16)
-    * materialize_ctx_kv_verify_batch (GPU-resident conditional write & ring pointer advance)
-    * CUDA Graph capture & bit-exact replay vs eager execution
-  - Test 2: Elastic ring KV pool growth (1->2->4->6->8) & trim_pool_if_idle(2) VRAM reclamation + post-trim exactness
-  - Test 3: Real incoai/Qwen4-35B-A3B-DFlash2 safetensors checkpoint load (81 BF16 tensors),
-    finite checks for B=1 and B=4, and RTX 4090 latency benchmark (eager & CUDA Graph)
-
 Build & run:
   cmake --build pkg/backend_cuda/csrc/build --target check_dflash2 -j
   flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_dflash2
@@ -48,24 +29,16 @@ using namespace qwen4_dflash2;
 
 using perfuse_test::require;
 
-inline uint16_t f32_to_bf16(float f) { return host_f32_to_bf16_bits(f); }
 inline float bf16_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
     return f;
 }
-inline float bf16_round(float f) { return bf16_to_f32(f32_to_bf16(f)); }
+inline float bf16_round(float f) { return bf16_to_f32(host_f32_to_bf16_bits(f)); }
 
 uint16_t f32_to_f16(float f) {
-    __half h = __float2half(f);
-    uint16_t bits = 0;
-    std::memcpy(&bits, &h, sizeof(bits));
-    return bits;
-}
-
-float f16_to_f32(uint16_t h) {
-    return host_f16_bits_to_f32(h);
+    return perfuse_test::half_to_bits(__float2half(f));
 }
 
 struct ErrorStats {
@@ -74,7 +47,7 @@ struct ErrorStats {
 };
 
 ErrorStats compare_f32(const std::vector<float>& got, const std::vector<float>& ref) {
-    require(got.size() == ref.size(), "compare_f32 size mismatch");
+    require(!got.empty() && got.size() == ref.size(), "compare_f32 empty input or size mismatch");
     ErrorStats st{};
     double dot = 0.0, ng = 0.0, nr = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
@@ -86,24 +59,8 @@ ErrorStats compare_f32(const std::vector<float>& got, const std::vector<float>& 
         ng += static_cast<double>(got[i]) * static_cast<double>(got[i]);
         nr += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
     }
-    st.cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 1.0;
+    st.cos_sim = (ng > 0.0 && nr > 0.0) ? dot / (std::sqrt(ng) * std::sqrt(nr)) : (ng == nr ? 1.0 : 0.0);
     return st;
-}
-
-std::vector<float> download_bf16_as_f32(const DFlash2Buf& buf, size_t n) {
-    std::vector<uint16_t> raw(n);
-    check_cuda(cudaMemcpy(raw.data(), buf.ptr, n * sizeof(uint16_t), cudaMemcpyDeviceToHost), "download bf16");
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(raw[i]);
-    return out;
-}
-
-std::vector<float> download_fp16_as_f32(const DFlash2Buf& buf, size_t n) {
-    std::vector<uint16_t> raw(n);
-    check_cuda(cudaMemcpy(raw.data(), buf.ptr, n * sizeof(uint16_t), cudaMemcpyDeviceToHost), "download fp16");
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = f16_to_f32(raw[i]);
-    return out;
 }
 
 template <typename T>
@@ -125,10 +82,17 @@ std::vector<T> download_vec(const DFlash2Buf& b, size_t n) {
     return out;
 }
 
+std::vector<float> download_as_f32(const DFlash2Buf& buf, size_t n, float (*convert)(uint16_t) = bf16_to_f32) {
+    auto raw = download_vec<uint16_t>(buf, n);
+    std::vector<float> out(n);
+    std::transform(raw.begin(), raw.end(), out.begin(), convert);
+    return out;
+}
+
 std::vector<uint16_t> random_bf16(std::mt19937& rng, size_t n, float scale = 0.25f) {
     std::uniform_real_distribution<float> dist(-scale, scale);
     std::vector<uint16_t> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16(dist(rng));
+    for (size_t i = 0; i < n; ++i) out[i] = host_f32_to_bf16_bits(dist(rng));
     return out;
 }
 
@@ -136,8 +100,8 @@ std::vector<uint16_t> random_bf16(std::mt19937& rng, size_t n, float scale = 0.2
 // CPU FP32 Reference Implementations
 // ============================================================================
 
-std::vector<float> cpu_gemm_bf16(const std::vector<uint16_t>& X, const std::vector<uint16_t>& W, int M, int N, int K) {
-    std::vector<float> Y(static_cast<size_t>(M) * N, 0.0f);
+std::vector<uint16_t> cpu_gemm_bf16(const std::vector<uint16_t>& X, const std::vector<uint16_t>& W, int M, int N, int K) {
+    std::vector<uint16_t> Y(static_cast<size_t>(M) * N);
     for (int m = 0; m < M; ++m) {
         for (int n = 0; n < N; ++n) {
             float acc = 0.0f;
@@ -145,16 +109,10 @@ std::vector<float> cpu_gemm_bf16(const std::vector<uint16_t>& X, const std::vect
                 acc += bf16_to_f32(X[static_cast<size_t>(m) * K + k]) *
                        bf16_to_f32(W[static_cast<size_t>(n) * K + k]);
             }
-            Y[static_cast<size_t>(m) * N + n] = bf16_round(acc);
+            Y[static_cast<size_t>(m) * N + n] = host_f32_to_bf16_bits(acc);
         }
     }
     return Y;
-}
-
-std::vector<uint16_t> f32_vec_to_bf16(const std::vector<float>& v) {
-    std::vector<uint16_t> out(v.size());
-    for (size_t i = 0; i < v.size(); ++i) out[i] = f32_to_bf16(v[i]);
-    return out;
 }
 
 std::vector<uint16_t> cpu_rmsnorm(const std::vector<uint16_t>& X, const std::vector<uint16_t>& W,
@@ -170,7 +128,7 @@ std::vector<uint16_t> cpu_rmsnorm(const std::vector<uint16_t>& X, const std::vec
         for (int c = 0; c < H; ++c) {
             float v = bf16_to_f32(X[static_cast<size_t>(m) * H + c]);
             float w = bf16_to_f32(W[c]);
-            Y[static_cast<size_t>(m) * H + c] = f32_to_bf16(v * rstd * w);
+            Y[static_cast<size_t>(m) * H + c] = host_f32_to_bf16_bits(v * rstd * w);
         }
     }
     return Y;
@@ -194,7 +152,7 @@ std::vector<uint16_t> cpu_conv_prepare(
                     acc += coef * bf16_to_f32(X[static_cast<size_t>(t - j) * H + c]);
                 }
             }
-            Y[static_cast<size_t>(t) * H + c] = f32_to_bf16(acc);
+            Y[static_cast<size_t>(t) * H + c] = host_f32_to_bf16_bits(acc);
         }
     }
     return Y;
@@ -224,13 +182,13 @@ void cpu_conv_finish_add_rmsnorm(
                 }
             }
             float s = bf16_round(acc) + bf16_to_f32(res_in[static_cast<size_t>(t) * H + c]);
-            res_out[static_cast<size_t>(t) * H + c] = f32_to_bf16(s);
+            res_out[static_cast<size_t>(t) * H + c] = host_f32_to_bf16_bits(s);
             s_row[c] = s;
             sq += static_cast<double>(s) * s;
         }
         float rstd = 1.0f / std::sqrt(static_cast<float>(sq / H) + eps);
         for (int c = 0; c < H; ++c) {
-            y_out[static_cast<size_t>(t) * H + c] = f32_to_bf16(s_row[c] * rstd * bf16_to_f32(norm_w[c]));
+            y_out[static_cast<size_t>(t) * H + c] = host_f32_to_bf16_bits(s_row[c] * rstd * bf16_to_f32(norm_w[c]));
         }
     }
 }
@@ -252,8 +210,8 @@ void cpu_head_norm_rope(
         double angle = static_cast<double>(pos) * inv_freq[static_cast<size_t>(i)];
         float cf = static_cast<float>(std::cos(angle));
         float sf = static_cast<float>(std::sin(angle));
-        dst[i] = f32_to_bf16(a * cf - b * sf);
-        dst[i + half] = f32_to_bf16(b * cf + a * sf);
+        dst[i] = host_f32_to_bf16_bits(a * cf - b * sf);
+        dst[i + half] = host_f32_to_bf16_bits(b * cf + a * sf);
     }
 }
 
@@ -337,7 +295,7 @@ std::vector<uint16_t> cpu_swa_causal_attn(
                         }
                         acc += (probs[idx] / sum_e) * bf16_to_f32(v_ptr[d]);
                     }
-                    o_ptr[d] = f32_to_bf16(static_cast<float>(acc));
+                    o_ptr[d] = host_f32_to_bf16_bits(static_cast<float>(acc));
                 }
             }
         }
@@ -377,7 +335,7 @@ void test_conv_kernels(cudaStream_t stream) {
     auto ref_prep_b = cpu_conv_prepare(C, X, base, M, H, block_size, taps, G, GS);
     std::vector<float> ref_prep(ref_prep_b.size());
     for (size_t i = 0; i < ref_prep.size(); ++i) ref_prep[i] = bf16_to_f32(ref_prep_b[i]);
-    auto st_prep = compare_f32(download_bf16_as_f32(d_Y, ref_prep.size()), ref_prep);
+    auto st_prep = compare_f32(download_as_f32(d_Y, ref_prep.size()), ref_prep);
     require(st_prep.max_abs == 0.0f, "conv_prepare mismatch: max_abs=" + std::to_string(st_prep.max_abs));
 
     // In-place residual alias test (d_res passed as both res_in and res_out).
@@ -396,8 +354,8 @@ void test_conv_kernels(cudaStream_t stream) {
         ref_res[i] = bf16_to_f32(ref_res_b[i]);
         ref_y[i] = bf16_to_f32(ref_y_b[i]);
     }
-    auto st_res = compare_f32(download_bf16_as_f32(d_res, ref_res.size()), ref_res);
-    auto st_y = compare_f32(download_bf16_as_f32(d_Y2, ref_y.size()), ref_y);
+    auto st_res = compare_f32(download_as_f32(d_res, ref_res.size()), ref_res);
+    auto st_y = compare_f32(download_as_f32(d_Y2, ref_y.size()), ref_y);
     require(st_res.max_abs == 0.0f, "conv_finish residual mismatch: max_abs=" + std::to_string(st_res.max_abs));
     require(st_y.max_abs <= 1e-2f && st_y.cos_sim > 0.999999,
             "conv_finish rmsnorm mismatch: max_abs=" + std::to_string(st_y.max_abs));
@@ -465,8 +423,8 @@ void test_qkv_norm_rope_and_swa_attn(cudaStream_t stream) {
     std::vector<float> ref_qf(ref_q.size()), ref_kf(ref_k.size());
     for (size_t i = 0; i < ref_q.size(); ++i) ref_qf[i] = bf16_to_f32(ref_q[i]);
     for (size_t i = 0; i < ref_k.size(); ++i) ref_kf[i] = bf16_to_f32(ref_k[i]);
-    auto st_q = compare_f32(download_bf16_as_f32(d_q, ref_qf.size()), ref_qf);
-    auto st_k = compare_f32(download_bf16_as_f32(d_k, ref_kf.size()), ref_kf);
+    auto st_q = compare_f32(download_as_f32(d_q, ref_qf.size()), ref_qf);
+    auto st_k = compare_f32(download_as_f32(d_k, ref_kf.size()), ref_kf);
     require(st_q.max_abs <= 1e-2f && st_q.cos_sim > 0.99999, "q_norm_rope mismatch");
     require(st_k.max_abs <= 1e-2f && st_k.cos_sim > 0.99999, "k_norm_rope mismatch");
 
@@ -492,7 +450,7 @@ void test_qkv_norm_rope_and_swa_attn(cudaStream_t stream) {
                                        B, block_size, NH, NKV, head_dim, W);
     std::vector<float> ref_of(ref_o_b.size());
     for (size_t i = 0; i < ref_of.size(); ++i) ref_of[i] = bf16_to_f32(ref_o_b[i]);
-    auto st_o = compare_f32(download_bf16_as_f32(d_o, ref_of.size()), ref_of);
+    auto st_o = compare_f32(download_as_f32(d_o, ref_of.size()), ref_of);
     require(st_o.max_abs <= 5e-3f && st_o.cos_sim > 0.99999,
             "swa_attn D=128 mismatch: max_abs=" + std::to_string(st_o.max_abs));
     std::printf("[PASS] Test 1A.2 qkv_norm_rope + swa_causal_attn (D=128, max_abs=%.6f, cos=%.7f)\n",
@@ -518,13 +476,13 @@ void test_topk_candidates(cudaStream_t stream) {
                     val = std::numeric_limits<float>::quiet_NaN();
                 }
                 if (use_bf16) {
-                    uint16_t b = f32_to_bf16(val);
+                    uint16_t b = host_f32_to_bf16_bits(val);
                     raw[static_cast<size_t>(r) * V + c] = b;
                     f32[static_cast<size_t>(r) * V + c] = bf16_to_f32(b);
                 } else {
                     uint16_t h = f32_to_f16(val);
                     raw[static_cast<size_t>(r) * V + c] = h;
-                    f32[static_cast<size_t>(r) * V + c] = f16_to_f32(h);
+                    f32[static_cast<size_t>(r) * V + c] = host_f16_bits_to_f32(h);
                 }
             }
         }
@@ -845,7 +803,7 @@ SyntheticModelWeights build_and_load_synthetic_engine(DFlash2Engine& eng, const 
         std::vector<uint16_t> f16(buf.size());
         for (size_t i = 0; i < buf.size(); ++i) {
             f16[i] = f32_to_f16(bf16_to_f32(buf[i]));
-            buf[i] = f32_to_bf16(f16_to_f32(f16[i])); // exact round-tripped BF16 value
+            buf[i] = host_f32_to_bf16_bits(host_f16_bits_to_f32(f16[i]));
         }
         eng.load_weight(name, 1, sh, f16.data(), f16.size() * 2);
     };
@@ -857,14 +815,22 @@ SyntheticModelWeights build_and_load_synthetic_engine(DFlash2Engine& eng, const 
     load_bf16("candidate_selector.predecessor_codebook", {V, R}, w.sel_pred);
     load_bf16("candidate_selector.successor_codebook", {V, R}, w.sel_succ);
 
-    // Verify fast-fail on duplicate, unknown, malformed layer index, and wrong-shape weights!
-    bool caught_dup = false, caught_unk = false, caught_shape = false, caught_junk = false;
-    try { load_bf16("fc.weight", {H, K_ctx * H}, w.fc); } catch (const std::runtime_error&) { caught_dup = true; }
-    try { load_bf16("bogus.weight", {H}, w.norm); } catch (const std::runtime_error&) { caught_unk = true; }
-    try { load_bf16("layers.0.input_layernorm.weight", {H + 1}, w.norm); } catch (const std::runtime_error&) { caught_shape = true; }
-    try { load_bf16("layers.0junk.input_layernorm.weight", {H}, w.norm); } catch (const std::runtime_error&) { caught_junk = true; }
-    require(caught_dup && caught_unk && caught_shape && caught_junk,
-            "load_weight fast-fail checks did not trigger");
+    auto reject = [&](const std::string& name, const std::vector<int64_t>& shape,
+                      const std::vector<uint16_t>& data, const char* reason) {
+        try {
+            load_bf16(name, shape, data);
+        } catch (const std::runtime_error& e) {
+            require(std::strstr(e.what(), reason), e.what());
+            return;
+        }
+        throw std::runtime_error("Unexpectedly accepted weight: " + name);
+    };
+    reject("fc.weight", {H, K_ctx * H}, w.fc, "duplicate weight");
+    reject("bogus.weight", {H}, w.norm, "unknown weight");
+    reject("layers.0.input_layernorm.weight", {1, H}, w.norm, "shape mismatch");
+    for (auto name : {"layers.0junk.input_layernorm.weight", "layers.00.input_layernorm.weight",
+                      "model.layers.00.input_layernorm.weight", "layers.01.input_layernorm.weight"})
+        reject(name, {H}, w.norm, "invalid layer index");
 
     w.layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -903,21 +869,27 @@ SyntheticModelWeights build_and_load_synthetic_engine(DFlash2Engine& eng, const 
         load_bf16(p + "mlp.down_proj.weight", {H, I}, lw.down_proj);
     }
 
+    reject("layers.00.input_layernorm.weight", {H}, w.norm, "invalid layer index");
+    reject("model.layers.00.input_layernorm.weight", {H}, w.norm, "invalid layer index");
+    reject("model.layers.0.input_layernorm.weight", {H}, w.norm, "duplicate weight");
+    require(download_vec<uint16_t>(eng.layers[0].input_layernorm, H) == w.layers[0].in_ln,
+            "rejected alias mutated canonical layers.0.input_layernorm weight");
     require(eng.loaded_names.size() == eng.expected_weight_count(), "unexpected loaded weight count");
     eng.finalize(stream, lt);
+    require(eng.finalized, "DFlash2 failed to finalize after rejected weights");
     return w;
 }
 
-void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t lt) {
+DFlash2Config make_5layer_cfg(int heads, int window) {
     DFlash2Config cfg{};
     cfg.hidden_size = 256;
     cfg.intermediate_size = 512;
     cfg.num_hidden_layers = 5;
     cfg.vocab_size = 512;
-    cfg.num_attention_heads = 8;
+    cfg.num_attention_heads = heads;
     cfg.num_key_value_heads = 2;
-    cfg.head_dim = 128; // Exercises the fast D=128 SWA kernel!
-    cfg.sliding_window = 32;
+    cfg.head_dim = 128;
+    cfg.sliding_window = window;
     cfg.block_size = 8;
     cfg.mask_token_id = 511;
     cfg.num_context_features = 5;
@@ -926,7 +898,11 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     cfg.selector_rank = 64;
     cfg.selector_top_k = 16;
     cfg.max_batch = 4;
+    return cfg;
+}
 
+void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t lt) {
+    const auto cfg = make_5layer_cfg(8, 32);
     DFlash2Engine eng;
     auto w = build_and_load_synthetic_engine(eng, cfg, stream, lt, 2026u);
     eng.ensure_pool_capacity(2, stream);
@@ -949,11 +925,11 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     std::vector<int32_t> cpu_ve = {0, 0};
 
     auto cpu_write_ctx = [&](const std::vector<uint16_t>& aux, int slot, int pos0, int count) {
-        auto fc_out = f32_vec_to_bf16(cpu_gemm_bf16(aux, w.fc, count, H, K_ctx * H));
+        auto fc_out = cpu_gemm_bf16(aux, w.fc, count, H, K_ctx * H);
         auto ctx_h = cpu_rmsnorm(fc_out, w.hidden_norm, count, H, eps);
         for (int l = 0; l < L; ++l) {
-            auto k_raw = f32_vec_to_bf16(cpu_gemm_bf16(ctx_h, w.layers[l].k_proj, count, KV, H));
-            auto v_raw = f32_vec_to_bf16(cpu_gemm_bf16(ctx_h, w.layers[l].v_proj, count, KV, H));
+            auto k_raw = cpu_gemm_bf16(ctx_h, w.layers[l].k_proj, count, KV, H);
+            auto v_raw = cpu_gemm_bf16(ctx_h, w.layers[l].v_proj, count, KV, H);
             for (int t = 0; t < count; ++t) {
                 int pos = pos0 + t;
                 int rp = pos % W;
@@ -982,11 +958,11 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
         std::vector<uint16_t> h = cpu_rmsnorm(res, w.layers[0].in_ln, M, H, eps);
         for (int l = 0; l < L; ++l) {
             const auto& lw = w.layers[l];
-            auto c_att = f32_vec_to_bf16(cpu_gemm_bf16(h, lw.attn_proj, M, conv_out, H));
+            auto c_att = cpu_gemm_bf16(h, lw.attn_proj, M, conv_out, H);
             auto h_att = cpu_conv_prepare(c_att, h, lw.attn_base, M, H, cfg.block_size, taps, G, GS);
-            auto q_raw = f32_vec_to_bf16(cpu_gemm_bf16(h_att, lw.q_proj, M, Q, H));
-            auto k_raw = f32_vec_to_bf16(cpu_gemm_bf16(h_att, lw.k_proj, M, KV, H));
-            auto v_raw = f32_vec_to_bf16(cpu_gemm_bf16(h_att, lw.v_proj, M, KV, H));
+            auto q_raw = cpu_gemm_bf16(h_att, lw.q_proj, M, Q, H);
+            auto k_raw = cpu_gemm_bf16(h_att, lw.k_proj, M, KV, H);
+            auto v_raw = cpu_gemm_bf16(h_att, lw.v_proj, M, KV, H);
             std::vector<uint16_t> q_rot(q_raw.size()), k_rot(k_raw.size());
             for (int t = 0; t < M; ++t) {
                 int pos = anchors[t / cfg.block_size] + (t % cfg.block_size);
@@ -1004,24 +980,24 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
             auto attn_o = cpu_swa_causal_attn(q_rot, k_rot, v_raw, cpu_k_ring[l], cpu_v_ring[l],
                                               slots, anchors, cpu_vs, cpu_ve,
                                               B, cfg.block_size, cfg.num_attention_heads, cfg.num_key_value_heads, D, W);
-            auto o_out = f32_vec_to_bf16(cpu_gemm_bf16(attn_o, lw.o_proj, M, H, Q));
+            auto o_out = cpu_gemm_bf16(attn_o, lw.o_proj, M, H, Q);
             std::vector<uint16_t> next_res, next_h;
             cpu_conv_finish_add_rmsnorm(o_out, c_att, lw.attn_base, res, lw.post_ln,
                                         M, H, cfg.block_size, taps, G, GS, eps, next_res, next_h);
             res = std::move(next_res);
             h = std::move(next_h);
 
-            auto c_mlp = f32_vec_to_bf16(cpu_gemm_bf16(h, lw.mlp_proj, M, conv_out, H));
+            auto c_mlp = cpu_gemm_bf16(h, lw.mlp_proj, M, conv_out, H);
             auto h_mlp = cpu_conv_prepare(c_mlp, h, lw.mlp_base, M, H, cfg.block_size, taps, G, GS);
-            auto gate = f32_vec_to_bf16(cpu_gemm_bf16(h_mlp, lw.gate_proj, M, I, H));
-            auto up = f32_vec_to_bf16(cpu_gemm_bf16(h_mlp, lw.up_proj, M, I, H));
+            auto gate = cpu_gemm_bf16(h_mlp, lw.gate_proj, M, I, H);
+            auto up = cpu_gemm_bf16(h_mlp, lw.up_proj, M, I, H);
             std::vector<uint16_t> act(static_cast<size_t>(M) * I);
             for (size_t i = 0; i < act.size(); ++i) {
                 float g = bf16_to_f32(gate[i]);
                 float u = bf16_to_f32(up[i]);
-                act[i] = f32_to_bf16((g / (1.0f + std::exp(-g))) * u);
+                act[i] = host_f32_to_bf16_bits((g / (1.0f + std::exp(-g))) * u);
             }
-            auto down = f32_vec_to_bf16(cpu_gemm_bf16(act, lw.down_proj, M, H, I));
+            auto down = cpu_gemm_bf16(act, lw.down_proj, M, H, I);
             const auto& next_w = (l + 1 == L) ? w.norm : w.layers[l + 1].in_ln;
             cpu_conv_finish_add_rmsnorm(down, c_mlp, lw.mlp_base, res, next_w,
                                         M, H, cfg.block_size, taps, G, GS, eps, next_res, next_h);
@@ -1082,9 +1058,9 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
                         H * sizeof(float));
         }
     }
-    auto st_full = compare_f32(download_bf16_as_f32(d_full_bf16, ref_full.size()), ref_full);
-    auto st_pred_b = compare_f32(download_bf16_as_f32(d_pred_bf16, ref_pred.size()), ref_pred);
-    auto st_pred_h = compare_f32(download_fp16_as_f32(d_pred_fp16, ref_pred.size()), ref_pred);
+    auto st_full = compare_f32(download_as_f32(d_full_bf16, ref_full.size()), ref_full);
+    auto st_pred_b = compare_f32(download_as_f32(d_pred_bf16, ref_pred.size()), ref_pred);
+    auto st_pred_h = compare_f32(download_as_f32(d_pred_fp16, ref_pred.size(), host_f16_bits_to_f32), ref_pred);
     require(st_full.max_abs < 0.05f && st_full.cos_sim > 0.9999,
             "5-layer forward_block mismatch: max_abs=" + std::to_string(st_full.max_abs) +
             " cos=" + std::to_string(st_full.cos_sim));
@@ -1125,7 +1101,7 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     auto ref_full2_b = cpu_forward_block(embeds2, B, slots, anchors);
     std::vector<float> ref_full2(ref_full2_b.size());
     for (size_t i = 0; i < ref_full2.size(); ++i) ref_full2[i] = bf16_to_f32(ref_full2_b[i]);
-    auto st_full2 = compare_f32(download_bf16_as_f32(d_full_bf16, ref_full2.size()), ref_full2);
+    auto st_full2 = compare_f32(download_as_f32(d_full_bf16, ref_full2.size()), ref_full2);
     require(st_full2.max_abs < 0.05f && st_full2.cos_sim > 0.9999,
             "post-verify forward_block mismatch: max_abs=" + std::to_string(st_full2.max_abs));
 
@@ -1199,24 +1175,7 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
 // ============================================================================
 
 void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
-    DFlash2Config cfg{};
-    // Full production ring geometry (10.0 MiB per slot!) with small MLP/vocab for fast test.
-    cfg.hidden_size = 256;
-    cfg.intermediate_size = 512;
-    cfg.num_hidden_layers = 5;
-    cfg.vocab_size = 512;
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 128;
-    cfg.sliding_window = 2048;
-    cfg.block_size = 8;
-    cfg.mask_token_id = 511;
-    cfg.num_context_features = 5;
-    cfg.conv_kernel_size = 2;
-    cfg.conv_group_size = 16;
-    cfg.selector_rank = 64;
-    cfg.selector_top_k = 16;
-    cfg.max_batch = 4;
+    const auto cfg = make_5layer_cfg(16, 2048);
 
     DFlash2Engine eng;
     build_and_load_synthetic_engine(eng, cfg, stream, lt, 4040u);
@@ -1302,7 +1261,7 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
     require(got_after_trim == ref_before, "post-trim forward_block not bit-exact with pre-grow!");
 
     std::printf("[PASS] Test 2 elastic pool (1->2->4->6->8 bit-exact, trim_pool_if_idle(2) freed %.1f MiB, "
-                "cudaMemGetInfo reclaimed +%.1f MiB, post-trim bit-exact)\n",
+                "free VRAM delta=%+.1f MiB, post-trim bit-exact)\n",
                 static_cast<double>(freed) / (1024.0 * 1024.0),
                 static_cast<double>(vram_delta) / (1024.0 * 1024.0));
 }
@@ -1311,7 +1270,7 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
 // Test 2B: Partial (stride=4) & Wide-Suffix (stride=32) Verify KV Materialization
 // ============================================================================
 
-DFlash2Config make_small_dflash2_cfg(int sliding_window = 64, int max_batch = 4) {
+DFlash2Config make_small_dflash2_cfg() {
     DFlash2Config cfg{};
     cfg.hidden_size = 128;
     cfg.intermediate_size = 256;
@@ -1320,7 +1279,7 @@ DFlash2Config make_small_dflash2_cfg(int sliding_window = 64, int max_batch = 4)
     cfg.num_attention_heads = 4;
     cfg.num_key_value_heads = 2;
     cfg.head_dim = 128;
-    cfg.sliding_window = sliding_window;
+    cfg.sliding_window = 64;
     cfg.block_size = 8;
     cfg.mask_token_id = 255;
     cfg.num_context_features = 2;
@@ -1328,12 +1287,12 @@ DFlash2Config make_small_dflash2_cfg(int sliding_window = 64, int max_batch = 4)
     cfg.conv_group_size = 16;
     cfg.selector_rank = 32;
     cfg.selector_top_k = 16;
-    cfg.max_batch = max_batch;
+    cfg.max_batch = 4;
     return cfg;
 }
 
 void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
-    const DFlash2Config cfg = make_small_dflash2_cfg(64, 4);
+    const DFlash2Config cfg = make_small_dflash2_cfg();
 
     DFlash2Engine eng_v, eng_r;
     build_and_load_synthetic_engine(eng_v, cfg, stream, lt, 7777u);
@@ -1364,9 +1323,8 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
 
         require(download_vec<int32_t>(eng_v.d_ring_valid_end, 2) == std::vector<int32_t>({3, 4}),
                 "partial verify_stride valid_end mismatch");
-        std::vector<uint16_t> kv_v(2 * slot_elems), kv_r(2 * slot_elems);
-        check_cuda(cudaMemcpy(kv_v.data(), eng_v.k_ring[0].ptr, 2 * slot_elems * 2, cudaMemcpyDeviceToHost), "dl kv_v");
-        check_cuda(cudaMemcpy(kv_r.data(), eng_r.k_ring[0].ptr, 2 * slot_elems * 2, cudaMemcpyDeviceToHost), "dl kv_r");
+        auto kv_v = download_vec<uint16_t>(eng_v.k_ring[0], 2 * slot_elems);
+        auto kv_r = download_vec<uint16_t>(eng_r.k_ring[0], 2 * slot_elems);
         for (int p = 0; p < 3; ++p)
             for (int c = 0; c < cfg.kv_dim(); ++c)
                 require(kv_v[p * cfg.kv_dim() + c] == kv_r[p * cfg.kv_dim() + c], "partial stride slot 0 mismatch");
@@ -1395,9 +1353,8 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
         require(download_vec<int32_t>(eng_v.d_ring_valid_start, 1)[0] == 10 &&
                 download_vec<int32_t>(eng_v.d_ring_valid_end, 1)[0] == 30,
                 "wide verify_stride ring bounds mismatch");
-        std::vector<uint16_t> kv_v(slot_elems), kv_r(slot_elems);
-        check_cuda(cudaMemcpy(kv_v.data(), eng_v.k_ring[1].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl wv");
-        check_cuda(cudaMemcpy(kv_r.data(), eng_r.k_ring[1].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl wr");
+        auto kv_v = download_vec<uint16_t>(eng_v.k_ring[1], slot_elems);
+        auto kv_r = download_vec<uint16_t>(eng_r.k_ring[1], slot_elems);
         for (int i = 0; i < ACC; ++i) {
             int rp = (10 + i) % cfg.sliding_window;
             for (int c = 0; c < cfg.kv_dim(); ++c) {
@@ -1450,65 +1407,16 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
                             download_vec<int32_t>(eng_sv.d_ring_valid_end, 1)[0] == exp_end,
                             "short-window verify_stride ring bounds mismatch");
                     for (int layer_i = 0; layer_i < scfg.num_hidden_layers; ++layer_i) {
-                        std::vector<uint16_t> kv_v(s_slot_elems), kv_r(s_slot_elems);
-                        std::vector<uint16_t> vv_v(s_slot_elems), vv_r(s_slot_elems);
-                        check_cuda(cudaMemcpy(kv_v.data(), eng_sv.k_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw kv_v");
-                        check_cuda(cudaMemcpy(kv_r.data(), eng_sr.k_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw kv_r");
-                        check_cuda(cudaMemcpy(vv_v.data(), eng_sv.v_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw vv_v");
-                        check_cuda(cudaMemcpy(vv_r.data(), eng_sr.v_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw vv_r");
-                        require(kv_v == kv_r, "short-window verify_stride K ring mismatch (concurrent overwrite)");
-                        require(vv_v == vv_r, "short-window verify_stride V ring mismatch (concurrent overwrite)");
+                        require(download_vec<uint16_t>(eng_sv.k_ring[layer_i], s_slot_elems) ==
+                                download_vec<uint16_t>(eng_sr.k_ring[layer_i], s_slot_elems), "short-window K ring mismatch");
+                        require(download_vec<uint16_t>(eng_sv.v_ring[layer_i], s_slot_elems) ==
+                                download_vec<uint16_t>(eng_sr.v_ring[layer_i], s_slot_elems), "short-window V ring mismatch");
                     }
                 }
             }
         }
     }
     std::printf("[PASS] Test 2B verify_stride (partial=4, wide=32, & short-window=8/10 stride=9/16/12 bit-exact)\n");
-}
-
-// ============================================================================
-// Test 2C: Weight Alias & Duplicate Rejection (B12)
-// ============================================================================
-
-void test_weight_alias_rejection(cudaStream_t stream, cublasLtHandle_t lt) {
-    const DFlash2Config cfg = make_small_dflash2_cfg(32, 2);
-
-    DFlash2Engine eng;
-    eng.init(cfg);
-
-    const std::vector<uint16_t> orig(static_cast<size_t>(cfg.hidden_size), host_f32_to_bf16_bits(1.25f));
-    const std::vector<uint16_t> evil(static_cast<size_t>(cfg.hidden_size), host_f32_to_bf16_bits(-7.5f));
-    auto expect_throw = [&](const std::string& wname, const std::vector<uint16_t>& vals, const char* msg) {
-        bool threw = false;
-        try {
-            eng.load_weight(wname, 0u, {cfg.hidden_size}, vals.data(), vals.size() * sizeof(uint16_t));
-        } catch (const std::exception&) {
-            threw = true;
-        }
-        require(threw, msg);
-    };
-
-    // Leading-zero alias must be rejected even before the canonical weight is loaded.
-    expect_throw("layers.00.input_layernorm.weight", evil, "leading-zero layer alias must be rejected before canonical load");
-    expect_throw("model.layers.00.input_layernorm.weight", evil, "model-prefixed leading-zero alias must be rejected");
-    expect_throw("layers.01.input_layernorm.weight", evil, "leading-zero layer 01 alias must be rejected");
-
-    // Load canonical layer 0 weight, then verify aliases and model.-prefixed duplicate cannot overwrite it.
-    eng.load_weight("layers.0.input_layernorm.weight", 0u, {cfg.hidden_size}, orig.data(), orig.size() * sizeof(uint16_t));
-    expect_throw("layers.00.input_layernorm.weight", evil, "leading-zero alias must not overwrite layers.0");
-    expect_throw("model.layers.00.input_layernorm.weight", evil, "model-prefixed leading-zero alias must not overwrite layers.0");
-    expect_throw("model.layers.0.input_layernorm.weight", evil, "model.-prefixed duplicate must be rejected");
-
-    std::vector<uint16_t> got(static_cast<size_t>(cfg.hidden_size));
-    check_cuda(cudaMemcpy(got.data(), eng.layers[0].input_layernorm.ptr, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
-               "dl layer0 input_layernorm");
-    require(got == orig, "rejected alias mutated canonical layers.0.input_layernorm weight!");
-
-    // Confirm a clean canonical load still finalizes normally.
-    DFlash2Engine clean;
-    build_and_load_synthetic_engine(clean, cfg, stream, lt, 7780u);
-    require(clean.finalized, "canonical DFlash2 engine failed to finalize");
-    std::printf("[PASS] Test 2C weight alias & duplicate rejection (B12)\n");
 }
 
 void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::string& model_dir, bool run_bench) {
@@ -1546,11 +1454,13 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
     eng.finalize(stream, lt);
     eng.ensure_pool_capacity(4, stream); // 40 MiB ring pool
 
-    size_t free_loaded = 0;
-    check_cuda(cudaMemGetInfo(&free_loaded, &total_vram), "cudaMemGetInfo loaded");
-    double loaded_mib = static_cast<double>(free_start - free_loaded) / (1024.0 * 1024.0);
+    auto vram_delta_mib = [&] {
+        size_t available;
+        check_cuda(cudaMemGetInfo(&available, &total_vram), "cudaMemGetInfo");
+        return (static_cast<double>(free_start) - static_cast<double>(available)) / (1024.0 * 1024.0);
+    };
     std::printf("[INFO] Loaded real Qwen4-35B-A3B-DFlash2 (%zu tensors, %.1f MiB weights, total GPU delta=%.1f MiB)\n",
-                entries.size(), static_cast<double>(total_weight_bytes) / (1024.0 * 1024.0), loaded_mib);
+                entries.size(), static_cast<double>(total_weight_bytes) / (1024.0 * 1024.0), vram_delta_mib());
 
     // Populate 4 sequence slots with ctx_len = 256 (then benchmark at ctx_len = 256 and 2048).
     std::mt19937 rng(9001);
@@ -1599,28 +1509,45 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     check_cuda(cudaEventCreate(&ev0), "eventCreate ev0");
     check_cuda(cudaEventCreate(&ev1), "eventCreate ev1");
+    auto time_ms = [&](auto&& run) {
+        constexpr int iters = 30;
+        for (int i = 0; i < 5; ++i) run();
+        check_cuda(cudaEventRecord(ev0, stream), "record start");
+        for (int i = 0; i < iters; ++i) run();
+        check_cuda(cudaEventRecord(ev1, stream), "record end");
+        check_cuda(cudaEventSynchronize(ev1), "sync end");
+        float ms = 0.0f;
+        check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+        return ms / iters;
+    };
 
     for (int ctx_len : {256, 2048}) {
         fill_ctx(ctx_len);
         auto d_anchors = upload_vec(std::vector<int32_t>{ctx_len, ctx_len, ctx_len, ctx_len});
 
         for (int B : {1, 4}) {
-            // Functional correctness & finiteness verification (backbone + top-16 + selector).
-            eng.forward_block(lt, stream, B, d_emb4.as<__nv_bfloat16>(), d_slots.as<int32_t>(),
-                              d_anchors.as<int32_t>(), d_pred_b.as<__nv_bfloat16>(), d_pred_h.as<__half>());
-            eng.extract_topk_candidates(stream, d_logits.as<__half>(), B * cfg.pred_slots(), cfg.vocab_size,
-                                        d_cids.as<uint32_t>(), d_uvals.as<float>(),
-                                        cfg.output_multiplier, cfg.final_logit_softcapping);
-            eng.selector_score_and_walk(lt, stream, B, d_pred_b.as<__nv_bfloat16>(), d_anc_toks.as<uint32_t>(),
-                                        d_cids.as<uint32_t>(), d_uvals.as<float>(),
-                                        d_temps.as<float>(), d_gmask.as<uint8_t>(),
-                                        d_seeds.as<uint64_t>(), d_steps.as<uint64_t>(),
-                                        d_dtoks.as<uint32_t>(), d_qrows.as<float>());
+            auto forward = [&] {
+                eng.forward_block(lt, stream, B, d_emb4.as<__nv_bfloat16>(), d_slots.as<int32_t>(),
+                                  d_anchors.as<int32_t>(), d_pred_b.as<__nv_bfloat16>(), d_pred_h.as<__half>());
+            };
+            auto select = [&](float multiplier, float softcap) {
+                eng.extract_topk_candidates(stream, d_logits.as<__half>(), B * cfg.pred_slots(), cfg.vocab_size,
+                                            d_cids.as<uint32_t>(), d_uvals.as<float>(), multiplier, softcap);
+                eng.selector_score_and_walk(lt, stream, B, d_pred_b.as<__nv_bfloat16>(), d_anc_toks.as<uint32_t>(),
+                                            d_cids.as<uint32_t>(), d_uvals.as<float>(),
+                                            d_temps.as<float>(), d_gmask.as<uint8_t>(),
+                                            d_seeds.as<uint64_t>(), d_steps.as<uint64_t>(),
+                                            d_dtoks.as<uint32_t>(), d_qrows.as<float>());
+            };
+            for (auto* buf : {&d_pred_b, &d_pred_h, &d_dtoks, &d_qrows})
+                check_cuda(cudaMemsetAsync(buf->ptr, 0xff, buf->bytes, stream), "poison real outputs");
+            forward();
+            select(cfg.output_multiplier, cfg.final_logit_softcapping);
             check_cuda(cudaStreamSynchronize(stream), "sync real check");
 
-            auto pred_f = download_bf16_as_f32(d_pred_b, static_cast<size_t>(B * cfg.pred_slots()) * H);
+            auto pred_f = download_as_f32(d_pred_b, static_cast<size_t>(B * cfg.pred_slots()) * H);
             for (float v : pred_f) require(std::isfinite(v), "non-finite pred_hidden on real weights");
-            auto pred_hf = download_fp16_as_f32(d_pred_h, static_cast<size_t>(B * cfg.pred_slots()) * H);
+            auto pred_hf = download_as_f32(d_pred_h, static_cast<size_t>(B * cfg.pred_slots()) * H, host_f16_bits_to_f32);
             for (float v : pred_hf) require(std::isfinite(v), "non-finite pred_fp16 on real weights");
             auto toks = download_vec<uint32_t>(d_dtoks, static_cast<size_t>(B * cfg.pred_slots()));
             for (uint32_t tk : toks) require(tk < static_cast<uint32_t>(cfg.vocab_size), "draft token out of range");
@@ -1637,67 +1564,18 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
 
             if (!run_bench) continue;
 
-            // Benchmark eager forward_block.
-            const int warmup = 5, iters = 30;
-            for (int i = 0; i < warmup; ++i) {
-                eng.forward_block(lt, stream, B, d_emb4.as<__nv_bfloat16>(), d_slots.as<int32_t>(),
-                                  d_anchors.as<int32_t>(), d_pred_b.as<__nv_bfloat16>(), d_pred_h.as<__half>());
-            }
-            check_cuda(cudaEventRecord(ev0, stream), "rec ev0");
-            for (int i = 0; i < iters; ++i) {
-                eng.forward_block(lt, stream, B, d_emb4.as<__nv_bfloat16>(), d_slots.as<int32_t>(),
-                                  d_anchors.as<int32_t>(), d_pred_b.as<__nv_bfloat16>(), d_pred_h.as<__half>());
-            }
-            check_cuda(cudaEventRecord(ev1, stream), "rec ev1");
-            check_cuda(cudaEventSynchronize(ev1), "sync ev1");
-            float eager_ms = 0.0f;
-            check_cuda(cudaEventElapsedTime(&eager_ms, ev0, ev1), "elapsed eager");
-            eager_ms /= static_cast<float>(iters);
-
-            // Benchmark CUDA Graph forward_block.
+            float eager_ms = time_ms(forward);
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin bench capture");
-            eng.forward_block(lt, stream, B, d_emb4.as<__nv_bfloat16>(), d_slots.as<int32_t>(),
-                              d_anchors.as<int32_t>(), d_pred_b.as<__nv_bfloat16>(), d_pred_h.as<__half>());
+            forward();
             check_cuda(cudaStreamEndCapture(stream, &graph), "end bench capture");
             check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "inst bench graph");
-            for (int i = 0; i < warmup; ++i) check_cuda(cudaGraphLaunch(exec, stream), "warmup graph");
-            check_cuda(cudaEventRecord(ev0, stream), "rec g0");
-            for (int i = 0; i < iters; ++i) check_cuda(cudaGraphLaunch(exec, stream), "bench graph");
-            check_cuda(cudaEventRecord(ev1, stream), "rec g1");
-            check_cuda(cudaEventSynchronize(ev1), "sync g1");
-            float graph_ms = 0.0f;
-            check_cuda(cudaEventElapsedTime(&graph_ms, ev0, ev1), "elapsed graph");
-            graph_ms /= static_cast<float>(iters);
+            float graph_ms = time_ms([&] { check_cuda(cudaGraphLaunch(exec, stream), "bench graph"); });
             (void)cudaGraphExecDestroy(exec);
             (void)cudaGraphDestroy(graph);
 
-            // Benchmark top-16 + selector_score_and_walk.
-            for (int i = 0; i < warmup; ++i) {
-                eng.extract_topk_candidates(stream, d_logits.as<__half>(), B * cfg.pred_slots(), cfg.vocab_size,
-                                            d_cids.as<uint32_t>(), d_uvals.as<float>(), 1.0f, 0.0f);
-                eng.selector_score_and_walk(lt, stream, B, d_pred_b.as<__nv_bfloat16>(), d_anc_toks.as<uint32_t>(),
-                                            d_cids.as<uint32_t>(), d_uvals.as<float>(),
-                                            d_temps.as<float>(), d_gmask.as<uint8_t>(),
-                                            d_seeds.as<uint64_t>(), d_steps.as<uint64_t>(),
-                                            d_dtoks.as<uint32_t>(), d_qrows.as<float>());
-            }
-            check_cuda(cudaEventRecord(ev0, stream), "rec s0");
-            for (int i = 0; i < iters; ++i) {
-                eng.extract_topk_candidates(stream, d_logits.as<__half>(), B * cfg.pred_slots(), cfg.vocab_size,
-                                            d_cids.as<uint32_t>(), d_uvals.as<float>(), 1.0f, 0.0f);
-                eng.selector_score_and_walk(lt, stream, B, d_pred_b.as<__nv_bfloat16>(), d_anc_toks.as<uint32_t>(),
-                                            d_cids.as<uint32_t>(), d_uvals.as<float>(),
-                                            d_temps.as<float>(), d_gmask.as<uint8_t>(),
-                                            d_seeds.as<uint64_t>(), d_steps.as<uint64_t>(),
-                                            d_dtoks.as<uint32_t>(), d_qrows.as<float>());
-            }
-            check_cuda(cudaEventRecord(ev1, stream), "rec s1");
-            check_cuda(cudaEventSynchronize(ev1), "sync s1");
-            float sel_ms = 0.0f;
-            check_cuda(cudaEventElapsedTime(&sel_ms, ev0, ev1), "elapsed sel");
-            sel_ms /= static_cast<float>(iters);
+            float sel_ms = time_ms([&] { select(1.0f, 0.0f); });
 
             std::printf("[BENCH] Real Qwen4-DFlash2 ctx=%4d B=%d: backbone_eager=%.3f ms, backbone_graph=%.3f ms, "
                         "topk16+selector=%.3f ms\n",
@@ -1705,13 +1583,10 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
         }
     }
 
-    size_t free_peak = 0;
-    check_cuda(cudaMemGetInfo(&free_peak, &total_vram), "cudaMemGetInfo peak");
-    double peak_mib = static_cast<double>(free_start - free_peak) / (1024.0 * 1024.0);
     (void)cudaEventDestroy(ev0);
     (void)cudaEventDestroy(ev1);
-    std::printf("[PASS] Test 3 real Qwen4-35B-A3B-DFlash2 checkpoint verified (0 NaN/Inf, peak VRAM delta=%.1f MiB)\n",
-                peak_mib);
+    std::printf("[PASS] Test 3 real Qwen4-35B-A3B-DFlash2 checkpoint verified (0 NaN/Inf, final VRAM delta=%.1f MiB)\n",
+                vram_delta_mib());
 }
 
 } // namespace
@@ -1735,7 +1610,6 @@ int main(int argc, char** argv) {
         test_full_5layer_end_to_end_and_graph(stream, lt);
         test_elastic_pool_grow_and_trim(stream, lt);
         test_verify_strides(stream, lt);
-        test_weight_alias_rejection(stream, lt);
         if (const char* model = std::getenv("DFLASH2_MODEL")) {
             test_real_checkpoint(stream, lt, model, argc == 2 && std::strcmp(argv[1], "--bench") == 0);
         } else {

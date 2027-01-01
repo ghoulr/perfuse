@@ -167,7 +167,6 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
     require_u32(file, "general.quantization_version", COHERE_QUANTIZATION_VERSION)?
     require_u32(file, "cohere_transcribe_v2.vocab_size", COHERE_VOCAB_SIZE)?
 
-    // Encoder parameters
     require_u32(file, "cohere_transcribe_v2.encoder.n_layers", COHERE_ENC_LAYERS)?
     require_u32(file, "cohere_transcribe_v2.encoder.d_model", COHERE_ENC_DIM)?
     require_u32(file, "cohere_transcribe_v2.encoder.n_heads", COHERE_ENC_HEADS)?
@@ -184,7 +183,6 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
     require_f32_exact(file, "cohere_transcribe_v2.encoder.rope_theta", COHERE_ROPE_THETA)?
     require_f32_exact(file, "cohere_transcribe_v2.encoder.ff_residual_scale", COHERE_FF_RESIDUAL_SCALE)?
 
-    // Decoder parameters
     require_u32(file, "cohere_transcribe_v2.decoder.n_layers", COHERE_DEC_LAYERS)?
     require_u32(file, "cohere_transcribe_v2.decoder.d_model", COHERE_DEC_DIM)?
     require_u32(file, "cohere_transcribe_v2.decoder.n_heads", COHERE_DEC_HEADS)?
@@ -201,7 +199,6 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
         fail load_err("cohere_transcribe_v2.decoder.start_token_id ($start_token) exceeds vocab size $COHERE_VOCAB_SIZE")
     }
 
-    // Front-end audio parameters
     require_u32(file, "cohere_transcribe_v2.audio.sample_rate", COHERE_SAMPLE_RATE)?
     require_u32(file, "cohere_transcribe_v2.audio.n_mels", COHERE_N_MELS)?
     require_u32(file, "cohere_transcribe_v2.audio.n_fft", COHERE_N_FFT)?
@@ -285,9 +282,6 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
         } else {
             find_token_id(vocab.tokens.view_of(), raw_piece)?
         }
-        if id == eos {
-            fail load_err("Cohere prompt token '$raw_piece' resolved to EOS token $eos")
-        }
         prompt.push(id)
     }
     if prompt[0] != start_token {
@@ -356,8 +350,7 @@ pub fn Cohere.decode(model: Cohere, tokens: [u32]) -> str fails { Error } {
             }
         }
         let piece = model.tokens[idx]
-        let is_ctrl_type = idx < model.token_types.len() && model.token_types[idx] == TOKEN_TYPE_CONTROL
-        if is_ctrl_type || is_control_piece(piece) {
+        if model.token_types[idx] == TOKEN_TYPE_CONTROL || is_control_piece(piece) {
             continue
         }
         if parse_byte_piece(piece) is .Some(raw_byte) {
@@ -385,9 +378,6 @@ pub fn Cohere.decode(model: Cohere, tokens: [u32]) -> str fails { Error } {
     }
     while hi > lo && raw[hi - 1u64] == 32u8 {
         hi -= 1u64
-    }
-    if lo == hi {
-        return ""
     }
     std.text.from_utf8_lossy(raw[lo..hi])
 }

@@ -132,6 +132,11 @@ test "parse_embedding_request and validate_pooling_model enforce pooling input c
     assert r1.model == "m" && r1.dimensions == 2048u32
     assert r1.input is .Texts { items } && items == ["hello"]
 
+    let duplicate = parse_embedding_request(r#"{"model":"m","input":"first","input":null,"dimensions":null,"dimensions":512}"#)?
+    assert duplicate.input is .Texts { items } && items == ["first"] && duplicate.dimensions == 2048
+    assert (try parse_embedding_request(r#"{"model":"","dimensions":1} []"#)) is .Err(.BadRequest { msg: "trailing garbage after JSON object" })
+    assert (try parse_embedding_request(r#"{"model":"","dimensions":1}"#)) is .Err(.BadRequest { msg: "'model' must not be empty" })
+
     let r2 = parse_embedding_request(b"{\"model\":\"m\",\"input\":[\"a\",\"b\"],\"dimensions\":512,\"encoding_format\":\"float\"}")?
     assert r2.dimensions == 512u32 && r2.input is .Texts { items } && items == ["a", "b"]
 

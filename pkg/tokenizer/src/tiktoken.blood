@@ -99,12 +99,7 @@ priv fn parse_qwen4_tiktoken_bytes(
     let base_u64 = base_vocab.to_u64()
     let final_vocab_u64 = base_u64 + reserved_slots.to_u64()
 
-    let id_to_bytes: Vec<Vec<u8>> = Vec.with_capacity(final_vocab_u64)
-    let is_special: Vec<bool> = Vec.with_capacity(final_vocab_u64)
-    for _ in 0u64..final_vocab_u64 {
-        id_to_bytes.push([])
-        is_special.push(false)
-    }
+    let id_to_bytes: Vec<Vec<u8>> = Vec.filled(final_vocab_u64, [])
 
     let tiktoken_ranks: Map<Vec<u8>, u32> = Map.with_capacity(base_u64)
     let byte_to_id = Vec.filled(256u64, 0u32)
@@ -202,7 +197,6 @@ priv fn parse_qwen4_tiktoken_bytes(
             }
         }
         id_to_bytes[idx] = std.bytes.of_str(tok.content)
-        is_special[idx] = tok.special
     }
 
     for idx in base_u64..final_vocab_u64 {
@@ -215,7 +209,6 @@ priv fn parse_qwen4_tiktoken_bytes(
                 }
             }
             id_to_bytes[idx] = std.bytes.of_str(content)
-            is_special[idx] = true
             added_tokens.push(AddedToken { id, content, special: true })
         }
     }
@@ -231,7 +224,7 @@ priv fn parse_qwen4_tiktoken_bytes(
     let vocab_fingerprint = fnv1a_update(h, config_raw)
 
     Tokenizer {
-        vocab: Vocabulary { id_to_bytes, is_special, added_tokens },
+        vocab: Vocabulary.from_pieces(move id_to_bytes, move added_tokens)?,
         byte_to_id,
         merges: Map.new(),
         tiktoken_ranks,
@@ -272,13 +265,9 @@ priv fn lookup_tiktoken_rank(t: Tokenizer, piece: [u8]) -> Option<u32> {
 /// 2) Merging one leftmost minimum-rank pair at a time before updating neighbors matches
 ///    tiktoken on the 27 non-topological Qwen4 ranks (e.g. 206716 < 247989 on repeated Japanese).
 priv fn bpe_encode_tiktoken_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>)
-    requires piece.len() > 0 && piece.len() <= BPE_DELETED.to_u64()
+    requires piece.len() >= 2 && piece.len() <= BPE_DELETED.to_u64()
 {
     let n = piece.len()
-    if n == 1u64 {
-        out.push(t.byte_to_id[piece[0].to_u64()])
-        return
-    }
     if lookup_tiktoken_rank(t, piece) is .Some(id) {
         out.push(id)
         return

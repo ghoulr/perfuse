@@ -20,6 +20,12 @@ SHARED = {
     "joiner-{ms}ms.onnx": "03781c98165a2385024c9cecdd2b6b13310d81db23a62c7da420782c2915cf81",
     "tokens.txt": "b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c",
 }
+FORMATS = {
+    (1920, "fp32"): ("zipformer.fp32", b"XASR1921"),
+    (160, "fp8"): ("zipformer-160.fp8", b"XASR160Q"),
+    (160, "fp16"): ("zipformer-160.fp16", b"XASR160H"),
+    (160, "fp32"): ("zipformer-160.fp32", b"XASR1601"),
+}
 
 
 def pack_layer(bias, matrices, position, chunk, left):
@@ -107,6 +113,11 @@ def packed_tensors(src, ms, fp16, fp8):
 
 
 def main(src, dest, ms, fp16, fp8):
+    precision = "fp8" if fp8 else "fp16" if fp16 else "fp32"
+    filename, magic = FORMATS[ms, precision]
+    for other, _ in FORMATS.values():
+        if other != filename and (dest / other).exists():
+            raise ValueError(f"Conflicting X-ASR weights: {dest / other}. Use a separate output directory.")
     files = {"encoder-{ms}ms.onnx": ENCODERS[ms], **SHARED}
     for pattern, digest in files.items():
         name = pattern.format(ms=ms)
@@ -114,14 +125,6 @@ def main(src, dest, ms, fp16, fp8):
             if hashlib.file_digest(f, "sha256").hexdigest() != digest:
                 raise ValueError(f"Unsupported X-ASR checkpoint: {name}")
     dest.mkdir(exist_ok=True, parents=True)
-    if ms == 1920:
-        filename, magic = "zipformer.fp32", b"XASR1921"
-    elif fp8:
-        filename, magic = "zipformer-160.fp8", b"XASR160Q"
-    elif fp16:
-        filename, magic = "zipformer-160.fp16", b"XASR160H"
-    else:
-        filename, magic = "zipformer-160.fp32", b"XASR1601"
     with (dest / filename).open("wb") as out:
         out.write(magic)
         for tensor in packed_tensors(src, ms, fp16, fp8):

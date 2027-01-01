@@ -24,12 +24,9 @@ static constexpr int FUSED_UP_MIN_ROWS = 512;
 // the entire 32 MiB MALL remains available for normed_f16.
 #if defined(__HIP_PLATFORM_AMD__)
 static constexpr int L2_PIN_ROWS = 0;
-#else
-static constexpr int L2_PIN_ROWS = 1024;
-#endif
-#if defined(__HIP_PLATFORM_AMD__)
 static constexpr int FUSED_UP_BM = 64;
 #else
+static constexpr int L2_PIN_ROWS = 1024;
 static constexpr int FUSED_UP_BM = 128;
 #endif
 static constexpr int FUSED_UP_BN = 64;
@@ -219,7 +216,7 @@ inline bool can_use(
     return rows > min_rows_exclusive &&
            hc == HC && h == H && rank > 0 && (rank & 7) == 0 &&
            is_aligned16(streams) &&
-           (norm_w == nullptr || is_aligned16(norm_w)) &&
+           is_aligned16(norm_w) &&
            is_aligned16(w_logits) &&
            is_aligned16(out_mixed) &&
            is_aligned16(tmp);
@@ -254,11 +251,7 @@ void gr_apply_norm_inject_hc4_h2048_kernel(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const int t = static_cast<int>(gridDim.x - 1 - blockIdx.x);
-#if defined(__HIP_PLATFORM_AMD__)
     const uint64_t s_hint = (L2_PIN_ROWS > 0 && t < L2_PIN_ROWS) ? l2_policy_evict_last() : l2_policy_evict_first();
-#else
-    const uint64_t s_hint = (t < L2_PIN_ROWS) ? l2_policy_evict_last() : l2_policy_evict_first();
-#endif
 
     float v[HC][8];
     __shared__ float smem[HC][8];

@@ -31,10 +31,6 @@ constexpr float kRopeTheta = 10000.0f;
 constexpr float kFfResidualScale = 0.5f;
 constexpr float kAttnScale = 0.07905694150420949f; // 1.0f / sqrtf(160.0f)
 
-__device__ __forceinline__ float enc_silu(float x) {
-    return x / (1.0f + expf(-x));
-}
-
 __device__ __forceinline__ float enc_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -107,7 +103,7 @@ __global__ void enc_pre_conv02_kernel(
                     }
                 }
             }
-            val = enc_silu(acc);
+            val = silu(acc);
         }
         s_c0[lt1][lf1][lc] = val;
     }
@@ -223,7 +219,7 @@ __global__ void enc_pw_conv1x1_silu_kernel(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int gn = block_n + tx + j * 16;
-            const float v = enc_silu(acc[i][j] + b_val[j]);
+            const float v = silu(acc[i][j] + b_val[j]);
             if constexpr (OutTCF) {
                 const int t3 = gm >> 4;
                 const int f3 = gm & 15;
@@ -313,17 +309,6 @@ __global__ void enc_rms_norm_kernel(
     for (int r = 0; r < kElemsPerThread; ++r) {
         const int col = threadIdx.x + r * kThreads;
         y_row[col] = vals[r] * inv_rms * w[col];
-    }
-}
-
-// Elementwise SwiGLU in-place: gate[i] = silu(gate[i]) * up[i].
-__global__ void enc_swiglu_kernel(
-    float* __restrict__ gate,
-    const float* __restrict__ up,
-    size_t n) {
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        gate[idx] = enc_silu(gate[idx]) * up[idx];
     }
 }
 
@@ -538,11 +523,7 @@ __global__ void enc_dw_conv1d_bn_silu_kernel(
     }
     const float bn_scale = bn_w[c] * rsqrtf(bn_var[c] + kBnEps);
     const float bn = fmaf(sum - bn_mean[c], bn_scale, bn_b[c]);
-    out[static_cast<size_t>(t) * kDModel + c] = enc_silu(bn);
-}
-
-inline int enc_ceil_div(int a, int b) noexcept {
-    return (a + b - 1) / b;
+    out[static_cast<size_t>(t) * kDModel + c] = silu(bn);
 }
 
 } // namespace enc_detail
@@ -723,7 +704,7 @@ private:
         check_cuda(q5_k::project(stream, up_w, t_len, norm_x, up_buf, up_opts), "cohere::Encoder ffn up");
 
         const size_t ffn_elems = static_cast<size_t>(t_len) * kFfnDim;
-        enc_swiglu_kernel<<<static_cast<unsigned int>((ffn_elems + 255) / 256), 256, 0, stream>>>(
+        swiglu_kernel<<<static_cast<unsigned int>((ffn_elems + 255) / 256), 256, 0, stream>>>(
             gate_buf, up_buf, ffn_elems);
         check_cuda(cudaGetLastError(), "cohere::Encoder ffn swiglu");
 
@@ -745,6 +726,7 @@ public:
         float* bridge,
         q5_k::WorkspaceView workspace) {
         using namespace enc_detail;
+        using q5_k::detail::ceil_div;
 
         if (!loaded_) {
             throw std::runtime_error("cohere::Encoder::run called before load()");
@@ -768,13 +750,13 @@ public:
 
         // 1. Pre-encoder subsampling (8x time & frequency downsampling).
         {
-            const dim3 grid02(kSubChannels / 16, 32 / 8, enc_ceil_div(t2, 4));
+            const dim3 grid02(kSubChannels / 16, 32 / 8, ceil_div(t2, 4));
             enc_pre_conv02_kernel<<<grid02, 256, 0, stream>>>(
                 mel, frames, t1, t2, pre_conv0_w_, pre_conv0_b_, pre_conv2_w_, pre_conv2_b_, buf_a);
             check_cuda(cudaGetLastError(), "cohere::Encoder pre_conv02");
 
             const int rows2 = t2 * 32;
-            const dim3 grid3(kSubChannels / 64, enc_ceil_div(rows2, 64));
+            const dim3 grid3(kSubChannels / 64, ceil_div(rows2, 64));
             enc_pw_conv1x1_silu_kernel<false><<<grid3, 256, 0, stream>>>(
                 buf_a, pre_conv3_w_, pre_conv3_b_, rows2, buf_b);
             check_cuda(cudaGetLastError(), "cohere::Encoder pre_conv3");
@@ -785,7 +767,7 @@ public:
             check_cuda(cudaGetLastError(), "cohere::Encoder pre_conv5");
 
             const int rows3 = t3 * 16;
-            const dim3 grid6(kSubChannels / 64, enc_ceil_div(rows3, 64));
+            const dim3 grid6(kSubChannels / 64, ceil_div(rows3, 64));
             enc_pw_conv1x1_silu_kernel<true><<<grid6, 256, 0, stream>>>(
                 buf_a, pre_conv6_w_, pre_conv6_b_, rows3, buf_b);
             check_cuda(cudaGetLastError(), "cohere::Encoder pre_conv6");
@@ -840,7 +822,7 @@ public:
                     q_buf, k_buf, L.attn_q_norm, L.attn_k_norm);
                 check_cuda(cudaGetLastError(), "cohere::Encoder qk_norm_rope");
 
-                const dim3 attn_grid(enc_ceil_div(t3, 4), kNumHeads);
+                const dim3 attn_grid(ceil_div(t3, 4), kNumHeads);
                 enc_flash_attn_kernel<<<attn_grid, 128, 0, stream>>>(q_buf, k_buf, v_buf, att_buf, t3);
                 check_cuda(cudaGetLastError(), "cohere::Encoder flash_attn");
 

@@ -175,8 +175,8 @@ __global__ void commit_kernel(
     if (threadIdx.x == 0) result[rows + 1] = period;
 }
 
-// Batched history commit for B >= 1 sequences.
-// Grid: B blocks, Block: 256 threads (or 32 if suffix_len == 0).
+// MTP writes anchors during proposal. DFlash2 must also write them here on non-suffix rounds.
+template <bool WriteAnchor = false>
 __global__ void commit_batch_kernel(
     uint32_t* __restrict__ history,
     const int32_t* __restrict__ verify_slots,
@@ -187,11 +187,16 @@ __global__ void commit_batch_kernel(
     const int32_t* __restrict__ block_tables,
     const uint32_t* __restrict__ block_offsets,
     uint32_t* __restrict__ next_periods,
-    int block_size, int suffix_len, int window, int wide_drafts
+    int block_size, int suffix_len, int window, int wide_drafts,
+    const uint32_t* __restrict__ verify_tokens = nullptr
 ) {
     const int s = blockIdx.x;
     const uint32_t qs = query_starts[s];
     const uint32_t count = accept_counts[s];
+    if (!count) return;
+    if constexpr (WriteAnchor) {
+        if (!threadIdx.x) history[verify_slots[qs]] = verify_tokens[qs];
+    }
     const uint32_t i = threadIdx.x + 1;
     if (i < count) {
         history[verify_slots[qs + i]] = result_tokens[qs + i - 1];

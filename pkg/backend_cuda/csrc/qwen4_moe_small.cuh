@@ -219,45 +219,6 @@ __device__ __forceinline__ void moe_small_reduce_gu_partials(
     }
 }
 
-__device__ __forceinline__ float4 moe_small_reduce_down_row(
-    const float* down_out, const float* wt, int t, int K, int outputs, int out_col
-) {
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (K == 8) {
-        float ws[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) ws[k] = wt[k];
-        const float* rb = down_out + static_cast<size_t>(t) * 8 * outputs + out_col;
-        float4 vals[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            vals[k] = moe_small_ldcg_f4(rb + static_cast<size_t>(k) * outputs);
-        }
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            acc.x += ws[k] * vals[k].x;
-            acc.y += ws[k] * vals[k].y;
-            acc.z += ws[k] * vals[k].z;
-            acc.w += ws[k] * vals[k].w;
-        }
-    } else {
-        for (int k = 0; k < K; ++k) {
-            float w = wt[k];
-            float4 val = moe_small_ldcg_f4(down_out + (static_cast<size_t>(t) * K + k) * outputs + out_col);
-            acc.x += w * val.x;
-            acc.y += w * val.y;
-            acc.z += w * val.z;
-            acc.w += w * val.w;
-        }
-    }
-    return acc;
-}
-
-template<int Rate2>
-__device__ __forceinline__ void moe_small_decode_shfl(uint32_t word, int lane, uint32_t (&b)[4]) {
-    exl3::decode_mul1_sub4_contig<Rate2>(word, lane, b);
-}
-
 template<int Rate2>
 __device__ __forceinline__ void moe_small_decode_smem(const uint32_t* tile, int lane, uint32_t (&b)[4]) {
     exl3::decode_mul1_sub4_warp<Rate2>(tile[exl3::mul1_sub4_word<Rate2>(lane)], lane, b);
@@ -309,7 +270,6 @@ __device__ __forceinline__ exl3::Pack<fp16> moe_small_gate_product(
 // Split repeated experts into groups of at most MAX_CNT items.
 struct MoeSmallGroupSmem {
     int32_t exp[MOE_SMALL_MAX_M];
-    int32_t occ[MOE_SMALL_MAX_M];
     int32_t head[MOE_SMALL_MAX_M];
     int32_t meta[4]; // [0]=e, [1]=cnt, [2]=total_groups
     uint64_t pk;
@@ -334,7 +294,6 @@ __device__ __forceinline__ bool moe_small_inline_group(
             for (int j = 0; j < tid; ++j) {
                 if (gs->exp[j] == e) ++occ;
             }
-            gs->occ[tid] = occ;
             gs->head[tid] = ((occ % MAX_CNT) == 0) ? 1 : 0;
         }
         __syncthreads();
@@ -350,11 +309,10 @@ __device__ __forceinline__ bool moe_small_inline_group(
             gs->meta[2] = total;
             if (head_idx >= 0) {
                 const int e = gs->exp[head_idx];
-                const int base_occ = gs->occ[head_idx];
                 int cnt = 0;
                 uint64_t pk = 0ull;
                 for (int j = head_idx; j < M && cnt < MAX_CNT; ++j) {
-                    if (gs->exp[j] == e && gs->occ[j] >= base_occ && gs->occ[j] < base_occ + MAX_CNT) {
+                    if (gs->exp[j] == e) {
                         pk |= (static_cast<uint64_t>(j) << (cnt * 7));
                         ++cnt;
                     }
@@ -488,18 +446,18 @@ void moe_small_t1_gate_up_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
                 const amd_wmma::F16x16 a = amd_wmma::load_f16_32b(s_x[slot][is_up] + j * 16);
                 uint32_t b[4];
-                moe_small_decode_shfl<Rate2>(w0, lane, b);
+                exl3::decode_mul1_sub4_contig<Rate2>(w0, lane, b);
                 sum[0] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[0]);
-                moe_small_decode_shfl<Rate2>(w1, lane, b);
+                exl3::decode_mul1_sub4_contig<Rate2>(w1, lane, b);
                 sum[1] = amd_wmma::mma_exact(a, amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane), sum[1]);
 #else
                 const auto* p = reinterpret_cast<const uint32_t*>(s_x[slot][is_up] + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 uint32_t b[4];
-                moe_small_decode_shfl<Rate2>(w0, lane, b);
+                exl3::decode_mul1_sub4_contig<Rate2>(w0, lane, b);
                 mma_m16n8k16<fp16>(sum[0][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[0][1], a, b[2], b[3]);
-                moe_small_decode_shfl<Rate2>(w1, lane, b);
+                exl3::decode_mul1_sub4_contig<Rate2>(w1, lane, b);
                 mma_m16n8k16<fp16>(sum[1][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[1][1], a, b[2], b[3]);
 #endif
@@ -623,7 +581,7 @@ void moe_small_t1_down_kernel(
     const fp16* xr = x_rot_d + static_cast<size_t>(k_slot) * inputs;
     // Stage L2-hot x_rot_d in group 0; overlap cold s_svh + chunk 0 weights in group 1.
     static_assert(MOE_SMALL_MAX_I / 8 <= 512, "single pass covers x_rot_d");
-    if (threadIdx.x < (inputs >> 3)) {
+    if (static_cast<int>(threadIdx.x) < (inputs >> 3)) {
         cp_async_cg_16(&s_x[threadIdx.x * 8], xr + threadIdx.x * 8);
     }
     cp_async_commit();
@@ -713,7 +671,7 @@ void moe_small_t1_down_kernel(
         }
         exl3::had128(v, lane);
         auto sc = *reinterpret_cast<const exl3::Pack<fp16>*>(s_svh + lane * 4);
-        moe_small_stcg_f4(down_out + static_cast<size_t>(k_slot) * outputs + out_col, make_float4(
+        perfuse_st_global_cg_f4(down_out + static_cast<size_t>(k_slot) * outputs + out_col, make_float4(
             v[0] * __half2float(sc.v[0]),
             v[1] * __half2float(sc.v[1]),
             v[2] * __half2float(sc.v[2]),
@@ -1399,7 +1357,7 @@ void moe_small_batch_down_kernel(
             v4[0] += p.x; v4[1] += p.y; v4[2] += p.z; v4[3] += p.w;
         }
         exl3::had128(v4, lane);
-        moe_small_stcg_f4(
+        perfuse_st_global_cg_f4(
             down_out + static_cast<size_t>(moe_small_unpack_item(pk_out, r)) * outputs + out_col,
             make_float4(
                 v4[0] * __half2float(sc.v[0]),

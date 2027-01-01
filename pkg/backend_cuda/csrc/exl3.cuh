@@ -33,21 +33,23 @@ __global__ void normalize(const float* hidden, const fp16* weight, fp16* output,
     const auto* x = reinterpret_cast<const Pack<float>*>(hidden + size_t(row)*width);
     const auto* w = reinterpret_cast<const Pack<fp16>*>(weight);
     auto* y = reinterpret_cast<Pack<fp16>*>(output + size_t(blockIdx.x)*width);
-    auto first = x[threadIdx.x];
+    const int tid = threadIdx.x;
+    const int threads = blockDim.x;
+    auto first = x[tid];
     float squares = 0.f;
-    for (int i = threadIdx.x; i < width/4; i += blockDim.x) {
-        auto a = i == threadIdx.x ? first : x[i];
+    for (int i = tid; i < width/4; i += threads) {
+        auto a = i == tid ? first : x[i];
         #pragma unroll
         for (float v : a.v) squares += v*v;
     }
     __shared__ float sums[32];
     squares = warp_reduce_sum(squares);
-    if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = squares;
+    if ((tid & 31) == 0) sums[tid >> 5] = squares;
     __syncthreads();
-    int lane = threadIdx.x & 31;
-    float inv = rsqrtf(warp_reduce_sum(lane < (blockDim.x >> 5) ? sums[lane] : 0.f) / width + eps);
-    for (int i = threadIdx.x; i < width/4; i += blockDim.x) {
-        auto a = i == threadIdx.x ? first : x[i];
+    int lane = tid & 31;
+    float inv = rsqrtf(warp_reduce_sum(lane < (threads >> 5) ? sums[lane] : 0.f) / width + eps);
+    for (int i = tid; i < width/4; i += threads) {
+        auto a = i == tid ? first : x[i];
         auto scale = w[i];
         Pack<fp16> result;
         #pragma unroll
@@ -79,7 +81,6 @@ struct Matrix {
 inline void combine(cudaStream_t stream, std::vector<Matrix>& source, int inputs, int outputs) {
     if (source.size() < 2 || source.size() > 3) return;
     const auto& first = source.front();
-    if (first.fitq.data != nullptr) return;
     for (const auto& m : source) {
         if (m.fitq.data != nullptr || m.codebook != first.codebook || m.rate2 != first.rate2) return;
     }
@@ -325,7 +326,7 @@ __global__ void finish(const float* partial, const fp16* scale, Output* dst, int
 
 // Bound the temporary FP32 partials even for a long prefill.
 constexpr int chunk_rows = 1024;
-constexpr size_t target_warps = 2048;
+constexpr int target_warps = 2048;
 // Each warp writes at most four 16x16 FP32 tiles per partition.
 constexpr size_t extra_partials = target_warps * 4 * 16 * 16;
 
@@ -388,10 +389,32 @@ __device__ __forceinline__ void transform_to_smem(const fp16* __restrict__ x_row
     *reinterpret_cast<Pack<fp16>*>(dst + lane * 4) = result;
 }
 
+template<int WN, int Pitch, class Output>
+__device__ __forceinline__ void finish_single_rows(const float (*values)[Pitch], const fp16* svh,
+                                                    Output* dst, int rows, int stride, bool residual) {
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x * 128 + lane * 4;
+    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + col);
+    for (int r = threadIdx.x >> 5; r < rows; r += WN) {
+        const auto p = *reinterpret_cast<const float4*>(values[r] + lane * 4);
+        float v[4] = {p.x, p.y, p.z, p.w};
+        had128(v, lane);
+        auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(r) * stride + col);
+        Pack<Output> result;
+        if (residual) result = *out;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float val = v[i] * float(w.v[i]);
+            result.v[i] = Output(residual ? float(result.v[i]) + val : val);
+        }
+        *out = result;
+    }
+}
+
 #if !defined(__HIP_PLATFORM_AMD__)
 // Fully fused single-kernel projection for small row counts (1..8) on single-part
-// 5/6-bit mul1 matrices when outputs/128 saturates SMs without cross-block split-K.
-template<int Rate, int Book, bool Single, class Output>
+// 4/5/6-bit mul1 matrices when outputs/128 saturates SMs without cross-block split-K.
+template<int Rate, bool Single, class Output>
 __global__ __launch_bounds__(128, Single ? 6 : 8)
 void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ suh,
                           const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
@@ -435,7 +458,7 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
             for (int n = 0; n < NT; ++n) {
                 uint32_t b[4];
                 const auto* tile = trellis + (size_t(k) * cols + first_col + n) * step;
-                fragment<Rate, Book>(tile, lane, Rate, Book, b);
+                fragment<Rate, 2>(tile, lane, Rate, 2, b);
                 mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
             }
@@ -454,22 +477,7 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
     }
     __syncthreads();
 
-    const int out_col = block_col128 * 128 + lane * 4;
-    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
-    for (int r = warp_id; r < (Single ? 1 : rows); r += WN) {
-        auto p = *reinterpret_cast<const float4*>(smem.out[r] + lane * 4);
-        float v[4] = {p.x, p.y, p.z, p.w};
-        had128(v, lane);
-        auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(r) * stride + out_col);
-        Pack<Output> result;
-        if (residual) result = *out;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float val = v[i] * float(w.v[i]);
-            result.v[i] = Output(residual ? float(result.v[i]) + val : val);
-        }
-        *out = result;
-    }
+    finish_single_rows<WN>(smem.out, svh, dst, Single ? 1 : rows, stride, residual);
 }
 #endif // !defined(__HIP_PLATFORM_AMD__)
 
@@ -688,7 +696,7 @@ __device__ __forceinline__ void decode_mul1_dense_smem(
 // Fully fused single-kernel projection for small row counts (1..8) on AMD wave32 WMMA.
 // Uses the compact 3-word mul1 decoder for 5/6-bit (and 1-word warp decoder for 4-bit)
 // with native 16x16x16 WMMA instead of 2x emulated m16n8k16.
-template<int Rate, int Book, bool Single, class Output>
+template<int Rate, bool Single, class Output>
 __global__ __launch_bounds__(128, Single ? 6 : 8)
 void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ suh,
                           const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
@@ -724,7 +732,7 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
         }
         __syncthreads();
         const fp16* sx = smem.x[slot][r_idx];
-        if constexpr (Book == 2 && (Rate == 10 || Rate == 12)) {
+        if constexpr (Rate == 10 || Rate == 12) {
             RawWords3 pre[NT];
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
@@ -760,8 +768,8 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b[4];
                     const auto* tile = trellis + (size_t(k) * cols + first_col + n) * step;
-                    if constexpr (Book == 2 && Rate == 8) decode_mul1_dense_gmem<8>(tile, lane, b);
-                    else fragment<Rate, Book>(tile, lane, Rate, Book, b);
+                    static_assert(Rate == 8);
+                    decode_mul1_dense_gmem<8>(tile, lane, b);
                     const qwen4::amd_wmma::F16x16 b_frag =
                         qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
                     sum_w[n] = qwen4::amd_wmma::mma_exact(a_frag, b_frag, sum_w[n]);
@@ -791,22 +799,7 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
     }
     __syncthreads();
 
-    const int out_col = block_col128 * 128 + lane * 4;
-    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
-    for (int r = warp_id; r < (Single ? 1 : rows); r += WN) {
-        auto p = *reinterpret_cast<const float4*>(smem.out[r] + lane * 4);
-        float v[4] = {p.x, p.y, p.z, p.w};
-        had128(v, lane);
-        auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(r) * stride + out_col);
-        Pack<Output> result;
-        if (residual) result = *out;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float val = v[i] * float(w.v[i]);
-            result.v[i] = Output(residual ? float(result.v[i]) + val : val);
-        }
-        *out = result;
-    }
+    finish_single_rows<WN>(smem.out, svh, dst, Single ? 1 : rows, stride, residual);
 }
 #endif // defined(__HIP_PLATFORM_AMD__)
 
@@ -1395,13 +1388,13 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
     }
 }
 
-template<int Rate, int Book, bool Single, class Output>
+template<int Rate, bool Single, class Output>
 void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int inputs, int stride,
                        const fp16* x, Output* y, const Workspace& scratch, bool residual) {
     const int n128 = m.outputs >> 7;
     const int k128 = inputs >> 7;
     if (n128 >= kMaxCounterGroups) {
-        fused_single_project<Rate, Book, Single, Output><<<dim3(n128, 1, 1), 128, 0, stream>>>(
+        fused_single_project<Rate, Single, Output><<<dim3(n128, 1, 1), 128, 0, stream>>>(
             x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), y,
             rows, inputs, m.outputs, stride, residual);
         return;
@@ -1446,15 +1439,13 @@ void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int input
         }
     };
     using One = std::integral_constant<int, 1>;
-    if constexpr (Book == 2) {
-        if (sp == k128) {
-            if (sp == 16) return run(One{}, std::integral_constant<int, 16>{});
-            if (sp == 32) return run(One{}, std::integral_constant<int, 32>{});
-            if (sp == 4) return run(One{}, std::integral_constant<int, 4>{});
-        }
-        if (!small_proj && sp == 8 && k128 == 16) {
-            return run(std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{});
-        }
+    if (sp == k128) {
+        if (sp == 16) return run(One{}, std::integral_constant<int, 16>{});
+        if (sp == 32) return run(One{}, std::integral_constant<int, 32>{});
+        if (sp == 4) return run(One{}, std::integral_constant<int, 4>{});
+    }
+    if (!small_proj && sp == 8 && k128 == 16) {
+        return run(std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{});
     }
     run(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
 }
@@ -1463,9 +1454,9 @@ template<bool Single, class Output>
 void dispatch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int inputs, int stride,
                          const fp16* x, Output* y, const Workspace& scratch, bool residual) {
     if (m.rate2 == 10) {
-        launch_small_rows<10, 2, Single>(stream, m, rows, inputs, stride, x, y, scratch, residual);
+        launch_small_rows<10, Single>(stream, m, rows, inputs, stride, x, y, scratch, residual);
     } else {
-        launch_small_rows<12, 2, Single>(stream, m, rows, inputs, stride, x, y, scratch, residual);
+        launch_small_rows<12, Single>(stream, m, rows, inputs, stride, x, y, scratch, residual);
     }
 }
 
@@ -1525,8 +1516,8 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         const int n128 = m.outputs >> 7;
         if (n128 >= kMaxCounterGroups) {
             auto kernel = total == 1
-                ? fused_single_project<8, 2, true, Output>
-                : fused_single_project<8, 2, false, Output>;
+                ? fused_single_project<8, true, Output>
+                : fused_single_project<8, false, Output>;
             kernel<<<dim3(n128, 1, 1), 128, 0, stream>>>(
                 x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), y,
                 total, inputs, m.outputs, stride, residual);

@@ -77,17 +77,30 @@ priv fn timed(cfg: Config, jobs: Vec<Job>) -> Batch
     batch(std.enc.hex_32(hash.finish()), burst(cfg.url, jobs)?)
 }
 
+priv fn solo_jobs(cfg: Config, raw: [u8]) -> Map<str, Job> fails { Invalid, std.json.Bad } {
+    let cases = std.json.Cursor.new(raw).field("cases")?
+    let selected = Map.new<str, Job>()
+    while cases.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        if !cfg.cases.is_empty() && !cfg.cases.contains(id) { continue }
+        if selected.contains(id) { fail Invalid { reason: "Duplicate case ID: $id" } }
+        let limit = if cfg.tokens != 0 { cfg.tokens } else { item.u64_or("max_tokens", 128)? }
+        selected.insert(move id, sampled(cfg, materialize(item)?, limit, "")?)
+    }
+    if selected.is_empty() || (!cfg.cases.is_empty() && selected.len() != cfg.cases.len()) {
+        fail Invalid { reason: "Unknown or empty suite selection" }
+    }
+    selected
+}
+
 priv fn solo(cfg: Config)
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader } {
     let raw = if cfg.suite.is_empty() { std.bytes.of_str(SOLO_SUITE) } else { std.sys.Fs.read(cfg.suite)? }
-    let cases = std.json.Cursor.new(raw).field("cases")?
+    let selected = Map.into_entries(solo_jobs(cfg, raw)?)
     let report = Map.new<str, Series>()
-    while cases.next_elem()? is .Some(item) {
-        let id = item.field("id")?.as_str()?
-        if !cfg.cases.is_empty() && !cfg.cases.contains(id) { continue }
-        let limit = if cfg.tokens != 0 { cfg.tokens } else { item.u64_or("max_tokens", 128)? }
-        let jobs: Vec<Job> = [sampled(cfg, materialize(item)?, limit, "")?]
+    for (id, job) in move selected {
+        let jobs: Vec<Job> = [move job]
         let runs: Vec<Batch> = []
         for i in 0..(cfg.warmup + cfg.runs) {
             let b = timed(cfg, jobs)?
@@ -96,9 +109,6 @@ priv fn solo(cfg: Config)
         let summary = summarize(runs)
         std.sys.Stdio.eprintln("$id ${std.json.encode(summary)}")
         report.insert(move id, Series { summary, runs })
-    }
-    if report.len() == 0 || (!cfg.cases.is_empty() && report.len() != cfg.cases.len()) {
-        fail Invalid { reason: "Unknown or empty suite selection" }
     }
     let body = if cfg.label.is_empty() { std.json.encode_pretty(report) } else {
         std.json.encode_pretty(SoloReport {

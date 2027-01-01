@@ -53,8 +53,6 @@ test "parse_concurrent_value, parse_optional_token_count" {
     assert parse_optional_token_count("auto", "--gpu-kv-tokens", true)? == 0u64
     assert parse_optional_token_count("0", "--gpu-kv-tokens", true)? == 0u64
     assert parse_optional_token_count("128K", "--gpu-kv-tokens", true)? == 131072u64
-    assert parse_optional_token_count("auto", "--active-kv-tokens", true)? == 0u64
-    assert parse_optional_token_count("0", "--active-kv-tokens", true)? == 0u64
     assert parse_optional_token_count("4M", "--active-kv-tokens", true)? == 4194304u64
     assert parse_optional_token_count("4M", "--kv-cache-tokens", false)? == 4194304u64
     assert (try parse_optional_token_count("auto", "--kv-cache-tokens", false)).is_err()

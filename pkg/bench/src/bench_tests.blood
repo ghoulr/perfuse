@@ -1,5 +1,20 @@
 namespace bench
 
+test "solo rejects duplicate IDs before running selected cases" {
+    let raw = r#"{"cases":[{"id":"a","messages":[]},{"id":"b","messages":[]},{"id":"a","messages":[]}]}"#
+    for cfg in [Config {}, Config { cases: ["a"] }] {
+        let reason = try {
+            let _ = solo_jobs(cfg, raw)?
+            ""
+        } catch {
+            Invalid { reason } => reason
+            _ => ?
+        }
+        assert reason == "Duplicate case ID: a"
+    }
+    assert solo_jobs(Config { cases: ["b"] }, raw)?.keys() == ["b"]
+}
+
 test "stream usage can arrive after finish and empty deltas do not start the timer" {
     let reply = Reply {}
     consume(mut reply, r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, 105)?

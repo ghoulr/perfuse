@@ -71,16 +71,8 @@ priv fn timing_finish_line(
     let queue_end = if t.admitted_ns > 0u64 { t.admitted_ns } else { now_ns }
     let queue_us = elapsed_ns(t.enqueued_ns, queue_end) / 1000u64
     let vision_us = t.vision_ns / 1000u64
-    let ttft_us = if t.first_token_ns > 0u64 {
-        elapsed_ns(t.enqueued_ns, t.first_token_ns) / 1000u64
-    } else {
-        0u64
-    }
-    let decode_us = if t.first_token_ns > 0u64 {
-        elapsed_ns(t.first_token_ns, now_ns) / 1000u64
-    } else {
-        0u64
-    }
+    let ttft_us = elapsed_ns(t.enqueued_ns, t.first_token_ns) / 1000u64
+    let decode_us = elapsed_ns(t.first_token_ns, now_ns) / 1000u64
     let total_us = elapsed_ns(t.enqueued_ns, now_ns) / 1000u64
     .Some("perfuse: timing seq=$seq_id status=$status prompt=$prompt_tokens cached=$cached_tokens gen=$generated_tokens images=$images queue_us=$queue_us vision_us=$vision_us ttft_us=$ttft_us decode_us=$decode_us total_us=$total_us")
 }

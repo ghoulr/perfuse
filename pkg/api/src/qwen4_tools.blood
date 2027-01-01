@@ -82,13 +82,11 @@ pub struct Qwen4ToolStreamParser {
     priv tc_phase: ToolCallPhase
     priv tc_buf: str
     priv cur_param_crlf: bool = false
-    priv emitted_header: bool
     priv cur_tool_index: u64
     priv cur_fn_name: str
     priv cur_param_schema: SchemaKind
     priv cur_param_nullable: bool = false
     priv opened_json: bool
-    priv closed_json: bool
     priv incomplete_tool_call: bool = false
     priv next_tool_index: u64
     priv req_seq: u64
@@ -121,12 +119,10 @@ pub fn Qwen4ToolStreamParser.new(
         tc_phase: ToolCallPhase.ExpectFunction,
         tc_buf: "",
         cur_param_crlf: false,
-        emitted_header: false,
         cur_tool_index: 0u64,
         cur_fn_name: "",
         cur_param_schema: SchemaKind.Any,
         opened_json: false,
-        closed_json: false,
         next_tool_index: 0u64,
         req_seq,
     }
@@ -886,20 +882,14 @@ priv fn reset_tool_call_state(mut p: Qwen4ToolStreamParser) {
     p.tc_phase = ToolCallPhase.ExpectFunction
     p.tc_buf = ""
     p.cur_param_crlf = false
-    p.emitted_header = false
     p.cur_fn_name = ""
     p.cur_param_schema = SchemaKind.Any
     p.cur_param_nullable = false
     p.opened_json = false
-    p.closed_json = false
 }
 
 priv fn find_param_close(buf: str, param_crlf: bool) -> Option<(u64, u64)> {
-    let pos = try {
-        buf.find(PARAM_CLOSE_MARKER)?
-    } catch {
-        NotFound => return .None
-    }
+    let .Ok(pos) = try buf.find(PARAM_CLOSE_MARKER) else { return .None }
     if param_crlf && pos > 0u64 {
         let bs: [u8] = buf
         if bs[pos - 1u64] == 13u8 {
@@ -951,6 +941,19 @@ priv fn skip_leading_ascii_ws(s: str) -> u64 ensures { r => r <= s.len() } {
     i
 }
 
+priv fn tool_tag_end(mut p: Qwen4ToolStreamParser, prefix: str) -> Option<u64> {
+    let .Ok(gt) = try p.tc_buf.find_from(">", prefix.len()) else {
+        if p.tc_buf.contains("\n") || p.tc_buf.contains("\r") { p.tc_phase = .Malformed }
+        return .None
+    }
+    let name = p.tc_buf[prefix.len()..gt]
+    if name.is_empty() || name.contains("\n") || name.contains("\r") {
+        p.tc_phase = .Malformed
+        return .None
+    }
+    .Some(gt)
+}
+
 priv fn push_arg_fragment(mut delta: AssistantStreamDelta, index: u64, frag: str) {
     if frag.is_empty() {
         return
@@ -973,64 +976,30 @@ priv fn advance_tool_call_parser(
     mut delta: AssistantStreamDelta,
 ) {
     while true {
+        if p.tc_phase is .ExpectFunction | .ExpectParamOrEnd | .DoneFunction {
+            let ws = skip_leading_ascii_ws(p.tc_buf)
+            if ws > 0 { p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone() }
+            if p.tc_buf.is_empty() { break }
+        }
         match p.tc_phase {
             .ExpectFunction => {
-                let ws = skip_leading_ascii_ws(p.tc_buf)
-                if ws > 0u64 {
-                    p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone()
-                }
-                if p.tc_buf.is_empty() {
-                    break
-                }
-                if p.tc_buf.len() < FUNC_OPEN_PREFIX.len() {
-                    if FUNC_OPEN_PREFIX.starts_with(p.tc_buf) {
-                        break
-                    }
-                    p.tc_phase = .Malformed
-                    break
-                }
                 if !p.tc_buf.starts_with(FUNC_OPEN_PREFIX) {
-                    p.tc_phase = .Malformed
+                    if !FUNC_OPEN_PREFIX.starts_with(p.tc_buf) { p.tc_phase = .Malformed }
                     break
                 }
-                let gt_opt: Option<u64> = try {
-                    Option<u64>.Some(p.tc_buf.find_from(">", FUNC_OPEN_PREFIX.len())?)
-                } catch {
-                    NotFound => .None
-                }
-                let .Some(gt) = gt_opt else {
-                    if p.tc_buf.contains("\n") || p.tc_buf.contains("\r") {
-                        p.tc_phase = .Malformed
-                    }
-                    break
-                }
-                let raw_name = p.tc_buf[FUNC_OPEN_PREFIX.len()..gt]
-                if raw_name.contains("\n") || raw_name.contains("\r") {
-                    p.tc_phase = .Malformed
-                    break
-                }
-                let fn_name = raw_name.trim()
+                let .Some(gt) = tool_tag_end(mut p, FUNC_OPEN_PREFIX) else { break }
+                let fn_name = p.tc_buf[FUNC_OPEN_PREFIX.len()..gt].trim()
                 if fn_name.is_empty() {
                     p.tc_phase = .Malformed
                     break
                 }
-                let consume = gt + 1u64
-                let bs: [u8] = p.tc_buf
-                if consume < bs.len() && bs[consume] == 13u8 && consume + 1u64 < bs.len() && bs[consume + 1u64] == 10u8 {
-                    consume = consume + 2u64
-                } else if consume < bs.len() && bs[consume] == 10u8 {
-                    consume = consume + 1u64
-                }
-                p.tc_buf = p.tc_buf[consume..p.tc_buf.len()].clone()
+                p.tc_buf = p.tc_buf[gt + 1..p.tc_buf.len()].clone()
 
                 let idx = p.next_tool_index
                 p.next_tool_index = idx + 1u64
                 let call_id = "call_${p.req_seq}_${idx}"
-                p.emitted_header = true
                 p.cur_tool_index = idx
                 p.cur_fn_name = fn_name.clone()
-                p.opened_json = false
-                p.closed_json = false
                 delta.tool_calls.push(ToolCallDelta {
                     index: idx,
                     id: .Some(call_id),
@@ -1040,41 +1009,15 @@ priv fn advance_tool_call_parser(
                 p.tc_phase = .ExpectParamOrEnd
             }
             .ExpectParamOrEnd => {
-                let ws = skip_leading_ascii_ws(p.tc_buf)
-                if ws > 0u64 {
-                    p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone()
-                }
-                if p.tc_buf.is_empty() {
-                    break
-                }
                 if p.tc_buf.starts_with(FUNC_CLOSE_MARKER) {
                     p.tc_buf = p.tc_buf[FUNC_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
-                    if !p.closed_json {
-                        let closing = if !p.opened_json { "{}" } else { "}" }
-                        p.opened_json = true
-                        p.closed_json = true
-                        push_arg_fragment(mut delta, p.cur_tool_index, closing)
-                    }
+                    push_arg_fragment(mut delta, p.cur_tool_index, if p.opened_json { "}" } else { "{}" })
                     p.tc_phase = .DoneFunction
                     break
                 }
                 if p.tc_buf.starts_with(PARAM_OPEN_PREFIX) {
-                    let gt_opt: Option<u64> = try {
-                        Option<u64>.Some(p.tc_buf.find_from(">", PARAM_OPEN_PREFIX.len())?)
-                    } catch {
-                        NotFound => .None
-                    }
-                    let .Some(gt) = gt_opt else {
-                        if p.tc_buf.contains("\n") || p.tc_buf.contains("\r") {
-                            p.tc_phase = .Malformed
-                        }
-                        break
-                    }
+                    let .Some(gt) = tool_tag_end(mut p, PARAM_OPEN_PREFIX) else { break }
                     let key = p.tc_buf[PARAM_OPEN_PREFIX.len()..gt].clone()
-                    if key.is_empty() || key.contains("\n") || key.contains("\r") {
-                        p.tc_phase = .Malformed
-                        break
-                    }
                     // Wait past '>' so we consume one protocol newline ('\n' or '\r\n') without altering value bytes.
                     let bs: [u8] = p.tc_buf
                     let after_gt = gt + 1u64
@@ -1109,12 +1052,11 @@ priv fn advance_tool_call_parser(
                     p.cur_param_crlf = param_crlf
                     if (schema is .String) && !nullable {
                         prefix.push_str("\"")
-                        push_arg_fragment(mut delta, p.cur_tool_index, prefix.finish())
                         p.tc_phase = .InStringParam
                     } else {
-                        push_arg_fragment(mut delta, p.cur_tool_index, prefix.finish())
                         p.tc_phase = .InTypedParam
                     }
+                    push_arg_fragment(mut delta, p.cur_tool_index, prefix.finish())
                     continue
                 }
                 if FUNC_CLOSE_MARKER.starts_with(p.tc_buf) || PARAM_OPEN_PREFIX.starts_with(p.tc_buf) {
@@ -1155,16 +1097,8 @@ priv fn advance_tool_call_parser(
             }
             .DoneFunction => {
                 // Only whitespace is allowed between `</function>` and `</tool_call>`.
-                let ws = skip_leading_ascii_ws(p.tc_buf)
-                if ws > 0u64 {
-                    p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone()
-                }
-                if !p.tc_buf.is_empty() {
-                    p.tc_phase = .Malformed
-                    if p.emitted_header {
-                        p.incomplete_tool_call = true
-                    }
-                }
+                p.tc_phase = .Malformed
+                p.incomplete_tool_call = true
                 break
             }
             .Malformed => {
@@ -1224,19 +1158,15 @@ pub fn Qwen4ToolStreamParser.push_piece(
                 advance_tool_call_parser(mut p, tools, true, mut delta)
                 // Only count a tool call as completed when `</function>` closed cleanly.
                 // Never fabricate `{}` / `}` for truncated or malformed blocks.
-                if p.emitted_header && (p.tc_phase is .DoneFunction) && p.closed_json {
+                if p.tc_phase is .DoneFunction {
                     delta.completed_tool_calls += 1u64
-                } else if p.emitted_header {
+                } else {
                     p.incomplete_tool_call = true
                 }
                 reset_tool_call_state(mut p)
                 p.state = if p.next_tool_index > 0u64 { .AfterToolCall } else { .InContent }
             } else if id == p.ctrl.tool_call_open {
-                // Missing closing </tool_call> before a new <tool_call> starts:
-                // mark any previously emitted header incomplete even if </function> closed.
-                if p.emitted_header {
-                    p.incomplete_tool_call = true
-                }
+                p.incomplete_tool_call = true
                 reset_tool_call_state(mut p)
             } else {
                 let piece = p.tool_dec.push_piece(tok, id)
@@ -1267,22 +1197,20 @@ pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSc
             let tail = p.tool_dec.flush()
             p.tc_buf.push(tail)
             advance_tool_call_parser(mut p, tools, true, mut delta)
-            if p.emitted_header {
-                p.incomplete_tool_call = true
-                if !p.closed_json && !p.tc_buf.is_empty() && (p.tc_phase is .InStringParam || p.tc_phase is .InTypedParam) {
-                    let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
-                    let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                    let end = if cut == 0 && !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
-                        p.tc_buf.len()
-                    } else { cut }
-                    if end > 0 {
-                        let fragment = if p.tc_phase is .InStringParam {
-                            json_escape_inner(p.tc_buf[0..end])
-                        } else {
-                            format_typed_param_json(p.tc_buf[0..end], p.cur_param_schema, p.cur_param_nullable)
-                        }
-                        push_arg_fragment(mut delta, p.cur_tool_index, fragment)
+            p.incomplete_tool_call = true
+            if !p.tc_buf.is_empty() && (p.tc_phase is .InStringParam | .InTypedParam) {
+                let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
+                let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                let end = if cut == 0 && !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
+                    p.tc_buf.len()
+                } else { cut }
+                if end > 0 {
+                    let fragment = if p.tc_phase is .InStringParam {
+                        json_escape_inner(p.tc_buf[0..end])
+                    } else {
+                        format_typed_param_json(p.tc_buf[0..end], p.cur_param_schema, p.cur_param_nullable)
                     }
+                    push_arg_fragment(mut delta, p.cur_tool_index, fragment)
                 }
             }
             p.tc_buf = ""

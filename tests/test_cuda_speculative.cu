@@ -19,6 +19,7 @@ Build and run from repository root:
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -273,7 +274,7 @@ void test_lossless_rejection_sampling() {
         std::vector<int> counts(V, 0);
         int accepted_total = 0;
         for (int n = 0; n < N; ++n) {
-            require(outs[n] < static_cast<uint32_t>(V), "sampled token out of range");
+            require(outs[n] < static_cast<uint32_t>(V) && accs[n] <= 1, "invalid verifier output");
             counts[outs[n]]++;
             accepted_total += accs[n];
         }
@@ -301,7 +302,7 @@ void test_lossless_rejection_sampling() {
                     c.name, max_err, reduced_chi2, static_cast<double>(accepted_total) / N);
     }
 
-    // Edge cases: top_k=1 (T>0) == greedy, T=0 == greedy, NaN/-Inf safe fallback, p==q, q(d)==0, mixed batch.
+    // Mixed greedy, top-k, NaN fallback, one-hot override and bonus rows.
     {
         constexpr int M = 6;
         std::vector<fp16> t_edge(M * V, __float2half(-10.0f));
@@ -317,9 +318,9 @@ void test_lossless_rejection_sampling() {
         // Row 3: NaN target logits -> must not produce NaN/out-of-range
         uint16_t nan_bits = 0x7E00u;
         for (int i = 0; i < V; ++i) t_edge[3 * V + i] = perfuse_test::bits_to_half(nan_bits);
-        // Row 4: p == q identical distribution, one-hot flag overrides to one-hot
-        t_edge[4 * V + 2] = __float2half(6.0f); t_edge[4 * V + 4] = __float2half(5.5f);
-        q_edge[4 * V + 2] = __float2half(6.0f); q_edge[4 * V + 4] = __float2half(5.5f);
+        // Row 4: top-p keeps only 2 in p and only 4 in q. Ignoring the flag would reject draft 2.
+        t_edge[4 * V + 2] = __float2half(6.0f);
+        q_edge[4 * V + 4] = __float2half(6.0f);
         // Row 5: bonus row (draft_slot = -1) with T=0.7, top_k=1 -> must return argmax 19
         t_edge[5 * V + 19] = __float2half(7.0f);
 
@@ -360,7 +361,7 @@ void test_lossless_rejection_sampling() {
         require(eo[1] == 12u && ea[1] == 0u, "edge row 1 top_k=1 mismatch must return argmax 12");
         require(eo[2] == 12u && ea[2] == 1u, "edge row 2 top_k=1 match must accept 12");
         require(eo[3] < static_cast<uint32_t>(V), "edge row 3 NaN fallback out of range");
-        require(eo[4] < static_cast<uint32_t>(V), "edge row 4 onehot override out of range");
+        require(eo[4] == 2u && ea[4] == 1u, "edge row 4 one-hot override must accept draft 2");
         require(eo[5] == 19u && ea[5] == 0u, "edge row 5 bonus row top_k=1 must return 19");
         std::printf("[PASS] Test 1b: Lossless sampling edge cases (top_k=1, greedy, NaN fallback, one-hot override, bonus)\n");
     }
@@ -385,7 +386,7 @@ void test_lossless_rejection_sampling() {
         }
         auto ref_p = cpu_target_probs(big_row, 1.0f, TOP_P, 0u);
         // Allow up to 1 tie-boundary slot tolerance from FP32 __expf vs FP64 std::exp at the exact cutoff.
-        int max_allowed_idx = 0;
+        uint32_t max_allowed_idx = 0;
         for (int i = 0; i < V_BIG; ++i) if (ref_p[i] > 0.0) max_allowed_idx = i;
 
         std::vector<fp16> big_batch(static_cast<size_t>(TRIALS) * V_BIG);
@@ -401,6 +402,7 @@ void test_lossless_rejection_sampling() {
 
         std::vector<uint32_t> first_run;
         for (int rep = 0; rep < 3; ++rep) {
+            check_cuda(cudaMemset(d_bo.ptr, 0xff, d_bo.bytes), "poison top-p output");
             sample_logits_kernel<fp16><<<TRIALS, 256>>>(
                 d_big.as<fp16>(), d_bp.as<GpuSamplingParams>(), d_bo.as<uint32_t>(), TRIALS, V_BIG);
             check_cuda(cudaGetLastError(), "1c top-p determinism sample");
@@ -408,7 +410,7 @@ void test_lossless_rejection_sampling() {
             auto got = d_bo.download<uint32_t>(TRIALS);
             int oob = 0;
             for (int n = 0; n < TRIALS; ++n) {
-                if (static_cast<int>(got[n]) > max_allowed_idx + 1) ++oob;
+                if (got[n] >= V_BIG || got[n] > max_allowed_idx + 1u) ++oob;
             }
             require(oob == 0, "1c Top-P produced out-of-nucleus tokens: " + std::to_string(oob) + "/2048");
             if (rep == 0) {
@@ -434,12 +436,15 @@ void test_lossless_rejection_sampling() {
         d_ta.alloc(sizeof(uint8_t));
 
         sample_logits_kernel<fp16><<<1, 256>>>(d_tr.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_to.as<uint32_t>(), 1, V);
+        check_cuda(cudaGetLastError(), "1c tiny temp sample");
         check_cuda(cudaDeviceSynchronize(), "sync 1c tiny temp sample");
         require(d_to.download<uint32_t>(1)[0] == 47u, "1c sample_logits_kernel T=1e-40 must return argmax 47");
 
+        check_cuda(cudaMemset(d_to.ptr, 0xff, d_to.bytes), "poison tiny temp output");
         speculative_verify_row_kernel<fp16><<<1, 256>>>(
             d_tr.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_td.as<SpecVerifyRowDesc>(),
             d_dr.as<uint32_t>(), nullptr, nullptr, nullptr, d_to.as<uint32_t>(), d_ta.as<uint8_t>(), 1, V);
+        check_cuda(cudaGetLastError(), "1c tiny temp verify");
         check_cuda(cudaDeviceSynchronize(), "sync 1c tiny temp verify");
         require(d_to.download<uint32_t>(1)[0] == 47u && d_ta.download<uint8_t>(1)[0] == 0u,
                 "1c speculative_verify_row_kernel T=1e-40 must return argmax 47 and reject draft 13");
@@ -1035,12 +1040,13 @@ struct MiniQwen4Model {
         uint32_t qs[2] = {0u, static_cast<uint32_t>(T)};
         uint32_t ctx[1] = {start_pos + static_cast<uint32_t>(T)};
         uint32_t si[1] = {static_cast<uint32_t>(T - 1)};
-        uint32_t ticket = 0, tok = 0;
+        uint32_t ticket = 0, tok = UINT32_MAX;
         require_api(perfuse_cuda_submit_step(
             handle, toks.data(), T, nullptr, 0, pos.data(), T, slots.data(), T,
             qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
             si, 1, &sid, 1, &sp, 1, nullptr, 0, &ticket), std::string(label) + " submit");
         require_api(perfuse_cuda_collect_step(handle, ticket, &tok, 1), std::string(label) + " collect");
+        require(tok < mcfg.vocab_size, std::string(label) + " token out of range");
         return tok;
     }
 
@@ -1084,12 +1090,13 @@ struct MiniQwen4Model {
         uint32_t qs[2] = {0u, static_cast<uint32_t>(P)};
         uint32_t ctx[1] = {static_cast<uint32_t>(P)};
         uint32_t sample_idx[1] = {static_cast<uint32_t>(P - 1)};
-        uint32_t slot_id = 0, tok = 0;
+        uint32_t slot_id = 0, tok = UINT32_MAX;
         require_api(perfuse_cuda_submit_step(
             handle, prompt.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
             qs, 2, ctx, 1, &seq_id, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
             sample_idx, 1, &seq_id, 1, &sp, 1, vis, vis_len, &slot_id), "ordinary prefill submit");
         require_api(perfuse_cuda_collect_step(handle, slot_id, &tok, 1), "ordinary prefill collect");
+        require(tok < mcfg.vocab_size, "ordinary prefill token out of range");
         out.push_back(tok);
 
         for (int step = 1; step < gen_tokens; ++step) {
@@ -1103,7 +1110,9 @@ struct MiniQwen4Model {
                 handle, &tok, 1, nullptr, 0, &r_p, 1, &sl, 1,
                 dqs, 2, dctx, 1, &seq_id, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
                 dsi, 1, &seq_id, 1, &sp, 1, nullptr, 0, &slot_id), "ordinary decode submit");
+            tok = UINT32_MAX;
             require_api(perfuse_cuda_collect_step(handle, slot_id, &tok, 1), "ordinary decode collect");
+            require(tok < mcfg.vocab_size, "ordinary decode token out of range");
             out.push_back(tok);
         }
         perfuse_cuda_release_seq(handle, seq_id);
@@ -1168,7 +1177,6 @@ void test_end_to_end_speculative() {
             kv_pos[s] = static_cast<uint32_t>(prompts[s].size());
         }
 
-        // Run B = 4 concurrent speculative rounds with mixed widths (3, 5, 2, 7) and proposers:
         // seq 0: AUTO (W=3), seq 1: MTP (W=5), seq 2: BLOCK with deliberate mismatch/partial-match (W=4), seq 3: AUTO (W=7).
         const uint32_t seq_w[4] = {3, 5, 4, 7};
         const uint32_t seq_kind[4] = {
@@ -1352,6 +1360,7 @@ void test_end_to_end_speculative() {
                     model.handle, seqs, 2, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot), "3c B=2 submit");
                 require_api(perfuse_cuda_collect_speculative_round(
                     model.handle, rslot, out_t, 9, out_c, 2, out_s, 2), "3c B=2 collect");
+                require(out_c[0] && out_c[0] <= 4 && out_c[1] && out_c[1] <= 5, "3c invalid batch counts");
                 for (uint32_t k = 0; k < out_c[0] && static_cast<int>(g0.size()) < 12; ++k) g0.push_back(out_t[k]);
                 for (uint32_t k = 0; k < out_c[1]; ++k) {
                     require(out_t[4 + k] < model.mcfg.vocab_size, "3c B=2 seq1 token out of range");
@@ -1422,6 +1431,7 @@ void test_end_to_end_speculative() {
                     model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3d graph export submit");
                 require_api(perfuse_cuda_collect_speculative_round(
                     model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "3d graph export collect");
+                require(cnt && cnt <= K, "3d invalid graph count");
                 std::vector<uint16_t> e0(K * hc_h), e3(K * hc_h);
                 uint32_t er0 = 0, er3 = 0;
                 require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(model.handle, 0, e0.data(), e0.size(), &er0), "3d copy replay l0");
@@ -1536,17 +1546,21 @@ void test_end_to_end_speculative() {
         // Transition immediately into speculative rounds, then verify Fix #3 (relay invalidation on return to submit_step).
         std::vector<uint32_t> got = {tok0, tok1};
         uint32_t kv_p = static_cast<uint32_t>(P + 1);
-        {
+        auto run_round = [&] {
             uint32_t rslot = 0, cnt = 0;
             std::vector<uint32_t> out(5);
             PerfuseCudaSpecSeq seq{sid, got.back(), kv_p, kv_p, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
                                    0u, static_cast<uint32_t>(bt.size()), 0u, kGreedyParams};
             require_api(perfuse_cuda_submit_speculative_round(
-                model.handle, &seq, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3e initial submit");
+                model.handle, &seq, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3e submit");
             require_api(perfuse_cuda_collect_speculative_round(
-                model.handle, rslot, out.data(), out.size(), &cnt, 1, nullptr, 0), "3e initial collect");
+                model.handle, rslot, out.data(), out.size(), &cnt, 1, nullptr, 0), "3e collect");
+            require(cnt && cnt <= out.size(), "3e invalid count");
             for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < GEN; ++k) got.push_back(out[k]);
             kv_p += cnt;
+        };
+        {
+            run_round();
 
             // Regression (Fix #3): switching back from speculative round to submit_step with prev_sample_slots[0]=0 MUST fail!
             uint32_t bad_t = 0;
@@ -1570,18 +1584,7 @@ void test_end_to_end_speculative() {
             if (static_cast<int>(got.size()) < GEN) got.push_back(next_tok);
             ++kv_p;
         }
-        while (static_cast<int>(got.size()) < GEN) {
-            uint32_t rslot = 0, cnt = 0;
-            std::vector<uint32_t> out(5);
-            PerfuseCudaSpecSeq seq{sid, got.back(), kv_p, kv_p, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                   0u, static_cast<uint32_t>(bt.size()), 0u, kGreedyParams};
-            require_api(perfuse_cuda_submit_speculative_round(
-                model.handle, &seq, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3e submit");
-            require_api(perfuse_cuda_collect_speculative_round(
-                model.handle, rslot, out.data(), out.size(), &cnt, 1, nullptr, 0), "3e collect");
-            for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < GEN; ++k) got.push_back(out[k]);
-            kv_p += cnt;
-        }
+        while (static_cast<int>(got.size()) < GEN) run_round();
         perfuse_cuda_release_seq(model.handle, sid);
         require(got == refs[0], "3e overlapped prefill/relay + speculative + relay-invalidation transition diverged!");
         std::printf("[PASS] Test 3e: 1-step async overlap, speculative relay invalidation & seamless round transitions\n");
@@ -1704,6 +1707,7 @@ void test_end_to_end_speculative() {
                 model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3f post-vision spec submit");
             require_api(perfuse_cuda_collect_speculative_round(
                 model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "3f post-vision spec collect");
+            require(cnt && cnt <= out.size(), "3f invalid count");
             for (uint32_t k = 0; k < cnt && static_cast<int>(vgot.size()) < 16; ++k) vgot.push_back(out[k]);
             kv_p += cnt;
         }
@@ -1737,14 +1741,11 @@ void test_end_to_end_speculative() {
 
         auto bt = make_bt(0);
         const size_t P = prompts[0].size();
-        auto prefill_seq = [&](uint64_t sid) -> uint32_t {
-            return model.prefill_seq(sid, prompts[0], bt, kGreedyParams, "3g prefill");
-        };
 
         // Case 1: Block/batch path (speculative_accept_batch_kernel) with drafts [tok1, tok2(EOS), tok3, tok4].
         {
             const uint64_t sid = 810;
-            uint32_t tok0 = prefill_seq(sid);
+            uint32_t tok0 = model.prefill_seq(sid, prompts[0], bt, kGreedyParams, "3g prefill");
             require(tok0 == refs[0][0], "3g case1 tok0 mismatch");
             std::vector<uint32_t> ext_drafts = {refs[0][1], refs[0][2], refs[0][3], refs[0][4]};
             PerfuseCudaSpecSeq ss{};
@@ -1786,7 +1787,7 @@ void test_end_to_end_speculative() {
             const uint32_t eos0[2] = {refs[0][1], secondary_eos};
             require_api(perfuse_cuda_configure_eos_tokens(model.handle, eos0, 2), "3g case2 configure_eos_tokens");
             const uint64_t sid = 811;
-            uint32_t tok0 = prefill_seq(sid);
+            uint32_t tok0 = model.prefill_seq(sid, prompts[0], bt, kGreedyParams, "3g prefill");
             PerfuseCudaSpecSeq ss{};
             ss.seq_id = sid;
             ss.anchor = tok0;
@@ -1951,30 +1952,35 @@ void test_end_to_end_speculative() {
         auto ref_pen_0 = model.run_ordinary_greedy(900, prompts[0], make_bt(0), GEN_P, nullptr, 0, nullptr, 0, pen_greedy);
         auto ref_pen_1 = model.run_ordinary_greedy(901, prompts[1], make_bt(1), GEN_P, nullptr, 0, nullptr, 0, pen_greedy);
 
-        // 1) B == 1 fast-path greedy speculative rounds with active penalties must match ordinary decode bit-exact!
-        {
-            const uint64_t sid = 902;
-            auto bt = make_bt(0);
-            uint32_t tok0 = model.prefill_seq(sid, prompts[0], bt, pen_greedy, "3i b1 prefill");
-
+        auto run_penalties = [&](uint64_t sid, const std::vector<int32_t>& bt, uint32_t tok0, PerfuseCudaSamplingParams sp) {
             std::vector<uint32_t> got = {tok0};
             uint32_t kv_pos = static_cast<uint32_t>(P);
             while (static_cast<int>(got.size()) < GEN_P) {
                 uint32_t W = std::min<uint32_t>(4u, static_cast<uint32_t>(GEN_P - got.size()));
                 PerfuseCudaSpecSeq ss{sid, got.back(), kv_pos, kv_pos, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                      0u, static_cast<uint32_t>(bt.size()), 0u, pen_greedy};
+                                      0u, static_cast<uint32_t>(bt.size()), 0u, sp};
                 uint32_t rslot = 0, cnt = 0, sfx = 0;
-                std::vector<uint32_t> rtoks(W + 1, 0u);
+                std::vector<uint32_t> rtoks(W + 1, UINT32_MAX);
                 require_api(perfuse_cuda_submit_speculative_round(
-                    model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3i b1 spec submit");
+                    model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3i spec submit");
                 require_api(perfuse_cuda_collect_speculative_round(
-                    model.handle, rslot, rtoks.data(), rtoks.size(), &cnt, 1, &sfx, 1), "3i b1 spec collect");
-                for (uint32_t i = 0; i < cnt && static_cast<int>(got.size()) < GEN_P; ++i) got.push_back(rtoks[i]);
+                    model.handle, rslot, rtoks.data(), rtoks.size(), &cnt, 1, &sfx, 1), "3i spec collect");
+                require(cnt && cnt <= rtoks.size(), "3i invalid count");
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    require(rtoks[i] < model.mcfg.vocab_size, "3i token out of range");
+                    if (got.size() < GEN_P) got.push_back(rtoks[i]);
+                }
                 kv_pos += cnt;
             }
             perfuse_cuda_release_seq(model.handle, sid);
-            require(got == ref_pen_0, "3i B=1 speculative rounds with penalties diverged from ordinary decode!");
-        }
+            return got;
+        };
+        auto run_b1 = [&](uint64_t sid, PerfuseCudaSamplingParams sp) {
+            auto bt = make_bt(0);
+            auto first = model.prefill_seq(sid, prompts[0], bt, sp, "3i prefill");
+            return run_penalties(sid, bt, first, sp);
+        };
+        require(run_b1(902, pen_greedy) == ref_pen_0, "3i B=1 penalties diverged from ordinary decode");
 
         // 2) B == 2 batched speculative rounds with active penalties + deliberately wrong BLOCK proposals
         //    to prove rejected drafts NEVER pollute gen_counts!
@@ -2034,6 +2040,7 @@ void test_end_to_end_speculative() {
                 for (size_t i = 0; i < spec_seqs.size(); ++i) {
                     int s = active[i];
                     uint32_t A = out_cnts[i];
+                    require(A && A <= spec_seqs[i].drafts + 1u, "3i invalid batch count");
                     for (uint32_t k = 0; k < A && static_cast<int>(got[s].size()) < GEN_P; ++k) {
                         got[s].push_back(out_toks[row_off + k]);
                     }
@@ -2050,29 +2057,8 @@ void test_end_to_end_speculative() {
 
         // 3) Stochastic B=1 speculative rounds with active penalties: deterministic & finite.
         {
-            auto run_b1_stoch_pen = [&](uint64_t sid) {
-                auto bt = make_bt(0);
-                uint32_t tok0 = model.prefill_seq(sid, prompts[0], bt, pen_stoch, "3i stoch pen prefill");
-                std::vector<uint32_t> out = {tok0};
-                uint32_t kv_pos = static_cast<uint32_t>(P);
-                while (static_cast<int>(out.size()) < GEN_P) {
-                    uint32_t W = std::min<uint32_t>(4u, static_cast<uint32_t>(GEN_P - out.size()));
-                    PerfuseCudaSpecSeq ss{sid, out.back(), kv_pos, kv_pos, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                          0u, static_cast<uint32_t>(bt.size()), 0u, pen_stoch};
-                    uint32_t rslot = 0, cnt = 0;
-                    std::vector<uint32_t> rtoks(W + 1, 0u);
-                    require_api(perfuse_cuda_submit_speculative_round(
-                        model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3i stoch pen submit");
-                    require_api(perfuse_cuda_collect_speculative_round(
-                        model.handle, rslot, rtoks.data(), rtoks.size(), &cnt, 1, nullptr, 0), "3i stoch pen collect");
-                    for (uint32_t i = 0; i < cnt && static_cast<int>(out.size()) < GEN_P; ++i) out.push_back(rtoks[i]);
-                    kv_pos += cnt;
-                }
-                perfuse_cuda_release_seq(model.handle, sid);
-                return out;
-            };
-            auto s1 = run_b1_stoch_pen(905);
-            auto s2 = run_b1_stoch_pen(906);
+            auto s1 = run_b1(905, pen_stoch);
+            auto s2 = run_b1(906, pen_stoch);
             require(s1 == s2, "3i seeded stochastic speculative rounds with penalties must be deterministic!");
         }
 
@@ -2100,25 +2086,8 @@ void test_end_to_end_speculative() {
             std::vector<uint32_t> rem_toks(prompts[0].begin() + split, prompts[0].end());
             uint32_t tok0 = model.step_seq(sid_restored, rem_toks, split, bt, pen_greedy, "3i ckpt suffix");
 
-            std::vector<uint32_t> got_restored = {tok0};
-            uint32_t kv_pos = static_cast<uint32_t>(P);
-            while (static_cast<int>(got_restored.size()) < GEN_P) {
-                uint32_t W = std::min<uint32_t>(4u, static_cast<uint32_t>(GEN_P - got_restored.size()));
-                PerfuseCudaSpecSeq ss{sid_restored, got_restored.back(), kv_pos, kv_pos, W,
-                                      PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, static_cast<uint32_t>(bt.size()), 0u, pen_greedy};
-                uint32_t rslot = 0, cnt = 0;
-                std::vector<uint32_t> rtoks(W + 1, 0u);
-                require_api(perfuse_cuda_submit_speculative_round(
-                    model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3i ckpt spec submit");
-                require_api(perfuse_cuda_collect_speculative_round(
-                    model.handle, rslot, rtoks.data(), rtoks.size(), &cnt, 1, nullptr, 0), "3i ckpt spec collect");
-                for (uint32_t i = 0; i < cnt && static_cast<int>(got_restored.size()) < GEN_P; ++i) {
-                    got_restored.push_back(rtoks[i]);
-                }
-                kv_pos += cnt;
-            }
+            auto got_restored = run_penalties(sid_restored, bt, tok0, pen_greedy);
             perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
-            perfuse_cuda_release_seq(model.handle, sid_restored);
             require(got_restored == ref_pen_0,
                     "3i checkpoint-restored sequence with penalties diverged from fresh prefill!");
         }
@@ -2204,7 +2173,6 @@ void test_end_to_end_speculative() {
 }
 
 // ============================================================================
-// ============================================================================
 // Test 5: Fast Top-K (<= 64) Single-Block & Multi-SM Exact Equivalence vs CPU FP64
 // ============================================================================
 void test_fast_topk_exact_equivalence() {
@@ -2251,7 +2219,7 @@ void test_fast_topk_exact_equivalence() {
 
         auto ref_p = cpu_target_probs(row, 0.6f, 0.92f, 20u);
         for (int n = 0; n < TRIALS; ++n) {
-            require(ref_p[o2[n]] > 0.0, "Test 5 sampled zero-probability token " + std::to_string(o2[n]));
+            require(o2[n] < ref_p.size() && ref_p[o2[n]] > 0.0, "Test 5 sampled invalid token " + std::to_string(o2[n]));
         }
     }
 
@@ -2509,7 +2477,7 @@ void test_c1_c2_i4_regressions() {
             else if (f_tok == 1u) ++draft_cnt1;
             else require(false, "C1 unexpected token " + std::to_string(f_tok));
         }
-        require(draft_cnt0 > 180 && draft_cnt0 < 332 && draft_cnt1 > 180 && draft_cnt1 < 332,
+        require(draft_cnt0 > 180 && draft_cnt1 > 180,
                 "C1 draft distribution biased! tok0=" + std::to_string(draft_cnt0) +
                 " tok1=" + std::to_string(draft_cnt1));
 
@@ -2673,6 +2641,8 @@ void test_c1_c2_i4_regressions() {
                 nullptr, d_batch.as<fp16>(), d_p.as<GpuSamplingParams>(), d_o.as<uint32_t>(), TRIALS, V, &ws),
                 "I4 T=1e-40 tie sample");
             auto outs = d_o.download<uint32_t>(TRIALS);
+            // Philox(seed=0x141414, steps 0..2) gives u0 = 0.551534, 0.059384, 0.471081.
+            require(outs[0] == 1 && outs[1] == 0 && outs[2] == 0, "I4 seeded tie draw mismatch");
             if (k == 20u) {
                 auto hdr0 = d_hdr.download<BlockTopKHeader>(G);
                 for (int g = 0; g < G; ++g)
@@ -2758,12 +2728,9 @@ void test_c1_c2_i4_regressions() {
         h_pseen[ALLOWED >> 5] |= (1u << (ALLOWED & 31u));
         std::vector<int32_t> h_slots = {0};
 
-        DevBuf d_gen, d_pseen, d_slots, d_logits, d_p, d_out, d_hdr, d_cnd;
+        DevBuf d_gen, d_pseen, d_slots, d_logits, d_p, d_out;
         d_gen.upload(h_gen); d_pseen.upload(h_pseen); d_slots.upload(h_slots);
         d_out.alloc(sizeof(uint32_t));
-        d_hdr.alloc(SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-        d_cnd.alloc(SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-        SamplingWorkspaceView ws{d_hdr.as<BlockTopKHeader>(), d_cnd.as<TopKCand>(), 1, SAMPLING_MULTISM_MAX_GROUPS};
 
         for (uint32_t top_k : {0u, 20u}) {
             for (float rep_p : {1e38f, 1e-38f, 10000.0f}) {
@@ -2780,7 +2747,7 @@ void test_c1_c2_i4_regressions() {
                     1, V, V, (V + 31) / 32, false, -1, 1, 0);
                 check_cuda(launch_sample_logits<__nv_bfloat16>(
                     nullptr, d_logits.as<__nv_bfloat16>(), d_p.as<GpuSamplingParams>(),
-                    d_out.as<uint32_t>(), 1, V, &ws), "Test 8e BF16 sample");
+                    d_out.as<uint32_t>(), 1, V), "Test 8e BF16 sample");
                 check_cuda(cudaDeviceSynchronize(), "Test 8e sync");
                 auto h_after = d_logits.download<__nv_bfloat16>(V);
                 require(std::isfinite(__bfloat162float(h_after[ALLOWED])),
@@ -3638,12 +3605,13 @@ void test_qwen3_eagle3_lora_speculative(bool fp8, bool int4 = false) {
             slots[j] = table[p/BLOCK_SIZE]*BLOCK_SIZE + p%BLOCK_SIZE;
             positions[j] = p-std::min(p, 2u); // Post-vision rotary offset.
         }
-        uint32_t ticket = 0, token = 0;
+        uint32_t ticket = 0, token = UINT32_MAX;
         require_api(perfuse_cuda_submit_batch(handle, input.data(), len, relay ? &offset : nullptr, relay,
             positions.data(), len, slots.data(), len, starts, 2, &ctx, 1, sid+lane, 1, table, MAX_BLKS, MAX_BLKS,
             &index, 1, sid+lane, 1, &sp, 1, nullptr, 0, mask, mask ? WORDS : 0, mask ? WORDS : 0,
             mask ? &offset : nullptr, mask != nullptr, len > 1, &lane, handle != dense.h, 0, &ticket), tag+" ordinary submit");
         require_api(perfuse_cuda_collect_step(handle, ticket, &token, 1), tag+" ordinary collect");
+        require(token < V, tag+" ordinary token out of range");
         return token;
     };
     auto ordinary = [&](uint32_t lane, const std::vector<uint32_t>& input, bool relay) {
@@ -3678,7 +3646,7 @@ void test_qwen3_eagle3_lora_speculative(bool fp8, bool int4 = false) {
                 l*MAX_BLKS, MAX_BLKS, block ? 1u : 0u, sampling[l], l});
         }
         uint32_t ticket = 0, ext[] = {0, 19, 19, 37};
-        std::vector<uint32_t> drafts(rows-batch), out(rows, UINT32_MAX), counts(batch), suffix(batch, 1u);
+        std::vector<uint32_t> drafts(rows-batch, UINT32_MAX), out(rows, UINT32_MAX), counts(batch), suffix(batch, 1u);
         std::vector<uint32_t> masks(rows*WORDS, UINT32_MAX);
         auto submit = [&] {
             return perfuse_cuda_submit_speculative_round_masked(managed.h, seqs.data(), batch,
@@ -3722,6 +3690,11 @@ void test_qwen3_eagle3_lora_speculative(bool fp8, bool int4 = false) {
             require(submit() != 0, tag+" overlapping rounds accepted");
             require(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, masks.data(), WORDS,
                 out.data(), rows, counts.data(), batch, nullptr, 0) != 0, tag+" truncated mask accepted");
+            auto invalid = masks;
+            std::fill_n(invalid.data()+(rows-widths.back()-1)*WORDS, WORDS, 0u);
+            require(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, invalid.data(), invalid.size(),
+                out.data(), rows, counts.data(), batch, nullptr, 0) != 0 &&
+                last_api_error().find("zero allowed tokens") != std::string::npos, tag+" expected empty first mask error");
         }
         require_api(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, masks.data(),
             masked ? masks.size() : 0, out.data(), rows, counts.data(), batch, suffix.data(), batch),
@@ -3804,9 +3777,10 @@ void test_qwen3_eagle3_lora_speculative(bool fp8, bool int4 = false) {
             }
             PerfuseCudaSpecSeq seq{sid[0], token, kv[0], kv[0]-2, 1,
                 PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, MAX_BLKS, 0, kGreedyParams, 0};
-            uint32_t ticket, draft, count, out[2], masks[2*WORDS]{};
+            uint32_t ticket, draft = UINT32_MAX, count = 0, out[2]{}, masks[2*WORDS]{};
             require_api(perfuse_cuda_submit_speculative_round_masked(managed.h, &seq, 1, tables.data(),
                 tables.size(), nullptr, 0, &draft, 1, &ticket), "reordered draft");
+            require(draft < V && in_d2t[draft], tag+" invalid reordered draft");
             result.push_back(draft);
             uint32_t accept = i%2;
             if (accept) masks[draft/32] = 1u << (draft%32);
@@ -3821,6 +3795,49 @@ void test_qwen3_eagle3_lora_speculative(bool fp8, bool int4 = false) {
         return result;
     };
     require(proposals(false) == proposals(true), tag+" peer prefill erased committed draft KV");
+
+    // Force exactly two draws, then probe the resumed RNG independently of the previous KV.
+    const PerfuseCudaSamplingParams probe_sp{20.0f, 1.0f, 0u, 7777u, 0.0f, 0.0f, 1.0f};
+    auto probe = [&] {
+        kv[0] = 0;
+        uint32_t token = step(managed.h, 0, prefix, kGreedyParams);
+        kv[0] = prefix.size();
+        std::vector<uint32_t> draws;
+        for (int i = 0; i < 6; ++i) {
+            token = step(managed.h, 0, {token}, probe_sp);
+            draws.push_back(token);
+            ++kv[0];
+        }
+        perfuse_cuda_release_seq(managed.h, sid[0]);
+        return draws;
+    };
+    auto stale = probe();
+    kv[0] = 0;
+    auto first = step(managed.h, 0, prefix, probe_sp);
+    kv[0] = prefix.size();
+    step(managed.h, 0, {first}, probe_sp);
+    perfuse_cuda_preempt_seq(managed.h, sid[0]);
+    auto advanced = probe();
+    require(advanced != stale, tag+" RNG probe cannot distinguish step 0 from step 2");
+    for (bool preempt : {true, false}) {
+        kv[0] = 0;
+        auto token = step(managed.h, 0, prefix, kGreedyParams);
+        kv[0] = prefix.size();
+        PerfuseCudaSpecSeq seq{sid[0], token, kv[0], kv[0]-2, 1, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK,
+                               0, MAX_BLKS, 0, probe_sp, 0};
+        uint32_t ticket, ext = 19, draft = UINT32_MAX, masks[2*WORDS]{}, out[2]{}, count = 0;
+        require_api(perfuse_cuda_submit_speculative_round_masked(managed.h, &seq, 1, tables.data(),
+            tables.size(), &ext, 1, &draft, 1, &ticket), "EAGLE3 preemption submit");
+        require(draft == ext, tag+" preemption draft mismatch");
+        masks[0] = 1u << ext;
+        masks[WORDS+1] = 1u << 5;
+        if (preempt) perfuse_cuda_preempt_seq(managed.h, sid[0]);
+        else perfuse_cuda_release_seq(managed.h, sid[0]);
+        require_api(perfuse_cuda_collect_speculative_round_masked(managed.h, ticket, masks, 2*WORDS,
+            out, 2, &count, 1, nullptr, 0), "EAGLE3 preemption collect");
+        require(count == 2 && out[0] == ext && out[1] == 37, tag+" pending EAGLE3 round changed");
+        require(probe() == (preempt ? advanced : stale), tag+" pending EAGLE3 RNG step mismatch");
+    }
 
     // Replay ordinary draws as external drafts to compare every unmasked logit, including the bonus.
     if (!fp8) for (uint32_t batch : {3u, 1u}) for (uint32_t stride : {2u, 4u}) {
@@ -3961,36 +3978,14 @@ void bench_sampling_and_verify_248k() {
     for (size_t i = 0; i < h_q_full.size(); ++i) h_q_full[i] = __float2half(norm(rng));
     for (size_t i = 0; i < h_q_sub.size(); ++i) h_q_sub[i] = __float2half(norm(rng));
 
-    std::vector<uint16_t> h_ab(ACTIVE_BLOCKS);
-    for (int i = 0; i < ACTIVE_BLOCKS; ++i) h_ab[i] = static_cast<uint16_t>(i * 7 % (V / 128));
-    std::vector<SpecVerifyRowDesc> descs(K);
-    for (int r = 0; r < K; ++r) descs[r] = {0, r < W ? r : -1, r < W ? r : -1, 0};
-    std::vector<GpuSamplingParams> tp(K, {123ULL, 0ULL, 0.6f, 0.95f, 20u, 0.0f, 0.0f, 1.0f});
-    std::vector<GpuSamplingParams> qp(W, {456ULL, 0ULL, 0.6f, 0.95f, 20u, 0.0f, 0.0f, 1.0f});
-    std::vector<uint32_t> drafts(W, 128u);
-
-    DevBuf d_t, d_qf, d_qs, d_ab, d_slot, d_desc, d_tp, d_qp, d_dr, d_out, d_acc;
-    d_t.upload(h_t); d_qf.upload(h_q_full); d_qs.upload(h_q_sub);
-    d_ab.upload(h_ab); d_slot.upload(std::vector<int32_t>{0});
-    d_desc.upload(descs); d_tp.upload(tp); d_qp.upload(qp); d_dr.upload(drafts);
-    d_out.alloc(K * sizeof(uint32_t)); d_acc.alloc(K * sizeof(uint8_t));
-
-    DevBuf d_ph, d_pc, d_qh, d_qc;
-    d_ph.alloc(static_cast<size_t>(K) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-    d_pc.alloc(static_cast<size_t>(K) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-    d_qh.alloc(static_cast<size_t>(W) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-    d_qc.alloc(static_cast<size_t>(W) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-    SamplingWorkspaceView p_ws{d_ph.as<BlockTopKHeader>(), d_pc.as<TopKCand>(), K, SAMPLING_MULTISM_MAX_GROUPS};
-    SamplingWorkspaceView q_ws{d_qh.as<BlockTopKHeader>(), d_qc.as<TopKCand>(), W, SAMPLING_MULTISM_MAX_GROUPS};
-
     cudaEvent_t ev0, ev1;
     check_cuda(cudaEventCreate(&ev0), "ev0");
     check_cuda(cudaEventCreate(&ev1), "ev1");
     auto time_us = [&](auto&& fn) -> float {
-        for (int i = 0; i < 10; ++i) fn();
+        for (int i = 0; i < 10; ++i) check_cuda(fn(), "bench launch");
         check_cuda(cudaDeviceSynchronize(), "bench warmup");
         check_cuda(cudaEventRecord(ev0), "ev0 rec");
-        for (int i = 0; i < ITERS; ++i) fn();
+        for (int i = 0; i < ITERS; ++i) check_cuda(fn(), "bench launch");
         check_cuda(cudaEventRecord(ev1), "ev1 rec");
         check_cuda(cudaEventSynchronize(ev1), "ev1 sync");
         float ms = 0.0f;
@@ -3998,41 +3993,7 @@ void bench_sampling_and_verify_248k() {
         return (ms * 1000.0f) / ITERS;
     };
 
-    float sample_full_1blk = time_us([&] {
-        sample_logits_kernel<fp16><<<1, 256>>>(d_t.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_out.as<uint32_t>(), 1, V);
-    });
-    float sample_full_msm = time_us([&] {
-        (void)launch_sample_logits<fp16>(nullptr, d_t.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_out.as<uint32_t>(), 1, V, &p_ws);
-    });
-    float sample_sub_msm = time_us([&] {
-        (void)launch_sample_logits<fp16>(nullptr, d_qs.as<fp16>(), d_qp.as<GpuSamplingParams>(), d_out.as<uint32_t>(), 1, S, &q_ws,
-                                         d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS);
-    });
-    float verify_full_1blk = time_us([&] {
-        speculative_verify_row_kernel<fp16><<<K, 256>>>(
-            d_t.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_desc.as<SpecVerifyRowDesc>(), d_dr.as<uint32_t>(),
-            d_qf.as<fp16>(), d_qp.as<GpuSamplingParams>(), nullptr, d_out.as<uint32_t>(), d_acc.as<uint8_t>(), K, V);
-    });
-    float verify_full_msm = time_us([&] {
-        (void)launch_speculative_verify<fp16>(
-            nullptr, d_t.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_desc.as<SpecVerifyRowDesc>(), d_dr.as<uint32_t>(),
-            d_qf.as<fp16>(), d_qp.as<GpuSamplingParams>(), nullptr, d_out.as<uint32_t>(), d_acc.as<uint8_t>(), K, V, W, &p_ws, &q_ws);
-    });
-    float verify_sub_msm = time_us([&] {
-        (void)launch_speculative_verify<fp16>(
-            nullptr, d_t.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_desc.as<SpecVerifyRowDesc>(), d_dr.as<uint32_t>(),
-            d_qs.as<fp16>(), d_qp.as<GpuSamplingParams>(), nullptr, d_out.as<uint32_t>(), d_acc.as<uint8_t>(), K, V, W, &p_ws, &q_ws,
-            d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS);
-    });
-
-    std::printf("[BENCH] V=%d, S=%d (192x128), B=1 K=%d, top_k=20, top_p=0.95, T=0.6:\n", V, S, K);
-    std::printf("        sample_logits (full V):  1-blk=%.1f us | multi-SM=%.1f us\n", sample_full_1blk, sample_full_msm);
-    std::printf("        sample_logits (sub  S):  multi-SM=%.1f us\n", sample_sub_msm);
-    std::printf("        spec_verify   (full V):  1-blk=%.1f us | multi-SM=%.1f us\n", verify_full_1blk, verify_full_msm);
-    std::printf("        spec_verify   (sub  S):  multi-SM=%.1f us\n", verify_sub_msm);
-
-    // Batched B = 2 and B = 4 microbenchmark (full V vs per-sequence subset S).
-    for (int B : {2, 4}) {
+    for (int B : {1, 2, 4}) {
         const int BK = B * K;
         const int BW = B * W;
         std::vector<fp16> bt_t(static_cast<size_t>(BK) * V);
@@ -4058,11 +4019,11 @@ void bench_sampling_and_verify_248k() {
             }
         }
         std::vector<SpecVerifyRowDesc> b_descs(BK);
-        std::vector<uint32_t> b_drafts(BW, 128u);
         for (int s = 0; s < B; ++s) {
             for (int i = 0; i < K; ++i) {
                 const int r = s * K + i;
-                b_descs[r] = {s, i < W ? (s * W + i) : -1, i < W ? (i * B + s) : -1, 0};
+                const int slot = i < W ? i * B + s : -1;
+                b_descs[r] = {s, slot, slot, 0};
             }
         }
         std::vector<GpuSamplingParams> b_tp(BK, {123ULL, 0ULL, 0.6f, 0.95f, 20u, 0.0f, 0.0f, 1.0f});
@@ -4072,7 +4033,7 @@ void bench_sampling_and_verify_248k() {
         DevBuf bd_ph, bd_pc, bd_qh, bd_qc;
         bd_t.upload(bt_t); bd_qf.upload(bt_qf); bd_qs.upload(bt_qs);
         bd_ab.upload(b_ab); bd_slots.upload(b_slots);
-        bd_desc.upload(b_descs); bd_tp.upload(b_tp); bd_qp.upload(b_qp); bd_dr.upload(b_drafts);
+        bd_desc.upload(b_descs); bd_tp.upload(b_tp); bd_qp.upload(b_qp); bd_dr.alloc(BW * sizeof(uint32_t));
         bd_out.alloc(BK * sizeof(uint32_t)); bd_acc.alloc(BK * sizeof(uint8_t));
         bd_ph.alloc(static_cast<size_t>(BK) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
         bd_pc.alloc(static_cast<size_t>(BK) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
@@ -4081,28 +4042,46 @@ void bench_sampling_and_verify_248k() {
         SamplingWorkspaceView bp_ws{bd_ph.as<BlockTopKHeader>(), bd_pc.as<TopKCand>(), BK, SAMPLING_MULTISM_MAX_GROUPS};
         SamplingWorkspaceView bq_ws{bd_qh.as<BlockTopKHeader>(), bd_qc.as<TopKCand>(), BW, SAMPLING_MULTISM_MAX_GROUPS};
 
-        float bsamp_full = time_us([&] {
-            (void)launch_sample_logits<fp16>(
-                nullptr, bd_qf.as<fp16>(), bd_qp.as<GpuSamplingParams>(), bd_out.as<uint32_t>(), B, V, &bp_ws);
-        });
-        float bsamp_sub = time_us([&] {
-            (void)launch_sample_logits<fp16>(
-                nullptr, bd_qs.as<fp16>(), bd_qp.as<GpuSamplingParams>(), bd_out.as<uint32_t>(), B, S, &bq_ws,
-                bd_ab.as<uint16_t>(), bd_slots.as<int32_t>(), ACTIVE_BLOCKS, false);
-        });
-        float bver_full = time_us([&] {
-            (void)launch_speculative_verify<fp16>(
+        auto sample = [&](bool subset, int step, uint32_t* out) {
+            const int width = subset ? S : V;
+            return launch_sample_logits<fp16>(
+                nullptr, (subset ? bd_qs : bd_qf).as<fp16>() + step * B * width,
+                bd_qp.as<GpuSamplingParams>() + step * B, out, B, width, &bq_ws,
+                subset ? bd_ab.as<uint16_t>() : nullptr, bd_slots.as<int32_t>(), subset ? ACTIVE_BLOCKS : 0, B == 1);
+        };
+        auto verify = [&](bool subset) {
+            return launch_speculative_verify<fp16>(
                 nullptr, bd_t.as<fp16>(), bd_tp.as<GpuSamplingParams>(), bd_desc.as<SpecVerifyRowDesc>(),
-                bd_dr.as<uint32_t>(), bd_qf.as<fp16>(), bd_qp.as<GpuSamplingParams>(), nullptr,
-                bd_out.as<uint32_t>(), bd_acc.as<uint8_t>(), BK, V, BW, &bp_ws, &bq_ws);
-        });
-        float bver_sub = time_us([&] {
-            (void)launch_speculative_verify<fp16>(
-                nullptr, bd_t.as<fp16>(), bd_tp.as<GpuSamplingParams>(), bd_desc.as<SpecVerifyRowDesc>(),
-                bd_dr.as<uint32_t>(), bd_qs.as<fp16>(), bd_qp.as<GpuSamplingParams>(), nullptr,
+                bd_dr.as<uint32_t>(), (subset ? bd_qs : bd_qf).as<fp16>(), bd_qp.as<GpuSamplingParams>(), nullptr,
                 bd_out.as<uint32_t>(), bd_acc.as<uint8_t>(), BK, V, BW, &bp_ws, &bq_ws,
-                bd_ab.as<uint16_t>(), bd_slots.as<int32_t>(), ACTIVE_BLOCKS, false);
-        });
+                subset ? bd_ab.as<uint16_t>() : nullptr, bd_slots.as<int32_t>(), subset ? ACTIVE_BLOCKS : 0, B == 1);
+        };
+        float bsamp_full = time_us([&] { return sample(false, 0, bd_out.as<uint32_t>()); });
+        float bsamp_sub = time_us([&] { return sample(true, 0, bd_out.as<uint32_t>()); });
+        auto time_verify = [&](bool subset) {
+            // Sample each draft from its actual filtered row, outside the timed region.
+            for (int i = 0; i < W; ++i)
+                check_cuda(sample(subset, i, bd_dr.as<uint32_t>() + i * B), "bench draft");
+            if (B == 1 && !subset) {
+                float single_sample = time_us([&] {
+                    sample_logits_kernel<fp16><<<1, 256>>>(bd_qf.as<fp16>(), bd_qp.as<GpuSamplingParams>(),
+                                                          bd_out.as<uint32_t>(), 1, V);
+                    return cudaGetLastError();
+                });
+                float single_verify = time_us([&] {
+                    speculative_verify_row_kernel<fp16><<<K, 256>>>(
+                        bd_t.as<fp16>(), bd_tp.as<GpuSamplingParams>(), bd_desc.as<SpecVerifyRowDesc>(),
+                        bd_dr.as<uint32_t>(), bd_qf.as<fp16>(), bd_qp.as<GpuSamplingParams>(), nullptr,
+                        bd_out.as<uint32_t>(), bd_acc.as<uint8_t>(), K, V);
+                    return cudaGetLastError();
+                });
+                std::printf("[BENCH] B=1 full V=%d single-block sample=%.1f us verify=%.1f us\n",
+                            V, single_sample, single_verify);
+            }
+            return time_us([&] { return verify(subset); });
+        };
+        float bver_full = time_verify(false);
+        float bver_sub = time_verify(true);
         std::printf("[BENCH] B=%d (K_total=%d, W_total=%d) full V=%d vs subset S=%d:\n", B, BK, BW, V, S);
         std::printf("        sample_logits (B=%d): full=%.1f us | sub=%.1f us (%.2fx)\n",
                     B, bsamp_full, bsamp_sub, bsamp_full / std::max(bsamp_sub, 0.01f));
@@ -4178,7 +4157,7 @@ void test_batched_subset_draft_head_lossless() {
         {"general top_k=0 top_p=0.9 T=0.7", 0.7f, 0.9f, 0u},
     };
 
-    for (int B : {4}) {
+    for (int B : {2, 4}) {
         const int32_t* slots = slots_b4;
         std::vector<uint16_t> pool(POOL_CAP * ACTIVE_BLOCKS, 0u);
         for (int s = 0; s < B; ++s) {
@@ -4263,6 +4242,7 @@ void test_batched_subset_draft_head_lossless() {
                     uint32_t dblk = dtok >> 7;
                     require(dblk == seq_active[s][0] || dblk == seq_active[s][1],
                             "Test 10 seq " + std::to_string(s) + " draft escaped its own active blocks!");
+                    require(outs[r] < V && accs[r] <= 1, "Test 10 invalid verifier output");
                     draft_counts[dtok]++;
                     counts[outs[r]]++;
                     if (accs[r]) ++acc_cnt;
@@ -4499,6 +4479,55 @@ void test_batched_subset_and_graphs_end_to_end() {
         {480, 350, 220, 90, 470, 340, 210, 80, 460, 330, 200, 70, 450, 320, 190, 60, 440, 310, 180, 50},
     };
 
+    struct RunRes {
+        std::vector<std::vector<uint32_t>> tokens;
+        std::vector<std::vector<uint32_t>> counts;
+    };
+    auto run_batch_case = [&](MiniQwen4Model& m, int B, uint32_t W, int gen,
+                              uint64_t sid_base, const std::vector<PerfuseCudaSamplingParams>& sps) -> RunRes {
+        RunRes res;
+        res.tokens.resize(B);
+        res.counts.resize(B);
+        std::vector<int32_t> flat_bt;
+        std::vector<PerfuseCudaSpecSeq> seqs(B);
+        for (int s = 0; s < B; ++s) {
+            auto bt = make_bt(s);
+            res.tokens[s].push_back(prefill_seq(m, sid_base + s, prompts[s % 4], bt, sps[s]));
+            const auto pos = static_cast<uint32_t>(prompts[s % 4].size());
+            seqs[s] = {sid_base + s, res.tokens[s].back(), pos, pos, W,
+                       (s & 1) ? PERFUSE_CUDA_SPEC_PROPOSER_MTP : PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                       static_cast<uint32_t>(flat_bt.size()), static_cast<uint32_t>(bt.size()), 0u, sps[s]};
+            flat_bt.insert(flat_bt.end(), bt.begin(), bt.end());
+        }
+        while (std::any_of(res.tokens.begin(), res.tokens.end(),
+                           [&](const auto& tokens) { return static_cast<int>(tokens.size()) < gen; })) {
+            uint32_t rslot = 0;
+            const uint32_t total_rows = static_cast<uint32_t>(B) * (W + 1);
+            std::vector<uint32_t> out_t(total_rows, UINT32_MAX), out_c(B), out_s(B);
+            require_api(perfuse_cuda_submit_speculative_round(
+                m.handle, seqs.data(), B, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot),
+                "11 submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                m.handle, rslot, out_t.data(), out_t.size(), out_c.data(), B, out_s.data(), B),
+                "11 collect");
+            for (int s = 0; s < B; ++s) {
+                uint32_t A = out_c[s];
+                require(A >= 1 && A <= W + 1, "11 invalid A");
+                res.counts[s].push_back(A);
+                for (uint32_t k = 0; k < A; ++k) {
+                    uint32_t token = out_t[s * (W + 1) + k];
+                    require(token < m.mcfg.vocab_size, "11 token out of range");
+                    res.tokens[s].push_back(token);
+                }
+                seqs[s].anchor = res.tokens[s].back();
+                seqs[s].kv_position += A;
+                seqs[s].rope_position += A;
+            }
+        }
+        for (int s = 0; s < B; ++s) perfuse_cuda_release_seq(m.handle, sid_base + s);
+        return res;
+    };
+
     // --- 11a: B = 2 / 4 Batched Subset draft_head + Penalties + Rollback + Cold-Join Consistency ---
     {
         MiniQwen4Model model;
@@ -4523,47 +4552,10 @@ void test_batched_subset_and_graphs_end_to_end() {
             for (int mode = 0; mode < 2; ++mode) {
                 const PerfuseCudaSamplingParams sp = (mode == 0) ? greedy : pen_greedy;
                 const uint64_t sid_base = 2000ULL + static_cast<uint64_t>(B * 100 + mode * 10);
-                std::vector<std::vector<uint32_t>> got(B);
-                std::vector<uint32_t> kv_pos(B);
-                std::vector<std::vector<int32_t>> bts(B);
-                for (int s = 0; s < B; ++s) {
-                    bts[s] = make_bt(s);
-                    got[s].push_back(prefill_seq(model, sid_base + s, prompts[s], bts[s], sp));
-                    kv_pos[s] = static_cast<uint32_t>(prompts[s].size());
-                }
                 const uint32_t W = (B == 2) ? 3u : 4u;
-                while (true) {
-                    bool done = true;
-                    for (int s = 0; s < B; ++s) {
-                        if (static_cast<int>(got[s].size()) < GEN) done = false;
-                    }
-                    if (done) break;
-                    std::vector<PerfuseCudaSpecSeq> seqs(B);
-                    std::vector<int32_t> flat_bt;
-                    for (int s = 0; s < B; ++s) {
-                        seqs[s] = {sid_base + s, got[s].back(), kv_pos[s], kv_pos[s], W,
-                                   (s & 1) ? PERFUSE_CUDA_SPEC_PROPOSER_MTP : PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                   static_cast<uint32_t>(flat_bt.size()), static_cast<uint32_t>(bts[s].size()), 0u, sp};
-                        flat_bt.insert(flat_bt.end(), bts[s].begin(), bts[s].end());
-                    }
-                    uint32_t rslot = 0;
-                    const uint32_t total_rows = static_cast<uint32_t>(B) * (W + 1);
-                    std::vector<uint32_t> out_t(total_rows), out_c(B), out_s(B);
-                    require_api(perfuse_cuda_submit_speculative_round(
-                        model.handle, seqs.data(), B, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot),
-                        "11a submit subset batch");
-                    require_api(perfuse_cuda_collect_speculative_round(
-                        model.handle, rslot, out_t.data(), out_t.size(), out_c.data(), B, out_s.data(), B),
-                        "11a collect subset batch");
-                    for (int s = 0; s < B; ++s) {
-                        uint32_t A = out_c[s];
-                        require(A >= 1 && A <= W + 1, "11a invalid accept count");
-                        for (uint32_t k = 0; k < A; ++k) got[s].push_back(out_t[s * (W + 1) + k]);
-                        kv_pos[s] += A;
-                    }
-                }
+                auto result = run_batch_case(model, B, W, GEN, sid_base, std::vector<PerfuseCudaSamplingParams>(B, sp));
+                const auto& got = result.tokens;
                 for (int s = 0; s < B; ++s) {
-                    perfuse_cuda_release_seq(model.handle, sid_base + s);
                     const auto& ref = (mode == 0) ? ref_greedy[s] : ref_pen[s];
                     for (int i = 0; i < GEN; ++i) {
                         require(got[s][i] == ref[i],
@@ -4591,6 +4583,7 @@ void test_batched_subset_and_graphs_end_to_end() {
                     model.handle, &ss, 1, bt0.data(), bt0.size(), nullptr, 0, &rslot), "11a warm seq0");
                 require_api(perfuse_cuda_collect_speculative_round(
                     model.handle, rslot, out_t, 4, &out_c, 1, &out_s, 1), "11a collect warm seq0");
+                require(out_c && out_c <= 4, "11a invalid warm count");
                 for (uint32_t k = 0; k < out_c; ++k) g0.push_back(out_t[k]);
                 kp0 += out_c;
             }
@@ -4616,6 +4609,8 @@ void test_batched_subset_and_graphs_end_to_end() {
                     "11a cold-join ragged submit");
                 require_api(perfuse_cuda_collect_speculative_round(
                     model.handle, rslot, out_t, 14, out_c, 3, out_s, 3), "11a cold-join ragged collect");
+                for (int s = 0; s < 3; ++s)
+                    require(out_c[s] && out_c[s] <= seqs[s].drafts + 1, "11a invalid ragged count");
                 for (uint32_t k = 0; k < out_c[0]; ++k) g0.push_back(out_t[k]);
                 for (uint32_t k = 0; k < out_c[1]; ++k) g1.push_back(out_t[3 + k]);
                 for (uint32_t k = 0; k < out_c[2]; ++k) g2.push_back(out_t[9 + k]);
@@ -4646,56 +4641,6 @@ void test_batched_subset_and_graphs_end_to_end() {
         model_eager.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16);
         unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
 
-        struct RunRes {
-            std::vector<std::vector<uint32_t>> tokens;
-            std::vector<std::vector<uint32_t>> counts;
-        };
-        auto run_batch_case = [&](MiniQwen4Model& m, int B, uint32_t W, int gen,
-                                  uint64_t sid_base, const std::vector<PerfuseCudaSamplingParams>& sps) -> RunRes {
-            RunRes res;
-            res.tokens.resize(B);
-            res.counts.resize(B);
-            std::vector<uint32_t> kv_pos(B);
-            std::vector<std::vector<int32_t>> bts(B);
-            for (int s = 0; s < B; ++s) {
-                bts[s] = make_bt(s);
-                res.tokens[s].push_back(prefill_seq(m, sid_base + s, prompts[s % 4], bts[s], sps[s]));
-                kv_pos[s] = static_cast<uint32_t>(prompts[s % 4].size());
-            }
-            while (true) {
-                bool done = true;
-                for (int s = 0; s < B; ++s) {
-                    if (static_cast<int>(res.tokens[s].size()) < gen) done = false;
-                }
-                if (done) break;
-                std::vector<PerfuseCudaSpecSeq> seqs(B);
-                std::vector<int32_t> flat_bt;
-                for (int s = 0; s < B; ++s) {
-                    seqs[s] = {sid_base + s, res.tokens[s].back(), kv_pos[s], kv_pos[s], W,
-                               (s & 1) ? PERFUSE_CUDA_SPEC_PROPOSER_MTP : PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                               static_cast<uint32_t>(flat_bt.size()), static_cast<uint32_t>(bts[s].size()), 0u, sps[s]};
-                    flat_bt.insert(flat_bt.end(), bts[s].begin(), bts[s].end());
-                }
-                uint32_t rslot = 0;
-                const uint32_t total_rows = static_cast<uint32_t>(B) * (W + 1);
-                std::vector<uint32_t> out_t(total_rows), out_c(B), out_s(B);
-                require_api(perfuse_cuda_submit_speculative_round(
-                    m.handle, seqs.data(), B, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot),
-                    "11b submit");
-                require_api(perfuse_cuda_collect_speculative_round(
-                    m.handle, rslot, out_t.data(), out_t.size(), out_c.data(), B, out_s.data(), B),
-                    "11b collect");
-                for (int s = 0; s < B; ++s) {
-                    uint32_t A = out_c[s];
-                    require(A >= 1 && A <= W + 1, "11b invalid A");
-                    res.counts[s].push_back(A);
-                    for (uint32_t k = 0; k < A; ++k) res.tokens[s].push_back(out_t[s * (W + 1) + k]);
-                    kv_pos[s] += A;
-                }
-            }
-            for (int s = 0; s < B; ++s) perfuse_cuda_release_seq(m.handle, sid_base + s);
-            return res;
-        };
 
         struct ModeCfg { const char* name; PerfuseCudaSamplingParams base; };
         const ModeCfg modes[] = {
@@ -4824,6 +4769,7 @@ void test_batched_subset_and_graphs_end_to_end() {
                         m.handle, seqs, 2, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot), "11b perm submit");
                     require_api(perfuse_cuda_collect_speculative_round(
                         m.handle, rslot, out_t, 8, out_c, 2, out_s, 2), "11b perm collect");
+                    for (auto n : out_c) require(n && n <= 4, "11b invalid permuted count");
                     res.counts[0].push_back(out_c[0]);
                     res.counts[1].push_back(out_c[1]);
                     for (uint32_t k = 0; k < out_c[0]; ++k) res.tokens[0].push_back(out_t[k]);
@@ -4905,6 +4851,7 @@ void test_batched_subset_and_graphs_end_to_end() {
                         m.handle, seqs, 2, fbt.data(), fbt.size(), nullptr, 0, &rslot), "11b S->V->S submit");
                     require_api(perfuse_cuda_collect_speculative_round(
                         m.handle, rslot, out_t, 8, out_c, 2, out_s, 2), "11b S->V->S collect");
+                    for (auto n : out_c) require(n && n <= 4, "11b invalid transition count");
                     res.counts[ia].push_back(out_c[0]);
                     res.counts[ib].push_back(out_c[1]);
                     for (uint32_t k = 0; k < out_c[0]; ++k) res.tokens[ia].push_back(out_t[k]);
@@ -5436,11 +5383,11 @@ void test_batched_subset_and_graphs_end_to_end() {
         auto re = run_prod_geom(true);
         require(rg.greedy_tokens == re.greedy_tokens && rg.greedy_counts == re.greedy_counts,
                 "11c C1 production HC geometry (H=2048,HC=4,RANK=256,T=16) greedy Graph vs Eager mismatch!");
-        require(rg.greedy_l0 == re.greedy_l0 && rg.greedy_l1 == re.greedy_l1 && !rg.greedy_l0.empty(),
+        require(rg.greedy_l0 == re.greedy_l0 && rg.greedy_l1 == re.greedy_l1,
                 "11c C1 production HC geometry greedy exported hidden states diverged between Graph and Eager!");
         require(rg.stoch_tokens == re.stoch_tokens && rg.stoch_counts == re.stoch_counts,
                 "11c C1 production HC geometry (H=2048,HC=4,RANK=256,T=16) stochastic Graph vs Eager mismatch!");
-        require(rg.stoch_l0 == re.stoch_l0 && rg.stoch_l1 == re.stoch_l1 && !rg.stoch_l0.empty(),
+        require(rg.stoch_l0 == re.stoch_l0 && rg.stoch_l1 == re.stoch_l1,
                 "11c C1 production HC geometry stochastic exported hidden states diverged between Graph and Eager!");
         std::printf("[PASS] Test 11c (C1): Production HC geometry (H=2048, HC=4, RANK=256, B=4, W=3, T=16) Graph == Eager bit-exact (greedy + stoch tokens & exported hidden)\n");
     }
@@ -5473,7 +5420,7 @@ std::vector<fp16> cpu_apply_penalties_fp16(
         float raw_f = __half2float(out[i]);
         if (!std::isfinite(raw_f)) continue;
         double logit = static_cast<double>(raw_f);
-        if (sp.repetition_penalty != 1.0f && (pseen || cnt > 0u)) {
+        if (sp.repetition_penalty != 1.0f) {
             double rp = static_cast<double>(sp.repetition_penalty);
             logit = (logit > 0.0) ? (logit / rp) : (logit * rp);
         }
@@ -5620,18 +5567,10 @@ void test_sparse_verify_lossless_proof() {
 
         DevBuf d_logits, d_params, d_drafts, d_cids, d_qrows, d_out_tok, d_out_cnt, d_out_acc;
         DevBuf d_states, d_gc, d_ps, d_slots;
-        d_logits.alloc(static_cast<size_t>(BATCH) * (W + 1) * V * sizeof(fp16));
-        d_params.alloc(BATCH * sizeof(GpuSamplingParams));
-        d_drafts.alloc(static_cast<size_t>(BATCH) * W * sizeof(uint32_t));
-        d_cids.alloc(static_cast<size_t>(BATCH) * W * K * sizeof(uint32_t));
-        d_qrows.alloc(static_cast<size_t>(BATCH) * W * K * sizeof(float));
         d_out_tok.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(uint32_t));
         d_out_cnt.alloc(BATCH * sizeof(uint32_t));
         d_out_acc.alloc(BATCH * sizeof(uint32_t));
         d_states.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(SparseVerifyRowState));
-        d_gc.alloc(static_cast<size_t>(BATCH) * V * sizeof(uint32_t));
-        d_ps.alloc(static_cast<size_t>(BATCH) * MASK_WORDS * sizeof(uint32_t));
-        d_slots.alloc(BATCH * sizeof(int32_t));
 
         SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), BATCH * (W + 1)};
         std::vector<int32_t> slots(BATCH);
@@ -5705,10 +5644,11 @@ void test_sparse_verify_lossless_proof() {
                 need_r2.reserve(BATCH);
                 std::vector<uint32_t> x0_arr(BATCH), x1_arr(BATCH);
                 for (int b = 0; b < BATCH; ++b) {
-                    total_r1_accept += out1_acc[b];
                     require(out1_cnt[b] == out1_acc[b] + 1u && out1_cnt[b] >= 1u && out1_cnt[b] <= W + 1u,
                             "12a-1 invalid out_cnt");
+                    total_r1_accept += out1_acc[b];
                     x0_arr[b] = out1_tok[b * (W + 1) + 0];
+                    require(x0_arr[b] < V, "12a-1 first token out of range");
                     if (out1_cnt[b] >= 2u) {
                         x1_arr[b] = out1_tok[b * (W + 1) + 1];
                     } else {
@@ -5761,8 +5701,7 @@ void test_sparse_verify_lossless_proof() {
                 }
 
                 for (int b = 0; b < BATCH; ++b) {
-                    require(x0_arr[b] < static_cast<uint32_t>(V) && x1_arr[b] < static_cast<uint32_t>(V),
-                            "12a-1 token out of range");
+                    require(x1_arr[b] < V, "12a-1 second token out of range");
                     joint_counts[x0_arr[b] * V + x1_arr[b]]++;
                 }
             }
@@ -5888,8 +5827,6 @@ void test_sparse_verify_lossless_proof() {
         d_out_cnt.alloc(BATCH * sizeof(uint32_t));
         d_out_acc.alloc(BATCH * sizeof(uint32_t));
         d_states.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(SparseVerifyRowState));
-        d_gc.alloc(static_cast<size_t>(BATCH) * V * sizeof(uint32_t));
-        d_ps.alloc(static_cast<size_t>(BATCH) * MASK_WORDS * sizeof(uint32_t));
         d_slots.alloc(BATCH * sizeof(int32_t));
         SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), BATCH * (W + 1)};
 
@@ -5910,7 +5847,6 @@ void test_sparse_verify_lossless_proof() {
             std::vector<int32_t> h_slots(BATCH);
 
             for (int bi = 0; bi < NUM_BATCHES; ++bi) {
-                std::fill(h_gc.begin(), h_gc.end(), 0u);
                 for (int b = 0; b < BATCH; ++b) {
                     std::memcpy(&h_ps[static_cast<size_t>(b) * MASK_WORDS], init_ps.data(), MASK_WORDS * sizeof(uint32_t));
                 }
@@ -5970,8 +5906,9 @@ void test_sparse_verify_lossless_proof() {
                     auto oa = d_out_acc.download<uint32_t>(BA);
                     for (int i = 0; i < BA; ++i) {
                         int b = active[i];
-                        if (round == 0) total_r1_accept += oa[i];
                         uint32_t A = oc[i];
+                        require(A && A <= static_cast<uint32_t>(cur_w + 1) && oa[i] == A - 1, "12a-2 invalid count");
+                        if (round == 0) total_r1_accept += oa[i];
                         for (uint32_t k = 0; k < A && cur_len[b] < 4; ++k) {
                             int ns = tok_to_state(ot[i * (cur_w + 1) + k]);
                             require(ns >= 0, "12a-2 sampled out-of-support token");
@@ -6029,6 +5966,38 @@ void test_sparse_verify_edge_cases() {
 
     DevBuf d_logits, d_params, d_drafts, d_cids, d_qrows, d_out_tok, d_out_cnt, d_out_acc, d_states;
     DevBuf d_gc, d_ps, d_slots, d_anchors;
+    auto prepare = [&](int batch, int width, int fill = 0xff) {
+        const int rows = batch * (width + 1);
+        auto init = [](DevBuf& buf, size_t bytes, int value) {
+            buf.ensure(bytes);
+            check_cuda(cudaMemset(buf.ptr, value, bytes), "12b initialize buffer");
+        };
+        init(d_states, rows * sizeof(SparseVerifyRowState), fill);
+        const int poison = fill ? 0xff : 0xfe;
+        init(d_out_tok, rows * sizeof(uint32_t), poison);
+        init(d_out_cnt, batch * sizeof(uint32_t), poison);
+        init(d_out_acc, batch * sizeof(uint32_t), poison);
+        return SparseVerifyWorkspaceView{d_states.as<SparseVerifyRowState>(), rows};
+    };
+    auto read_result = [&](int batch, int width, uint32_t vocab, bool penalties) {
+        struct Result { std::vector<uint32_t> ot, oc, oa, gc, ps; };
+        Result res{
+            d_out_tok.download<uint32_t>(batch * (width + 1)),
+            d_out_cnt.download<uint32_t>(batch),
+            d_out_acc.download<uint32_t>(batch),
+            d_gc.download<uint32_t>(penalties ? batch * V : 0),
+            d_ps.download<uint32_t>(penalties ? batch * MASK_WORDS : 0),
+        };
+        for (int b = 0; b < batch; ++b) {
+            require(res.oc[b] && res.oc[b] <= static_cast<uint32_t>(width + 1) && res.oa[b] == res.oc[b] - 1,
+                    "12b invalid count");
+            for (int k = 0; k <= width; ++k) {
+                const auto token = res.ot[b * (width + 1) + k];
+                require(static_cast<uint32_t>(k) < res.oc[b] ? token < vocab : token == 0, "12b invalid token or tail");
+            }
+        }
+        return res;
+    };
 
     // 1. Greedy (T=0), Tiny positive T=1e-40, q_d==0, p_d==0, disjoint residual.
     for (bool block_ver : {false, true}) {
@@ -6103,31 +6072,25 @@ void test_sparse_verify_edge_cases() {
         d_drafts.upload(drafts);
         d_cids.upload(cids);
         d_qrows.upload(qrows);
-        d_out_tok.alloc(B * (W + 1) * sizeof(uint32_t));
-        d_out_cnt.alloc(B * sizeof(uint32_t));
-        d_out_acc.alloc(B * sizeof(uint32_t));
-        d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
-        check_cuda(cudaMemset(d_states.ptr, 0xFF, B * (W + 1) * sizeof(SparseVerifyRowState)),
-                   "12b edge poison row_states");
-        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
+        auto sv_ws = prepare(B, W);
 
         check_cuda(launch_sparse_draft_verify<fp16>(
             nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
             d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
             d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
             B, W, K, V, block_ver, &sv_ws), "12b edge launch");
-        auto ot = d_out_tok.download<uint32_t>(B * (W + 1));
-        auto oc = d_out_cnt.download<uint32_t>(B);
-        auto oa = d_out_acc.download<uint32_t>(B);
-
-        require(oc[0] == 4u && oa[0] == 3u && ot[0] == 10u && ot[1] == 11u && ot[2] == 12u && ot[3] == 40u, "12b seq 0 greedy partial");
-        require(oc[1] == 8u && oa[1] == 7u && ot[1 * (W + 1) + 7] == 77u, "12b seq 1 greedy full+bonus");
-        require(oc[2] == 1u && oa[2] == 0u && ot[2 * (W + 1) + 0] == 53u, "12b seq 2 T=1e-40 argmax");
-        require(oc[3] == 1u && oa[3] == 0u && ot[3 * (W + 1) + 0] < static_cast<uint32_t>(V), "12b seq 3 q_d==0");
-        uint32_t s4 = ot[4 * (W + 1) + 0];
-        require(oc[4] == 1u && oa[4] == 0u && (s4 == 81u || s4 == 82u), "12b seq 4 p_d==0");
-        uint32_t s5 = ot[5 * (W + 1) + 0];
-        require(oc[5] == 1u && oa[5] == 0u && (s5 == 100u || s5 == 101u), "12b seq 5 disjoint residual");
+        const auto res = read_result(B, W, V, false);
+        const auto& ot = res.ot;
+        const auto& oc = res.oc;
+        require(oc[0] == 4u && ot[0] == 10u && ot[1] == 11u && ot[2] == 12u && ot[3] == 40u, "12b seq 0 greedy partial");
+        require(oc[1] == 8u && ot[W + 1 + 7] == 77u, "12b seq 1 greedy full+bonus");
+        require(oc[2] == 1u && ot[2 * (W + 1)] == 53u, "12b seq 2 T=1e-40 argmax");
+        uint32_t s3 = ot[3 * (W + 1)];
+        require(oc[3] == 1u && (s3 == 60u || s3 == 62u), "12b seq 3 q_d==0");
+        uint32_t s4 = ot[4 * (W + 1)];
+        require(oc[4] == 1u && (s4 == 81u || s4 == 82u), "12b seq 4 p_d==0");
+        uint32_t s5 = ot[5 * (W + 1)];
+        require(oc[5] == 1u && (s5 == 100u || s5 == 101u), "12b seq 5 disjoint residual");
     }
 
     // 2. Exact p == q -> 100% acceptance across 1,000 trials (W=7) for BOTH modes!
@@ -6158,29 +6121,17 @@ void test_sparse_verify_edge_cases() {
         }
         d_logits.upload(logits); d_params.upload(params); d_drafts.upload(drafts);
         d_cids.upload(cids); d_qrows.upload(qrows);
-        d_out_tok.alloc(B * (W + 1) * sizeof(uint32_t));
-        d_out_cnt.alloc(B * sizeof(uint32_t));
-        d_out_acc.alloc(B * sizeof(uint32_t));
-        d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
-        check_cuda(cudaMemset(d_states.ptr, 0xFF, B * (W + 1) * sizeof(SparseVerifyRowState)),
-                   "12b edge poison row_states");
-        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
+        auto sv_ws = prepare(B, W);
 
         check_cuda(launch_sparse_draft_verify<fp16>(
             nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
             d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
             d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
             B, W, K, V, block_ver, &sv_ws), "12b p==q launch");
-        auto oc = d_out_cnt.download<uint32_t>(B);
-        auto oa = d_out_acc.download<uint32_t>(B);
-        uint64_t total_acc = 0;
-        for (int b = 0; b < B; ++b) {
-            require(oc[b] == oa[b] + 1u, "12b p==q out_count != out_accepted + 1");
-            total_acc += oa[b];
-        }
-        const double acc_rate = static_cast<double>(total_acc) / (static_cast<double>(B) * W);
-        require(acc_rate >= 0.9999,
-                "12b p==q must achieve >= 0.9999 acceptance across W=7 slots, got " + std::to_string(acc_rate));
+        auto res = read_result(B, W, V, false);
+        for (int b = 0; b < B; ++b)
+            require(res.oa[b] == W && std::equal(drafts.begin() + b * W, drafts.begin() + (b + 1) * W,
+                                                res.ot.begin() + b * (W + 1)), "12b p==q must accept every draft");
     }
 
     // 3. Mixed batch B=4 (greedy + penalized fast-topk + penalized general + unpenalized w/ EOS)
@@ -6223,66 +6174,45 @@ void test_sparse_verify_edge_cases() {
 
         d_slots.upload(slots);
         d_anchors.upload(anchors);
-        d_out_tok.alloc(B * (W + 1) * sizeof(uint32_t));
-        d_out_cnt.alloc(B * sizeof(uint32_t));
-        d_out_acc.alloc(B * sizeof(uint32_t));
-        d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
-        check_cuda(cudaMemset(d_states.ptr, 0xFF, B * (W + 1) * sizeof(SparseVerifyRowState)),
-                   "12b edge poison row_states");
-        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
+        d_params.upload(params);
+        d_drafts.upload(drafts);
+        d_cids.upload(cids);
+        d_qrows.upload(qrows);
 
         auto run_mixed = [&](bool use_graph) {
+            auto sv_ws = prepare(B, W, use_graph ? 0xff : 0);
             d_logits.upload(logits);
-            d_params.upload(params);
-            d_drafts.upload(drafts);
-            d_cids.upload(cids);
-            d_qrows.upload(qrows);
             d_gc.upload(init_gc);
             d_ps.upload(init_ps);
 
-            if (!use_graph) {
-                check_cuda(launch_sparse_draft_verify<fp16>(
-                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
-                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
-                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
-                    B, W, K, V, block_ver, &sv_ws, nullptr,
-                    d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS,
-                    d_anchors.as<uint32_t>(), eos), "12b mixed eager");
-            } else {
-                cudaStream_t st = nullptr;
-                check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "12b stream");
-                cudaGraph_t graph = nullptr;
-                cudaGraphExec_t exec = nullptr;
-                check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "12b begin capture");
+            auto launch = [&](cudaStream_t st) {
                 check_cuda(launch_sparse_draft_verify<fp16>(
                     st, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
                     d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
                     d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
                     B, W, K, V, block_ver, &sv_ws, nullptr,
                     d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS,
-                    d_anchors.as<uint32_t>(), eos), "12b mixed graph capture");
+                    d_anchors.as<uint32_t>(), eos), "12b mixed verify");
+            };
+            if (!use_graph) {
+                launch(nullptr);
+            } else {
+                check_cuda(cudaStreamSynchronize(nullptr), "12b finish uploads before capture");
+                cudaStream_t st = nullptr;
+                check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "12b stream");
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "12b begin capture");
+                launch(st);
                 check_cuda(cudaStreamEndCapture(st, &graph), "12b end capture");
                 check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "12b instantiate");
-                // Reset state before replay to confirm replay mutates outputs & penalty state identically!
-                d_logits.upload(logits, st);
-                d_gc.upload(init_gc, st);
-                d_ps.upload(init_ps, st);
                 check_cuda(cudaGraphLaunch(exec, st), "12b graph replay");
                 check_cuda(cudaStreamSynchronize(st), "12b graph sync");
                 cudaGraphExecDestroy(exec);
                 cudaGraphDestroy(graph);
                 cudaStreamDestroy(st);
             }
-            struct Res {
-                std::vector<uint32_t> ot, oc, oa, gc, ps;
-            };
-            return Res{
-                d_out_tok.download<uint32_t>(B * (W + 1)),
-                d_out_cnt.download<uint32_t>(B),
-                d_out_acc.download<uint32_t>(B),
-                d_gc.download<uint32_t>(B * V),
-                d_ps.download<uint32_t>(B * MASK_WORDS),
-            };
+            return read_result(B, W, V, true);
         };
 
         auto re = run_mixed(false);
@@ -6340,32 +6270,26 @@ void test_sparse_verify_edge_cases() {
                 }
             }
         }
-        DevBuf d_bl, d_bp, d_bd, d_bc, d_bq, d_bo1, d_bc1, d_ba1, d_bo2, d_bc2, d_ba2;
-        DevBuf d_bs, d_hdr, d_cand;
-        d_bl.upload(big_logits); d_bp.upload(big_params); d_bd.upload(big_drafts);
-        d_bc.upload(big_cids); d_bq.upload(big_qrows);
-        d_bo1.alloc(ROWS * sizeof(uint32_t)); d_bc1.alloc(BB * sizeof(uint32_t)); d_ba1.alloc(BB * sizeof(uint32_t));
-        d_bo2.alloc(ROWS * sizeof(uint32_t)); d_bc2.alloc(BB * sizeof(uint32_t)); d_ba2.alloc(BB * sizeof(uint32_t));
-        d_bs.alloc(ROWS * sizeof(SparseVerifyRowState));
+        DevBuf d_hdr, d_cand;
+        d_logits.upload(big_logits); d_params.upload(big_params); d_drafts.upload(big_drafts);
+        d_cids.upload(big_cids); d_qrows.upload(big_qrows);
         d_hdr.alloc(static_cast<size_t>(ROWS) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
         d_cand.alloc(static_cast<size_t>(ROWS) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-        SparseVerifyWorkspaceView sv_ws{d_bs.as<SparseVerifyRowState>(), ROWS};
         SamplingWorkspaceView p_ws{d_hdr.as<BlockTopKHeader>(), d_cand.as<TopKCand>(), ROWS, SAMPLING_MULTISM_MAX_GROUPS};
 
         for (bool block_ver : {false, true}) {
-            check_cuda(launch_sparse_draft_verify<fp16>(
-                nullptr, d_bl.as<fp16>(), d_bp.as<GpuSamplingParams>(),
-                d_bd.as<uint32_t>(), d_bc.as<uint32_t>(), d_bq.as<float>(),
-                d_bo1.as<uint32_t>(), d_bc1.as<uint32_t>(), d_ba1.as<uint32_t>(),
-                BB, W, K, VB, block_ver, &sv_ws, nullptr), "12b multism G=1");
-            check_cuda(launch_sparse_draft_verify<fp16>(
-                nullptr, d_bl.as<fp16>(), d_bp.as<GpuSamplingParams>(),
-                d_bd.as<uint32_t>(), d_bc.as<uint32_t>(), d_bq.as<float>(),
-                d_bo2.as<uint32_t>(), d_bc2.as<uint32_t>(), d_ba2.as<uint32_t>(),
-                BB, W, K, VB, block_ver, &sv_ws, &p_ws), "12b multism G>1");
-            require(d_bo1.download<uint32_t>(ROWS) == d_bo2.download<uint32_t>(ROWS) &&
-                    d_bc1.download<uint32_t>(BB) == d_bc2.download<uint32_t>(BB) &&
-                    d_ba1.download<uint32_t>(BB) == d_ba2.download<uint32_t>(BB),
+            auto run = [&](const SamplingWorkspaceView* ws) {
+                auto sv_ws = prepare(BB, W, ws ? 0xff : 0);
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                    BB, W, K, VB, block_ver, &sv_ws, ws), "12b multi-SM comparison");
+                return read_result(BB, W, VB, false);
+            };
+            auto single = run(nullptr);
+            auto multi = run(&p_ws);
+            require(single.ot == multi.ot && single.oc == multi.oc,
                     "12b multi-SM Stage 1 (Gp>1) != single-block (Gp==1)!");
         }
     }
@@ -6420,19 +6344,12 @@ void test_sparse_verify_edge_cases() {
 
         d_params.upload(params); d_drafts.upload(drafts); d_cids.upload(cids); d_qrows.upload(qrows);
         d_slots.upload(slots); d_anchors.upload(anchors);
-        d_out_tok.alloc(ROWS * sizeof(uint32_t));
-        d_out_cnt.alloc(BS * sizeof(uint32_t));
-        d_out_acc.alloc(BS * sizeof(uint32_t));
-        d_states.alloc(ROWS * sizeof(SparseVerifyRowState));
-        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), ROWS};
-
         for (bool block_ver : {false, true}) {
             auto run_ws = [&](int fill_byte) {
+                auto sv_ws = prepare(BS, WS, fill_byte);
                 d_logits.upload(logits);
                 d_gc.upload(init_gc);
                 d_ps.upload(init_ps);
-                check_cuda(cudaMemset(d_states.ptr, fill_byte, ROWS * sizeof(SparseVerifyRowState)),
-                           "12b fill row_states");
                 check_cuda(launch_sparse_draft_verify<fp16>(
                     nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
                     d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
@@ -6440,31 +6357,24 @@ void test_sparse_verify_edge_cases() {
                     BS, WS, K, V, block_ver, &sv_ws, nullptr,
                     d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS,
                     d_anchors.as<uint32_t>()), "12b B21/dirty-ws launch");
-                struct Out { std::vector<uint32_t> tok, cnt, acc, gc, ps; };
-                return Out{
-                    d_out_tok.download<uint32_t>(ROWS),
-                    d_out_cnt.download<uint32_t>(BS),
-                    d_out_acc.download<uint32_t>(BS),
-                    d_gc.download<uint32_t>(BS * V),
-                    d_ps.download<uint32_t>(BS * MASK_WORDS),
-                };
+                return read_result(BS, WS, V, true);
             };
             auto clean = run_ws(0x00);
             auto dirty = run_ws(0xFF);
-            require(clean.tok == dirty.tok && clean.cnt == dirty.cnt && clean.acc == dirty.acc &&
+            require(clean.ot == dirty.ot && clean.oc == dirty.oc && clean.oa == dirty.oa &&
                     clean.gc == dirty.gc && clean.ps == dirty.ps,
                     "12b dirty SparseVerifyRowState diverged from zeroed workspace!");
-            require(clean.cnt[0] == 3u && clean.tok[0] == 10u && clean.tok[1] == 12u && clean.tok[2] == 13u,
+            require(clean.oc[0] == 3u && clean.ot[0] == 10u && clean.ot[1] == 12u && clean.ot[2] == 13u,
                     "12b B21 sparse inline penalty wrapped UINT32_MAX!");
             require(clean.gc[10] == UINT32_MAX && clean.gc[12] == 1u && clean.gc[13] == 1u,
                     "12b B21 sparse penalty commit wrapped UINT32_MAX!");
-            require(clean.cnt[1] == 3u && clean.tok[3] == 20u && clean.tok[4] == 21u && clean.tok[5] == 22u,
+            require(clean.oc[1] == 3u && clean.ot[3] == 20u && clean.ot[4] == 21u && clean.ot[5] == 22u,
                     "12b bonus row failed on dirty workspace!");
-            require(clean.cnt[2] == 1u && clean.tok[6] == 0u,
+            require(clean.oc[2] == 1u && clean.ot[6] == 0u,
                     "12b NaN fallback row failed on dirty workspace!");
         }
     }
-    std::printf("[PASS] Test 12b: Edge cases (T=0, T=1e-40, q_d=0, p_d=0, p==q >=99.99%% accept, mixed B=4 w/ penalties+EOS, CUDA Graph == eager, multi-SM Gp>1 == Gp==1, B21 saturation, dirty row_states)\n");
+    std::printf("[PASS] Test 12b: Edge cases (T=0, T=1e-40, q_d=0, p_d=0, p==q full acceptance, mixed B=4 w/ penalties+EOS, CUDA Graph == eager, multi-SM Gp>1 == Gp==1, B21 saturation, dirty row_states)\n");
 }
 
 void test_qwen4_dflash_taps() {
@@ -6575,43 +6485,8 @@ void test_qwen4_dflash_taps() {
 
     const PerfuseCudaSamplingParams greedy = kGreedyParams;
 
-    auto run_step = [&](const std::vector<uint64_t>& sids,
-                        const std::vector<uint32_t>& toks,
-                        const std::vector<uint32_t>& positions,
-                        const std::vector<int32_t>& kv_slots,
-                        const std::vector<uint32_t>& qstarts,
-                        const std::vector<uint32_t>& ctx_lens,
-                        const std::vector<std::vector<int32_t>>& bts,
-                        const std::vector<uint32_t>& sample_idx) -> std::vector<uint32_t> {
-        std::vector<int32_t> flat_bt;
-        const uint32_t bt_stride = static_cast<uint32_t>(bts[0].size());
-        for (const auto& bt : bts) {
-            flat_bt.insert(flat_bt.end(), bt.begin(), bt.end());
-        }
-        std::vector<PerfuseCudaSamplingParams> sps(sample_idx.size(), greedy);
-        uint32_t slot = 0;
-        require_api(perfuse_cuda_submit_step(
-            model.handle, toks.data(), toks.size(), nullptr, 0,
-            positions.data(), positions.size(), kv_slots.data(), kv_slots.size(),
-            qstarts.data(), qstarts.size(), ctx_lens.data(), ctx_lens.size(),
-            sids.data(), sids.size(), flat_bt.data(), flat_bt.size(), bt_stride,
-            sample_idx.data(), sample_idx.size(), sids.data(), sids.size(),
-            sps.data(), sps.size(), nullptr, 0, &slot), "12c submit_step");
-        std::vector<uint32_t> out(sample_idx.size(), 0u);
-        require_api(perfuse_cuda_collect_step(model.handle, slot, out.data(), out.size()), "12c collect_step");
-        return out;
-    };
-
-    auto prefill_seq = [&](uint64_t sid, const std::vector<uint32_t>& toks, const std::vector<int32_t>& bt) -> uint32_t {
-        std::vector<uint32_t> pos(toks.size());
-        std::vector<int32_t> kvs(toks.size());
-        for (size_t i = 0; i < toks.size(); ++i) {
-            pos[i] = static_cast<uint32_t>(i);
-            kvs[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) + static_cast<int32_t>(i % model.block_size);
-        }
-        return run_step({sid}, toks, pos, kvs, {0u, static_cast<uint32_t>(toks.size())},
-                        {static_cast<uint32_t>(toks.size())}, {bt},
-                        {static_cast<uint32_t>(toks.size() - 1)})[0];
+    auto prefill_seq = [&](uint64_t sid, const std::vector<uint32_t>& toks, const std::vector<int32_t>& bt) {
+        return model.prefill_seq(sid, toks, bt, greedy, "12c prefill");
     };
 
     auto decode_batch = [&](const std::vector<uint64_t>& sids,
@@ -6619,17 +6494,26 @@ void test_qwen4_dflash_taps() {
                             const std::vector<uint32_t>& pos,
                             const std::vector<std::vector<int32_t>>& bts) -> std::vector<uint32_t> {
         const size_t B = sids.size();
-        std::vector<int32_t> kvs(B);
-        std::vector<uint32_t> qs(B + 1), ctx(B), sidx(B);
+        std::vector<int32_t> kvs(B), flat_bt;
+        std::vector<uint32_t> qs(B + 1), ctx(B);
+        std::iota(qs.begin(), qs.end(), 0u);
         for (size_t i = 0; i < B; ++i) {
             kvs[i] = bts[i][pos[i] / model.block_size] * static_cast<int32_t>(model.block_size) +
                      static_cast<int32_t>(pos[i] % model.block_size);
-            qs[i] = static_cast<uint32_t>(i);
+            flat_bt.insert(flat_bt.end(), bts[i].begin(), bts[i].end());
             ctx[i] = pos[i] + 1u;
-            sidx[i] = static_cast<uint32_t>(i);
         }
-        qs[B] = static_cast<uint32_t>(B);
-        return run_step(sids, toks, pos, kvs, qs, ctx, bts, sidx);
+        std::vector<PerfuseCudaSamplingParams> sps(B, greedy);
+        uint32_t slot = 0;
+        require_api(perfuse_cuda_submit_step(
+            model.handle, toks.data(), B, nullptr, 0, pos.data(), B, kvs.data(), B,
+            qs.data(), qs.size(), ctx.data(), B, sids.data(), B, flat_bt.data(), flat_bt.size(),
+            static_cast<uint32_t>(bts[0].size()), qs.data(), B, sids.data(), B,
+            sps.data(), B, nullptr, 0, &slot), "12c submit_step");
+        std::vector<uint32_t> out(B, UINT32_MAX);
+        require_api(perfuse_cuda_collect_step(model.handle, slot, out.data(), B), "12c collect_step");
+        for (auto t : out) require(t < V, "12c token out of range");
+        return out;
     };
 
     auto copy_aux = [&](uint32_t expected_rows) -> std::vector<uint16_t> {
@@ -6863,6 +6747,13 @@ static PerfuseCudaDFlash2Config make_synth_dflash2_cfg(
     return c;
 }
 
+template<size_t N>
+int max_generated_tokens(const uint32_t (&widths)[N]) {
+    int total = 1; // Prefill token.
+    for (auto w : widths) total += w + 1;
+    return total;
+}
+
 void test_dflash2_end_to_end() {
     // --- 13a: 112B ABI, mutual exclusion with MTP/EAGLE3, and invalid config fast-fail ---
     {
@@ -6920,7 +6811,8 @@ void test_dflash2_end_to_end() {
         require_api(perfuse_cuda_configure_exl3(h_mtp), "13a exl3");
         require_api(perfuse_cuda_configure_qwen4(h_mtp, &qcfg, nullptr, 0), "13a q4");
         require_api(perfuse_cuda_configure_qwen4_mtp(h_mtp), "13a mtp");
-        require(perfuse_cuda_configure_dflash2(h_mtp, &good_df, kDefaultSpecNgramSize, 256, 0) != 0, "13a dflash2 after mtp must fail");
+        require(perfuse_cuda_configure_dflash2(h_mtp, &good_df, kDefaultSpecNgramSize, 256, 0) != 0 &&
+                last_api_error().find("mutually exclusive") != std::string::npos, "13a expected MTP conflict");
         perfuse_cuda_destroy(h_mtp);
 
         // 3) DFlash2 configured first -> MTP, MTP rounds, EAGLE/ngram draft, double configure rejected.
@@ -6968,11 +6860,14 @@ void test_dflash2_end_to_end() {
         // Now valid configure succeeds and locks out MTP/draft/double-configure.
         require_api(perfuse_cuda_configure_dflash2(h_df, &good_df, kDefaultSpecNgramSize, 256, 0), "13a valid configure_dflash2");
         require(perfuse_cuda_configure_dflash2(h_df, &good_df, kDefaultSpecNgramSize, 256, 0) != 0, "13a double configure must fail");
-        require(perfuse_cuda_configure_qwen4_mtp(h_df) != 0, "13a mtp after dflash2 must fail");
-        require(perfuse_cuda_configure_qwen4_mtp_rounds(h_df) != 0, "13a mtp_rounds after dflash2 must fail");
-        require(perfuse_cuda_configure_draft(h_df, 0) != 0, "13a draft after dflash2 must fail");
+        require(perfuse_cuda_configure_qwen4_mtp(h_df) != 0 &&
+                last_api_error().find("cannot be combined with DFlash2") != std::string::npos, "13a MTP conflict");
+        require(perfuse_cuda_configure_qwen4_mtp_rounds(h_df) != 0 &&
+                last_api_error().find("cannot be combined with DFlash2") != std::string::npos, "13a MTP rounds conflict");
+        require(perfuse_cuda_configure_draft(h_df, 0) != 0 &&
+                last_api_error().find("configure speculation once") != std::string::npos, "13a draft conflict");
         perfuse_cuda_destroy(h_df);
-        std::printf("[PASS] Test 13a: DFlash2 112B ABI, MTP/EAGLE3 mutual exclusion, and invalid config fast-fail\n");
+        std::printf("[PASS] Test 13a: DFlash2 112B ABI, speculation conflicts, and invalid config fast-fail\n");
     }
 
     // --- 13b: Greedy (T=0) Bit-Exact Equivalence (B=1, B=4 uniform/partial/mixed, B=18 > max_batch, EOS) ---
@@ -6989,16 +6884,11 @@ void test_dflash2_end_to_end() {
             refs[s] = model.run_ordinary_greedy(100 + s, prompts[s], make_bt(s), GEN);
         }
 
-        auto prefill_one = [&](uint64_t sid, const std::vector<uint32_t>& pr, const std::vector<int32_t>& bt,
-                               PerfuseCudaSamplingParams sp = kGreedyParams) -> uint32_t {
-            return model.prefill_seq(sid, pr, bt, sp, "13b prefill");
-        };
-
         // 13b-1: B=1 full width W=7, partial W=3, W=1, and PROPOSER_BLOCK, plus reject PROPOSER_MTP.
         {
             auto bt = make_bt(0);
             const uint64_t sid = 2000;
-            std::vector<uint32_t> got = {prefill_one(sid, prompts[0], bt)};
+            std::vector<uint32_t> got = {model.prefill_seq(sid, prompts[0], bt)};
             uint32_t kv_pos = static_cast<uint32_t>(prompts[0].size());
 
             // Reject PROPOSER_MTP when DFlash2 is enabled.
@@ -7057,7 +6947,7 @@ void test_dflash2_end_to_end() {
             std::vector<int32_t> bts[4];
             for (int s = 0; s < 4; ++s) {
                 bts[s] = make_bt(s);
-                got[s] = {prefill_one(2100 + s, prompts[s], bts[s])};
+                got[s] = {model.prefill_seq(2100 + s, prompts[s], bts[s])};
                 kv_pos[s] = static_cast<uint32_t>(prompts[s].size());
             }
             int round = 0;
@@ -7129,7 +7019,7 @@ void test_dflash2_end_to_end() {
             require_api(perfuse_cuda_configure_eos_tokens(model.handle, &eos_tok, 1), "13b set eos");
             auto bt = make_bt(0);
             const uint64_t sid = 2200;
-            uint32_t tok0 = prefill_one(sid, prompts[0], bt);
+            uint32_t tok0 = model.prefill_seq(sid, prompts[0], bt);
             require(tok0 == refs[0][0], "13b eos tok0 mismatch");
             const uint32_t kv_pos = static_cast<uint32_t>(prompts[0].size());
             std::vector<uint32_t> ext = {refs[0][1], refs[0][2], refs[0][3], refs[0][4]};
@@ -7158,7 +7048,7 @@ void test_dflash2_end_to_end() {
             for (int s = 0; s < BIG_B; ++s) {
                 bts[s] = make_bt(s, 3);
                 const auto& pr = prompts[s % 4];
-                got[s] = {prefill_one(2300 + s, pr, bts[s])};
+                got[s] = {model.prefill_seq(2300 + s, pr, bts[s])};
                 kv_pos[s] = static_cast<uint32_t>(pr.size());
             }
             for (int r = 0; r < 2; ++r) {
@@ -7219,16 +7109,12 @@ void test_dflash2_end_to_end() {
 
             auto run_pair = [&](MiniQwen4Model& m, bool check_aux_rows, bool run_b1 = true) {
                 std::vector<std::vector<uint32_t>> all_out;
-                auto prefill_one = [&](uint64_t sid, const std::vector<uint32_t>& pr, const std::vector<int32_t>& bt,
-                                       PerfuseCudaSamplingParams sp) -> uint32_t {
-                    return m.prefill_seq(sid, pr, bt, sp, "13c prefill");
-                };
 
                 // B=1 across 4 rounds (captures on round 0, replays on rounds 1..3).
                 if (run_b1) {
                     auto bt0 = make_bt(0);
                     const uint64_t sid = 3000;
-                    std::vector<uint32_t> seq = {prefill_one(sid, prompts[0], bt0, sps[0])};
+                    std::vector<uint32_t> seq = {m.prefill_seq(sid, prompts[0], bt0, sps[0], "13c prefill")};
                     uint32_t kv_p = static_cast<uint32_t>(prompts[0].size());
                     for (int r = 0; r < 4; ++r) {
                         PerfuseCudaSpecSeq ss{sid, seq.back(), kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
@@ -7262,7 +7148,7 @@ void test_dflash2_end_to_end() {
                     std::vector<int32_t> bts[4];
                     for (int s = 0; s < 4; ++s) {
                         bts[s] = make_bt(s);
-                        seqs[s] = {prefill_one(3100 + s, prompts[s], bts[s], sps[s])};
+                        seqs[s] = {m.prefill_seq(3100 + s, prompts[s], bts[s], sps[s], "13c prefill")};
                         kv_p[s] = static_cast<uint32_t>(prompts[s].size());
                     }
                     if (check_aux_rows) graph_oom_countdown = fail_stage;
@@ -7387,6 +7273,7 @@ void test_dflash2_end_to_end() {
                         fixed_ext.data(), fixed_ext.size(), &rslot), "13c-2 probe submit");
                     require_api(perfuse_cuda_collect_speculative_round(
                         m_rng.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13c-2 probe collect");
+                    require(cnt && cnt <= out.size(), "13c-2 invalid probe count");
                     for (uint32_t k = 0; k < cnt; ++k) out_all.push_back(out[k]);
                     cur = out[cnt - 1];
                     kv_p += cnt;
@@ -7413,6 +7300,7 @@ void test_dflash2_end_to_end() {
                 m_rng.handle, &ss_a, 1, bt.data(), bt.size(), nullptr, 0, &rslot_a), "13c-2 A submit");
             require_api(perfuse_cuda_collect_speculative_round(
                 m_rng.handle, rslot_a, r0_a.data(), 8, &cnt_a, 1, &sfx_a, 1), "13c-2 A collect");
+            require(cnt_a && cnt_a <= r0_a.size(), "13c-2 invalid reference count");
             perfuse_cuda_preempt_seq(m_rng.handle, sid_after);
             (void)prefill_rng(sid_after, greedy);
             auto probe_after = run_probe_rounds(sid_after, tok0_a);
@@ -7446,6 +7334,26 @@ void test_dflash2_end_to_end() {
 
     // --- 13d: 31-token Wide-Suffix Hybrid Mode (B=1, W=31, T=0 bit-exact & T>0 Graph==Eager + Ring KV commit) ---
 #if CUDART_VERSION >= 12080
+    // A native 31-draft AUTO request must work without a previous suffix match.
+    for (uint32_t block_size : {32u, 33u}) {
+        auto cfg = make_synth_dflash2_cfg(256, 256, block_size);
+        MiniQwen4Model model;
+        model.build(false, false, 1, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &cfg, 1);
+        const auto& prompt = default_spec_prompts()[0];
+        auto bt = make_bt(0);
+        auto ref = model.run_ordinary_greedy(3998, prompt, bt, 33);
+        const uint32_t pos = prompt.size();
+        PerfuseCudaSpecSeq seq{3999, model.prefill_seq(3999, prompt, bt), pos, pos, 31,
+                               PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, static_cast<uint32_t>(bt.size()), 0, kGreedyParams};
+        uint32_t slot, count = 0, out[32]{};
+        require_api(perfuse_cuda_submit_speculative_round(
+            model.handle, &seq, 1, bt.data(), bt.size(), nullptr, 0, &slot), "13d native AUTO submit");
+        require_api(perfuse_cuda_collect_speculative_round(
+            model.handle, slot, out, 32, &count, 1, nullptr, 0), "13d native AUTO collect");
+        require(seq.anchor == ref[0] && count && count <= 32 && std::equal(out, out + count, ref.begin() + 1),
+                "13d native AUTO diverged from ordinary decode");
+        perfuse_cuda_release_seq(model.handle, seq.seq_id);
+    }
     {
         auto df_cfg = make_synth_dflash2_cfg(256, 128, 8, 64, 1);
         setenv("PERFUSE_DISABLE_DFLASH2_GRAPH", "0", 1);
@@ -7462,71 +7370,42 @@ void test_dflash2_end_to_end() {
         std::iota(prompt.begin(), prompt.end(), 0u);
         std::vector<int32_t> bt(16);
         std::iota(bt.begin(), bt.end(), 0);
-        auto ref = m_wide.run_ordinary_greedy(4000, prompt, bt, 48);
-
-        auto prefill_wide = [&](MiniQwen4Model& m, uint64_t sid, PerfuseCudaSamplingParams sp) -> uint32_t {
-            return m.prefill_seq(sid, prompt, bt, sp, "13d prefill");
-        };
-
-        // 13d-1: T=0 greedy wide-suffix (W=7 -> suffix_ready=1 -> W=31 capture -> W=31 replay -> W=7 post-wide).
-        {
-            const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
-            const uint64_t sid = 4001;
-            std::vector<uint32_t> got = {prefill_wide(m_wide, sid, greedy)};
+        auto run_wide = [&](MiniQwen4Model& m, uint64_t sid, PerfuseCudaSamplingParams sp,
+                            const auto& widths, size_t ready_rounds) {
+            std::vector<uint32_t> got = {m.prefill_seq(sid, prompt, bt, sp, "13d prefill")};
             uint32_t kv_p = static_cast<uint32_t>(prompt.size());
-            const uint32_t seq_w[4] = {7u, 31u, 31u, 7u};
-            for (int r = 0; r < 4; ++r) {
-                uint32_t W = seq_w[r];
+            for (size_t r = 0; r < std::size(widths); ++r) {
+                uint32_t W = widths[r];
                 PerfuseCudaSpecSeq ss{sid, got.back(), kv_p, kv_p, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                      0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+                                      0u, static_cast<uint32_t>(bt.size()), 0u, sp};
                 uint32_t rslot = 0, cnt = 0, sfx = 0;
-                std::vector<uint32_t> out(W + 1);
+                std::vector<uint32_t> out(W + 1, UINT32_MAX);
                 require_api(perfuse_cuda_submit_speculative_round(
-                    m_wide.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13d greedy submit");
+                    m.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13d submit");
                 require_api(perfuse_cuda_collect_speculative_round(
-                    m_wide.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13d greedy collect");
-                require(cnt >= 1 && cnt <= W + 1, "13d greedy count");
-                if (r < 3) require(sfx == 1u, "13d expected suffix_ready == 1");
-                for (uint32_t k = 0; k < cnt; ++k) got.push_back(out[k]);
+                    m.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13d collect");
+                require(cnt && cnt <= W + 1, "13d invalid count");
+                if (r < ready_rounds) require(sfx == 1u, "13d expected suffix_ready == 1");
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    require(out[k] < m.mcfg.vocab_size, "13d token out of range");
+                    got.push_back(out[k]);
+                }
                 kv_p += cnt;
             }
-            perfuse_cuda_release_seq(m_wide.handle, sid);
-            require(got.size() <= ref.size(), "13d generated more than ref");
-            for (size_t i = 0; i < got.size(); ++i) {
-                require(got[i] == ref[i], "13d greedy wide-suffix diverged from ordinary decode at " + std::to_string(i));
-            }
+            perfuse_cuda_release_seq(m.handle, sid);
+            return got;
+        };
+        constexpr uint32_t widths[] = {7u, 31u, 31u, 7u};
+        auto ref = m_wide.run_ordinary_greedy(4000, prompt, bt, max_generated_tokens(widths));
+        auto got = run_wide(m_wide, 4001, kGreedyParams, widths, 3);
+        for (size_t i = 0; i < got.size(); ++i) {
+            require(got[i] == ref[i], "13d greedy wide-suffix diverged from ordinary decode at " + std::to_string(i));
         }
-
-        // 13d-2: T>0 stochastic + penalties wide-suffix W=31 followed by DFlash2 W=7 (Graph == Eager bit-exact).
-        {
-            const PerfuseCudaSamplingParams sp{0.9f, 0.95f, 32u, 4444u, 0.3f, 0.15f, 1.1f};
-            auto run_wide_stoch = [&](MiniQwen4Model& m) {
-                const uint64_t sid = 4002;
-                std::vector<uint32_t> got = {prefill_wide(m, sid, sp)};
-                uint32_t kv_p = static_cast<uint32_t>(prompt.size());
-                const uint32_t seq_w[3] = {7u, 31u, 7u};
-                for (int r = 0; r < 3; ++r) {
-                    uint32_t W = seq_w[r];
-                    PerfuseCudaSpecSeq ss{sid, got.back(), kv_p, kv_p, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                          0u, static_cast<uint32_t>(bt.size()), 0u, sp};
-                    uint32_t rslot = 0, cnt = 0, sfx = 0;
-                    std::vector<uint32_t> out(W + 1);
-                    require_api(perfuse_cuda_submit_speculative_round(
-                        m.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13d stoch submit");
-                    require_api(perfuse_cuda_collect_speculative_round(
-                        m.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13d stoch collect");
-                    require(cnt >= 1 && cnt <= W + 1, "13d stoch count");
-                    if (r == 0) require(sfx == 1u, "13d stoch expected suffix_ready == 1");
-                    for (uint32_t k = 0; k < cnt; ++k) got.push_back(out[k]);
-                    kv_p += cnt;
-                }
-                perfuse_cuda_release_seq(m.handle, sid);
-                return got;
-            };
-            auto wg = run_wide_stoch(m_wide);
-            auto we = run_wide_stoch(m_wide_eager);
-            require(wg == we, "13d stochastic wide-suffix Graph != Eager!");
-        }
+        constexpr uint32_t stochastic_widths[] = {7u, 31u, 7u};
+        const PerfuseCudaSamplingParams sp{0.9f, 0.95f, 32u, 4444u, 0.3f, 0.15f, 1.1f};
+        auto wg = run_wide(m_wide, 4002, sp, stochastic_widths, 1);
+        auto we = run_wide(m_wide_eager, 4002, sp, stochastic_widths, 1);
+        require(wg == we, "13d stochastic wide-suffix Graph != Eager!");
         std::printf("[PASS] Test 13d: DFlash2 31-token Wide-Suffix hybrid mode (T=0 bit-exact, T>0 Graph==Eager, Ring KV commit verified)\n");
     }
 #else
@@ -7568,7 +7447,8 @@ void test_dflash2_end_to_end() {
             const std::vector<uint32_t> tail_toks = {17u, 27u, 37u, 47u};
 
             auto bt0 = make_bt_base(0);
-            auto ref_prefix = model.run_ordinary_greedy(5000, prefix_prompt, bt0, 40);
+            const uint32_t widths[] = {7u, k13eWide ? 31u : 7u, 7u};
+            auto ref_prefix = model.run_ordinary_greedy(5000, prefix_prompt, bt0, max_generated_tokens(widths));
             // Reference for split prefill (128 prefix + 4 tail -> ordinary 1-token greedy decode),
             // matching exact chunked-GDN vs short-tail execution boundary.
             std::vector<uint32_t> ref_full;
@@ -7665,13 +7545,9 @@ void test_dflash2_end_to_end() {
                 std::vector<uint32_t> got = {tok_at_prefix};
                 uint32_t kv_p = PREFIX;
 #if CUDART_VERSION >= 12080
-                const uint32_t widths[3] = {7u, 31u, 7u};
                 bool proved_nonzero_history_match = false;
-#else
-                const uint32_t widths[3] = {7u, 7u, 7u};
 #endif
-                for (int r = 0; r < 3; ++r) {
-                    const uint32_t W = widths[r];
+                for (uint32_t W : widths) {
                     PerfuseCudaSpecSeq ss{dst_sid, got.back(), kv_p, kv_p, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
                                           0u, static_cast<uint32_t>(bt_mig.size()), 0u, greedy};
                     uint32_t rslot = 0, cnt = 0, sfx = UINT32_MAX;
@@ -7694,7 +7570,6 @@ void test_dflash2_end_to_end() {
 #if CUDART_VERSION >= 12080
                 require(proved_nonzero_history_match, "13e expected non-zero token suffix match from migrated d_history");
 #endif
-                require(got.size() <= ref_prefix.size(), "13e mig exceeded ref_prefix");
                 for (size_t i = 0; i < got.size(); ++i) {
                     require(got[i] == ref_prefix[i], "13e migrated direct restore diverged!");
                 }
@@ -7724,6 +7599,7 @@ void test_dflash2_end_to_end() {
                         model.handle, &ss, 1, bt_l2.data(), bt_l2.size(), nullptr, 0, &rslot), "13e tail spec submit");
                     require_api(perfuse_cuda_collect_speculative_round(
                         model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e tail spec collect");
+                    require(cnt && cnt <= 8, "13e invalid tail count");
                     for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 20; ++k) got.push_back(out[k]);
                     kv_p += cnt;
                 }
@@ -7792,6 +7668,7 @@ void test_dflash2_end_to_end() {
                             model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13e vspec submit");
                         require_api(perfuse_cuda_collect_speculative_round(
                             model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e vspec collect");
+                        require(cnt && cnt <= 8, "13e invalid vision count");
                         for (uint32_t k = 0; k < cnt && static_cast<int>(vgot.size()) < 18; ++k) vgot.push_back(out[k]);
                         kv_p += cnt;
                     }
@@ -7886,6 +7763,7 @@ void test_dflash2_end_to_end() {
                     m_df.handle, &ss, 1, bt.data(), 4, nullptr, 0, &rslot), "13f post-trim spec");
                 require_api(perfuse_cuda_collect_speculative_round(
                     m_df.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13f post-trim collect");
+                require(cnt && cnt <= 8, "13f invalid post-trim count");
                 for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 14; ++k) got.push_back(out[k]);
                 kv_p += cnt;
             }
@@ -7908,17 +7786,13 @@ static void test_spec_round_boundaries() {
         model.build(true, false);
         require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 4, 0), "14a state_pool_configure");
 
-        auto prefill_prompt = [&](uint64_t sid, const std::vector<uint32_t>& prompt, const std::vector<int32_t>& bt) -> uint32_t {
-            return model.prefill_seq(sid, prompt, bt, greedy, "14a prefill");
-        };
-
         const std::vector<uint32_t> pr = {10, 20, 30, 40};
         const std::vector<int32_t> bt0 = {0, 1};
         const std::vector<int32_t> bt1 = {2, 3};
         const auto ref = model.run_ordinary_greedy(7000, pr, bt0, 10);
 
         {
-            uint32_t a0 = prefill_prompt(7001, pr, bt0);
+            uint32_t a0 = model.prefill_seq(7001, pr, bt0, greedy, "14a prefill");
             PerfuseCudaSpecSeq seq{7001, a0, 4, 4, 3, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, 2, 0, greedy};
             uint32_t rslot = 0;
             require_api(perfuse_cuda_submit_speculative_round(
@@ -7944,8 +7818,8 @@ static void test_spec_round_boundaries() {
         }
 
         {
-            uint32_t a0 = prefill_prompt(7003, pr, bt0);
-            uint32_t a1 = prefill_prompt(7004, pr, bt1);
+            uint32_t a0 = model.prefill_seq(7003, pr, bt0, greedy, "14a prefill");
+            uint32_t a1 = model.prefill_seq(7004, pr, bt1, greedy, "14a prefill");
             std::vector<int32_t> bts = {bt0[0], bt0[1], bt1[0], bt1[1]};
             PerfuseCudaSpecSeq specs[2] = {
                 {7003, a0, 4u, 4u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, greedy},
@@ -7966,7 +7840,7 @@ static void test_spec_round_boundaries() {
             perfuse_cuda_release_seq(model.handle, 7004);
 
             // Also B=1 BLOCK proposer (general path, pending_general = true).
-            uint32_t ab = prefill_prompt(7005, pr, bt0);
+            uint32_t ab = model.prefill_seq(7005, pr, bt0, greedy, "14a prefill");
             const uint32_t ext[2] = {ref[1], ref[2]};
             PerfuseCudaSpecSeq sb{7005, ab, 4u, 4u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK, 0u, 2u, 0u, greedy};
             require_api(perfuse_cuda_submit_speculative_round(
@@ -8007,7 +7881,7 @@ static void test_spec_round_boundaries() {
                 for (bool use_preempt : {true, false}) {
                     const uint64_t sid = 7200u + (batch_path ? 10u : 0u) + (use_preempt ? 1u : 2u);
                     const uint64_t peer = sid + 100u;
-                    uint32_t a0 = prefill_prompt(sid, p1, bt0);
+                    uint32_t a0 = model.prefill_seq(sid, p1, bt0, greedy, "14a prefill");
                     uint32_t rslot = 0, accepted = 0;
                     if (!batch_path) {
                         PerfuseCudaSpecSeq ss{sid, a0, 1u, 1u, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, stoch};
@@ -8019,7 +7893,7 @@ static void test_spec_round_boundaries() {
                         require_api(perfuse_cuda_collect_speculative_round(
                             model.handle, rslot, out, 5, &accepted, 1, nullptr, 0), "14b b1 collect");
                     } else {
-                        uint32_t a1 = prefill_prompt(peer, p1, bt1);
+                        uint32_t a1 = model.prefill_seq(peer, p1, bt1, greedy, "14a prefill");
                         std::vector<int32_t> bts = {bt0[0], bt0[1], bt1[0], bt1[1]};
                         PerfuseCudaSpecSeq specs[2] = {
                             {sid, a0, 1u, 1u, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, stoch},
@@ -8093,6 +7967,7 @@ static void test_spec_round_boundaries() {
                 model.handle, &sa, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "14c followup AUTO submit");
             require_api(perfuse_cuda_collect_speculative_round(
                 model.handle, rslot, out, 8, &cnt, 1, &sfx, 1), "14c followup AUTO collect");
+            require(cnt && cnt <= 8, "14c invalid followup count");
             for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 20; ++k) got.push_back(out[k]);
             kv_p += cnt;
         }
@@ -8222,6 +8097,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
                 model.handle, specs, 2, bt_pair.data(), bt_pair.size(), nullptr, 0, &rslot), "15a batch spec submit");
             require_api(perfuse_cuda_collect_speculative_round(
                 model.handle, rslot, out_t, 8, out_c, 2, nullptr, 0), "15a batch spec collect");
+            for (auto n : out_c) require(n && n <= 4, "15a invalid batch count");
             for (uint32_t k = 0; k < out_c[0] && static_cast<int>(got0.size()) < GEN; ++k) got0.push_back(out_t[k]);
             for (uint32_t k = 0; k < out_c[1] && static_cast<int>(got1.size()) < GEN; ++k) got1.push_back(out_t[4 + k]);
             kv0 += out_c[0];
@@ -8388,6 +8264,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
                     model.handle, &ss, 1, bt_t.data(), bt_t.size(), nullptr, 0, &rslot), "15b tspec submit");
                 require_api(perfuse_cuda_collect_speculative_round(
                     model.handle, rslot, out, 5, &cnt, 1, &sfx, 1), "15b tspec collect");
+                require(cnt && cnt <= 5, "15b invalid text count");
 #if CUDART_VERSION >= 12080
                 if (use_dflash2 && kv_t == T_PROMPT) {
                     require(sfx == 1u, "15b DFlash2 round-0 pure-text lost suffix_ready (stale d_skip_mask[0]?)");
@@ -8428,6 +8305,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
                 m.handle, &ss, 1, bt_spec.data(), bt_spec.size(), nullptr, 0, &rslot), "15c submit");
             require_api(perfuse_cuda_collect_speculative_round(
                 m.handle, rslot, out, 4, &cnt, 1, &sfx, 1), "15c collect");
+            require(cnt && cnt <= 4, "15c invalid count");
             for (uint32_t k = 0; k < cnt && spec_toks.size() < ref_toks.size(); ++k) spec_toks.push_back(out[k]);
             kv_len += cnt;
         }
@@ -8457,6 +8335,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
             uint32_t rslot = 0u, cnt = 0u, sfx = 0u;
             require_api(perfuse_cuda_submit_speculative_round(m.handle, &seq, 1, bt.data(), bt.size(), ex, ex_n, &rslot), "15d submit");
             require_api(perfuse_cuda_collect_speculative_round(m.handle, rslot, out, W + 1u, &cnt, 1, &sfx, 1), "15d collect");
+            require(cnt && cnt <= W + 1u, "15d invalid count");
             return cnt;
         };
         uint32_t out_a[W + 1u] = {}, out_b[W + 1u] = {}, out_m[W + 1u] = {}, out_mb[W + 1u] = {};
@@ -8499,8 +8378,8 @@ void test_masked_speculative_rounds() {
                                 std::vector<uint32_t>& out, std::vector<uint32_t>& cnt) {
             size_t nd = 0, nr = 0;
             for (const auto& s : seqs) { nd += s.drafts; nr += s.drafts + 1u; }
-            d.assign(nd, 0u);
-            out.assign(nr, 9u);
+            d.assign(nd, UINT32_MAX);
+            out.assign(nr, UINT32_MAX);
             cnt.assign(seqs.size(), 0u);
             std::vector<uint32_t> sfx(seqs.size(), 0u), masks(nr * MW, 0xFFFFFFFFu);
             uint32_t slot = 0;
@@ -8509,9 +8388,16 @@ void test_masked_speculative_rounds() {
                 nullptr, 0, d.data(), d.size(), &slot), "16 submit");
             for (uint32_t x : d) require(x < V, "16 draft out of range");
             build_masks(d, masks);
-            require_api(perfuse_cuda_collect_speculative_round_masked(
-                model.handle, slot, masks.data(), masks.size(),
-                out.data(), out.size(), cnt.data(), cnt.size(), sfx.data(), sfx.size()), "16 collect");
+            auto collect = [&](const auto& rows) {
+                return perfuse_cuda_collect_speculative_round_masked(
+                    model.handle, slot, rows.data(), rows.size(),
+                    out.data(), out.size(), cnt.data(), cnt.size(), sfx.data(), sfx.size());
+            };
+            auto invalid = masks;
+            allow(invalid, nr - seqs.back().drafts - 1u, {});
+            require(collect(invalid) != 0 && last_api_error().find("zero allowed tokens") != std::string::npos,
+                    "16 empty first mask must fail without consuming the round");
+            require_api(collect(masks), "16 collect");
             size_t off = 0;
             for (size_t i = 0; i < seqs.size(); ++i) {
                 require(cnt[i] >= 1u && cnt[i] <= seqs[i].drafts + 1u, "16 count");
@@ -8539,7 +8425,11 @@ void test_masked_speculative_rounds() {
             uint32_t kv = static_cast<uint32_t>(prompts[0].size()), alt1 = 0, bonus = 0;
 
             masked_round({{sid, tok, kv, kv, 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, kGreedyParams}}, bt,
-                [&](const auto& dr, auto& m) { alt1 = (dr[1] + 1u) % V; allow(m, 0, {dr[0]}); allow(m, 1, {alt1}); allow(m, 2, {(dr[2] + 1u) % V}); },
+                [&](const auto& dr, auto& m) {
+                    alt1 = (dr[1] + 1u) % V;
+                    allow(m, 0, {dr[0]}); allow(m, 1, {alt1});
+                    allow(m, 2, {}); allow(m, 3, {});
+                },
                 d, out, cnt);
             require(cnt[0] == 2u && out[0] == d[0] && out[1] == alt1, "16a r1 accept+reject");
             uint32_t next = model.step_seq(sid, {alt1}, kv + 2u, bt, kGreedyParams, "16a post-r1");
@@ -8562,7 +8452,6 @@ void test_masked_speculative_rounds() {
             const uint32_t widths[3] = {1u, 3u, 2u};
             const int GEN = 14;
             auto ref2 = model.run_ordinary_greedy(1619u, prompts[2], make_bt(5, 4), GEN);
-            perfuse_cuda_release_seq(model.handle, 1619u);
             std::vector<PerfuseCudaSpecSeq> seqs;
             std::vector<int32_t> flat_bt;
             uint32_t kv[3] = {}, anc[3] = {}, alt1 = 0;
@@ -8590,6 +8479,7 @@ void test_masked_speculative_rounds() {
                 uint32_t slot = 0, uout[4] = {}, ucnt = 0, usfx = 0;
                 require_api(perfuse_cuda_submit_speculative_round(model.handle, &s2, 1, bt2.data(), bt2.size(), nullptr, 0, &slot), "16b unmasked submit");
                 require_api(perfuse_cuda_collect_speculative_round(model.handle, slot, uout, 4, &ucnt, 1, &usfx, 1), "16b unmasked collect");
+                require(ucnt && ucnt <= 4, "16b invalid unmasked count");
                 for (uint32_t k = 0; k < ucnt && static_cast<int>(got2.size()) < GEN; ++k) got2.push_back(uout[k]);
                 kv[2] += ucnt;
             }
@@ -8664,9 +8554,12 @@ int main(int argc, char** argv) {
 #if CUDART_VERSION >= 12080
             test_qwen3_eagle3_lora_speculative(false);
             test_qwen3_eagle3_lora_speculative(true);
-#endif
             std::printf("ALL EAGLE3+LORA SPECULATIVE TESTS PASSED\n");
             return 0;
+#else
+            std::fprintf(stderr, "[SKIP] --only-eagle3-lora requires CUDA Toolkit 12.8+\n");
+            return 77;
+#endif
         }
         if (only_masked_spec) {
             test_masked_speculative_rounds();

@@ -130,16 +130,8 @@ priv fn cmp_token_bytes(
     let la = tok_len[a.to_u64()].to_u64()
     let ob = tok_off[b.to_u64()].to_u64()
     let lb = tok_len[b.to_u64()].to_u64()
-    let n = std.num.min(la, lb)
-    for i in 0u64..n {
-        let ba = pool[oa + i]
-        let bb = pool[ob + i]
-        if ba < bb { return .Less }
-        if ba > bb { return .Greater }
-    }
-    if la < lb { return .Less }
-    if la > lb { return .Greater }
-    a.cmp(b)
+    let order = std.bytes.cmp(pool[oa..oa + la], pool[ob..ob + lb])
+    if order is .Equal { a.cmp(b) } else { order }
 }
 
 @derive(Copy)

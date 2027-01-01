@@ -42,19 +42,15 @@ inline constexpr uint32_t code_bit(int words) {
     return 1u;
 }
 
-inline size_t a8_bytes(size_t rows, int dim) {
-    return rows * static_cast<size_t>(dim) + rows * static_cast<size_t>(dim >> 7) * sizeof(float2);
-}
+using proj_detail::a8_bytes;
 
 inline int max_chunk_tokens(
     int T, int K, int H, int MOE_I, bool gu_uniform_in_signs,
     size_t act_scratch_bytes, size_t down_out_bytes, int max_chunk_cap
 ) {
     if (T <= 0 || K <= 0 || H <= 0 || MOE_I <= 0 || max_chunk_cap <= 0) return 0;
-    const size_t down_a8_per_tok = static_cast<size_t>(K) *
-        (static_cast<size_t>(MOE_I) + static_cast<size_t>(MOE_I >> 7) * sizeof(float2));
-    const size_t gu_a8_per_tok = (gu_uniform_in_signs ? 1u : static_cast<size_t>(K)) *
-        (static_cast<size_t>(H) + static_cast<size_t>(H >> 7) * sizeof(float2));
+    const size_t down_a8_per_tok = a8_bytes(K, MOE_I);
+    const size_t gu_a8_per_tok = a8_bytes(gu_uniform_in_signs ? 1 : K, H);
     const size_t down_min_slice_per_tok =
         static_cast<size_t>(K) * static_cast<size_t>(std::min(H, 512)) * sizeof(float);
 
@@ -639,6 +635,10 @@ inline void launch_gate_up_silu_a8(
 ) {
     const int cm = ct * K;
     const int gu_rows = gu_uniform_in_signs ? ct : cm;
+    if (!proj_detail::aligned4(x_chunk) || (reinterpret_cast<uintptr_t>(gu_a8_scratch) & 15u) ||
+        (reinterpret_cast<uintptr_t>(down_a8_scratch) & 15u)) {
+        throw std::runtime_error("FITQ grouped projection misaligned input or A8 scratch");
+    }
     if (a8_bytes(static_cast<size_t>(gu_rows), H) > gu_a8_bytes) {
         throw std::runtime_error("FITQ grouped gate_up A8 scratch too small");
     }
@@ -656,7 +656,6 @@ inline void launch_gate_up_silu_a8(
     const dim3 gu_grid(MOE_I >> 7, max_tiles);
     detail::dispatch_family(gu_w_mask, [&](auto fam) {
         using F = decltype(fam);
-        (void)F::mask;
         detail::gate_up_fused_mma_kernel<F::w0, F::w1, F::w2, F::w3><<<gu_grid, 512, 0, stream>>>(
             a_gu, meta_gu, tiles, gu_views, dn_views, a_down, meta_down,
             H, MOE_I, K, gu_uniform_in_signs != nullptr);
@@ -673,6 +672,9 @@ inline void launch_down_slice(
     int max_tiles, int cm, int MOE_I, int H, int n_block_offset, int H_slice,
     uint32_t dn_w_mask = 0u
 ) {
+    if (!proj_detail::aligned4(down_out) || (reinterpret_cast<uintptr_t>(down_a8_scratch) & 15u)) {
+        throw std::runtime_error("FITQ grouped projection misaligned output or A8 scratch");
+    }
     const int8_t* a_down = static_cast<const int8_t*>(down_a8_scratch);
     const float2* meta_down = reinterpret_cast<const float2*>(a_down + static_cast<size_t>(cm) * MOE_I);
     const dim3 dn_grid(H_slice >> 7, max_tiles);

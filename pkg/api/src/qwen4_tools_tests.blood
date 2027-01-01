@@ -223,33 +223,32 @@ priv fn send_reply(
     engine.Request.drop_unused(move req)
 }
 
-test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool history round-trip, and plain chat" {
+test "loopback HTTP serves complete and truncated Qwen4 tool calls, SSE and tool history" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
         let tok = make_qwen4_api_test_tokenizer()?
         let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
         let fix = loopback_fixture_new(tok, 8u64, http.ServerConfig { drain_ms: 500u64 })?
         defer loopback_fixture_close(move fix)
 
-        // Fake engine inspects prompt tokens to reply deterministically:
-        // - If prompt has <|im_start|>tool -> reply final text answer.
-        // - Else if prompt has # Tools -> emit a real Qwen4 <tool_call>...</tool_call>.
-        // - Else -> emit plain chat answer containing literal "<tool_call>".
         scope {
             let t_engine = fork {
                 let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(fix.tok_shared, { t => t.clone() })
                 while (try recv_generation(fix.cmd_ch)) is .Ok(req) {
                     assert req.sampling.temperature == 0.75f32 && req.max_new_tokens == 384u32
                     let decoded_prompt = tcopy.decode(req.prompt_ids.view_of(), false)
+                    assert decoded_prompt.contains("# Tools\n")
                     let out_ids: Vec<u32> = []
                     if decoded_prompt.contains("<|im_start|>tool\n") {
                         assert decoded_prompt.contains("<|im_start|>tool\n22C sunny\n<|im_end|>\n")
                         tcopy.encode_segment("It is 22C and sunny in Tokyo.", false, mut out_ids)
-                    } else if decoded_prompt.contains("# Tools\n") {
+                    } else {
                         out_ids.push(ctrl.tool_call_open)
                         tcopy.encode_segment("\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n", false, mut out_ids)
                         out_ids.push(ctrl.tool_call_close)
-                    } else {
-                        tcopy.encode_segment("Plain reply with <tool_call> text.", false, mut out_ids)
+                        if decoded_prompt.contains("truncated") {
+                            out_ids.push(ctrl.tool_call_open)
+                            tcopy.encode_segment("<func", false, mut out_ids)
+                        }
                     }
                     send_reply(fix.handle, move req, out_ids.view_of())
                 }
@@ -271,7 +270,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
             defer loopback_shutdown(fix)
 
             // 1. Non-streaming tool call.
-            let body1: [u8] = r#"{"model":"qwen4-35b-a3b","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"Weather in Tokyo?"}]}"#
+            let body1 = r#"{"model":"qwen4-35b-a3b","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"Weather in Tokyo?"}]}"#
             let r1 = test_post(fix.port, "/v1/chat/completions", "application/json", body1)?
             assert r1.status == 200u16
             let c1 = std.json.Cursor.new(r1.body.view_of())
@@ -289,7 +288,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
 
             // 2. Streaming SSE tool call with include_usage: verify every frame (tool_calls deltas,
             //    finish_reason="tool_calls", usage:null on each non-usage frame, final usage, [DONE]).
-            let body2: [u8] = r#"{"model":"qwen4-35b-a3b","stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"Weather in Tokyo?"}]}"#
+            let body2 = body1.replace("\"tools\":", r#""stream":true,"stream_options":{"include_usage":true},"tools":"#)
             let r2 = test_post(fix.port, "/v1/chat/completions", "application/json", body2)?
             assert r2.status == 200u16
             assert (http.reply_header(r2, "Content-Type") ?? "").contains("text/event-stream")
@@ -332,6 +331,21 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
             assert ch3.field("finish_reason")?.as_str()? == "stop"
             assert ch3.field("message")?.field("content")?.as_str()? == "It is 22C and sunny in Tokyo."
             assert ch3.field("message")?.get_field("tool_calls")?.is_none()
+
+            // Stop before the second function header must not report a complete set of calls.
+            let partial = body1.replace("Weather in Tokyo?", "truncated")
+            let reply = test_post(fix.port, "/v1/chat/completions", "application/json", partial)?
+            let choice = std.json.Cursor.new(reply.body.view_of()).field("choices")?.index(0)?
+            assert choice.field("finish_reason")?.as_str()? == "stop"
+            let calls = choice.field("message")?.field("tool_calls")?
+            assert calls.index(0)?.field("function")?.field("arguments")?.as_str()? == tc1_args
+            assert (try calls.index(1)).is_err()
+            let stream = test_post(fix.port, "/v1/chat/completions", "application/json", body2.replace("Weather in Tokyo?", "truncated"))?
+            let frames = parse_sse_frames(stream.body.view_of())?
+            assert frames.len() >= 4 && frames[frames.len() - 1] == "[DONE]"
+            let first = assert_sse_frame_meta(std.json.Cursor.new(frames[0]), false, "stop", true)?
+            assert first.field("delta")?.field("tool_calls")?.index(0)?.field("function")?.field("name")?.as_str()? == "get_weather"
+            let _ = assert_sse_frame_meta(std.json.Cursor.new(frames[frames.len() - 3]), true, "stop", true)?
         }
     }
 }
@@ -345,7 +359,7 @@ priv struct StreamParseAcc {
     incomplete: bool = false
 }
 
-priv fn StreamParseAcc.apply(mut acc: StreamParseAcc, move delta: AssistantStreamDelta) {
+priv fn collect_delta(mut acc: StreamParseAcc, move delta: AssistantStreamDelta) {
     acc.reasoning.push(delta.reasoning)
     acc.content.push(delta.content)
     acc.completed += delta.completed_tool_calls
@@ -377,9 +391,9 @@ priv fn collect_stream_parser(
     let p = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: expect_thinking, parse_tools: parse_tools }, req_seq)
     let acc = StreamParseAcc {}
     for tid in ids {
-        acc.apply(p.push_token(tok, tid, tools))
+        collect_delta(mut acc, p.push_token(tok, tid, tools))
     }
-    acc.apply(p.finish(tools))
+    collect_delta(mut acc, p.finish(tools))
     acc.incomplete = p.has_incomplete_tool_call()
     acc
 }
@@ -409,15 +423,15 @@ test "incremental tool_calls stream immediately with safe-end watermark" {
     let p = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: false, parse_tools: true }, 42u64)
     let acc1 = StreamParseAcc {}
     for tid in prefix_ids {
-        acc1.apply(p.push_token(tok, tid, tools.view_of()))
+        collect_delta(mut acc1, p.push_token(tok, tid, tools.view_of()))
     }
     assert acc1.calls.len() == 1u64 && acc1.calls[0].name == "write_file"
     assert acc1.calls[0].arguments_json.contains("\"path\":\"notes/你好.md\"")
     assert acc1.calls[0].arguments_json.contains("line1 \\\"quoted\\\"")
     for tid in suffix_ids {
-        acc1.apply(p.push_token(tok, tid, tools.view_of()))
+        collect_delta(mut acc1, p.push_token(tok, tid, tools.view_of()))
     }
-    acc1.apply(p.finish(tools.view_of()))
+    collect_delta(mut acc1, p.finish(tools.view_of()))
     assert acc1.reasoning.is_empty() && acc1.content.is_empty() && acc1.calls.len() == 1u64
 
     let ab: [u8] = acc1.calls[0].arguments_json
@@ -504,6 +518,8 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                 let is_finish = i + 1u64 == content_count2
                 let ch = assert_sse_frame_meta(std.json.Cursor.new(fb), is_finish, "stop", true)?
                 let delta = ch.field("delta")?
+                if i == 0 { assert delta.field("role")?.as_str()? == "assistant" }
+                else { assert delta.get_field("role")?.is_none() }
                 if delta.get_field("reasoning_content")? is .Some(rc) {
                     assert !is_finish
                     r_acc.push(rc.as_str()?)
@@ -587,6 +603,15 @@ test "streaming tool_calls stays invariant across distinct BPE token boundaries 
     ws_ids.push(ctrl_a.tool_call_close)
     let s_ws = collect_stream_parser(tok_a, ctrl_a, tools.view_of(), ws_ids.view_of(), false, true, 14u64)
     assert s_ws.completed == 1u64 && !s_ws.incomplete
+
+    // A later complete call must not mask a headerless call that closed or restarted.
+    for closed in [true, false] {
+        let ids: Vec<u32> = [ctrl_a.tool_call_open]
+        if closed { ids.push(ctrl_a.tool_call_close) }
+        for id in ws_ids { ids.push(id) }
+        let partial = collect_stream_parser(tok_a, ctrl_a, tools.view_of(), ids.view_of(), false, true)
+        assert partial.completed == 1 && partial.incomplete && partial.calls.len() == 1
+    }
 }
 
 test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-streaming completes without stalling" {

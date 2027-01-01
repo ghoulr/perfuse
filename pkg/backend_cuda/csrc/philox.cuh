@@ -24,12 +24,11 @@ __device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair_domain(
     constexpr uint32_t W1 = 0xBB67AE85u;
     #pragma unroll
     for (int r = 0; r < 10; ++r) {
-        uint64_t p0 = static_cast<uint64_t>(M0) * c0;
-        uint64_t p1 = static_cast<uint64_t>(M1) * c2;
-        uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
-        uint32_t lo0 = static_cast<uint32_t>(p0);
-        uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
-        uint32_t lo1 = static_cast<uint32_t>(p1);
+        // Clang 23 on SM120 can miscompile the widened products in divergent sampling paths.
+        uint32_t hi0 = __umulhi(M0, c0);
+        uint32_t lo0 = M0 * c0;
+        uint32_t hi1 = __umulhi(M1, c2);
+        uint32_t lo1 = M1 * c2;
         c0 = hi1 ^ c1 ^ k0;
         c1 = lo1;
         c2 = hi0 ^ c3 ^ k1;

@@ -35,7 +35,7 @@ priv struct FitqPlan {
     table_shards: Vec<str>
     matrices: Vec<FitqMatrixDesc>
     weight_map: Map<str, str>
-    shard_sha256: Map<str, str>
+    upload_sha256: Map<str, str>
 }
 
 priv struct FitqShardMeta {
@@ -144,16 +144,6 @@ priv fn fitq_code_words(code: str) -> u32 fails { EngineError } {
             msg: "legacy FITQ 1.0 code is illegal in FITQ 2.0: $code"
         }
         _ => fail EngineError.InvalidWeights { msg: "unsupported FITQ 2.0 code: $code" }
-    }
-}
-
-priv fn fitq_dtype_itemsize(dtype: str) -> u64 fails { EngineError } {
-    match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1u64
-        "U16" | "I16" | "F16" | "BF16" => 2u64
-        "U32" | "I32" | "F32" => 4u64
-        "U64" | "I64" | "F64" => 8u64
-        _ => fail EngineError.InvalidWeights { msg: "unsupported FITQ exact dtype: $dtype" }
     }
 }
 
@@ -689,11 +679,8 @@ priv fn parse_fitq_tensor_record(
                 fail EngineError.InvalidWeights { msg: "FITQ exact tensor $name has invalid keys or parts" }
             }
             let .Some(dt) = dtype else { fail EngineError.InvalidWeights { msg: "FITQ exact $name missing dtype" } }
-            let _ = fitq_dtype_itemsize(dt)?
-            let numel = 1u64
-            for dim in sh {
-                if dim == 0u64 { fail EngineError.InvalidWeights { msg: "FITQ exact $name must have non-zero elements" } }
-                numel = checked_mul_u64(numel, dim, "FITQ tensor $name")?
+            if safetensors_nbytes(dt, sh, "FITQ tensor $name")? == 0u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ exact $name must have non-zero elements" }
             }
             check_part(pm, "data", name, "FITQ tensor $name")?
             FitqRecordKind.Exact { dtype: dt }
@@ -1012,8 +999,7 @@ priv fn build_expected_parts(
                 per_shard[si] += 2u64
             }
             .Exact { dtype } => {
-                let bytes = fitq_dtype_itemsize(dtype)?
-                for dim in rec.shape { bytes = checked_mul_u64(bytes, dim, name)? }
+                let bytes = safetensors_nbytes(dtype, rec.shape, name)?
                 insert_expected_part(mut expected, name.clone(), si, dtype.clone(), rec.shape.clone(), bytes)?
                 per_shard[si] += 1u64
             }
@@ -1032,40 +1018,16 @@ priv fn validate_fitq_index(
     shards: Vec<FitqShardMeta>,
     expected: Map<str, FitqExpectedPart>,
 ) -> Map<str, str> needs { std.sys.Fs } fails { EngineError } {
-    let text = read_json(index_path)?
-    let obj = std.json.Cursor.new(text)
-    let wm: Map<str, str> = Map.new()
-    try {
-        if obj.kind()? != .Object { fail EngineError.InvalidWeights { msg: "invalid FITQ safetensors index: $index_path" } }
-        let seen: Set<str> = Set.new()
-        let wm_cur = Option<std.json.Cursor>.None
-        while obj.next_field()? is .Some(field) {
-            let k = field.key_str()?
-            if !seen.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key in FITQ index: $k" } }
-            if k == "weight_map" { wm_cur = .Some(field.value) }
-            else if k == "metadata" && field.value.kind()? != .Object {
-                fail EngineError.InvalidWeights { msg: "FITQ index metadata must be an object" }
-            }
+    let wm = weight_map(read_json(index_path)?, true)?
+    for i in 0u64..wm.len() {
+        let st_name = wm.keys_view()[i]
+        let shard_file = wm.values_view()[i]
+        let .Some(part) = expected.get_view(st_name) else {
+            fail EngineError.InvalidWeights { msg: "FITQ index has unexpected tensor: $st_name" }
         }
-        if !obj.at_end() { fail EngineError.InvalidWeights { msg: "trailing data in FITQ index: $index_path" } }
-        let .Some(wmc) = wm_cur else { fail EngineError.InvalidWeights { msg: "FITQ index missing weight_map" } }
-        if wmc.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ index weight_map must be an object" } }
-        let wobj = wmc
-        while wobj.next_field()? is .Some(field) {
-            let st_name = field.key_str()?
-            let shard_file = field.value.as_str()?
-            if wm.contains(st_name) { fail EngineError.InvalidWeights { msg: "duplicate weight_map tensor: $st_name" } }
-            let .Some(part) = expected.get_view(st_name) else {
-                fail EngineError.InvalidWeights { msg: "FITQ index has unexpected tensor: $st_name" }
-            }
-            if shards[part.shard].file != shard_file {
-                fail EngineError.InvalidWeights { msg: "FITQ index maps $st_name to $shard_file, manifest declares ${shards[part.shard].file}" }
-            }
-            wm.insert(st_name, shard_file)
+        if shards[part.shard].file != shard_file {
+            fail EngineError.InvalidWeights { msg: "FITQ index maps $st_name to $shard_file, manifest declares ${shards[part.shard].file}" }
         }
-    } catch {
-        std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "malformed FITQ safetensors index: $index_path" }
-        _ => ?
     }
     if wm.len() != expected.len() {
         fail EngineError.InvalidWeights { msg: "FITQ index weight_map count (${wm.len()}) != manifest part count (${expected.len()})" }
@@ -1141,8 +1103,7 @@ priv fn parse_shard_entry(
     let .Some(dt) = dtype else { fail EngineError.InvalidWeights { msg: "missing dtype in $ctx" } }
     let .Some(sh) = shape else { fail EngineError.InvalidWeights { msg: "missing shape in $ctx" } }
     let .Some((s0, s1)) = offs else { fail EngineError.InvalidWeights { msg: "missing data_offsets in $ctx" } }
-    let want_bytes = fitq_dtype_itemsize(dt)?
-    for dim in sh { want_bytes = checked_mul_u64(want_bytes, dim, ctx)? }
+    let want_bytes = safetensors_nbytes(dt, sh, ctx)?
     if s1 < s0 || s1 > payload_len || s1 - s0 != want_bytes {
         fail EngineError.InvalidWeights { msg: "invalid data_offsets in $ctx" }
     }
@@ -1156,6 +1117,7 @@ priv fn validate_fitq_shard(
     snapshot: str,
     expected: Map<str, FitqExpectedPart>,
     expected_count: u64,
+    has_table: bool,
 ) needs { std.sys.Fs } fails { EngineError } {
     let path = std.path.join(dir, sm.file)
     let map = try {
@@ -1233,6 +1195,8 @@ priv fn validate_fitq_shard(
         pos = sp.end
     }
     if pos != payload_len { fail EngineError.InvalidWeights { msg: "unclaimed payload bytes in ${sm.file}" } }
+    // The backend maps PLE tables by path, even when no tensor in this shard is uploaded.
+    if has_table { verify_bytes_sha256(raw, sm.sha256, "FITQ shard ${sm.file}")? }
 }
 
 priv fn verify_bytes_sha256(raw: [u8], want_sha: str, ctx: str) fails { EngineError } {
@@ -1265,7 +1229,8 @@ priv fn verify_fitq_config_source_file(dir: str, config_file: Option<(u64, str)>
 
 /// Validates a FITQ 2.0/2.0-dev checkpoint directory (manifest, signature, layout-invariant
 /// `weights_sha256`, `config.json` source hash when listed, `model.safetensors.index.json`,
-/// and all shard headers/alignment/padding/part descriptors) and returns the registration plan.
+/// all shard headers/alignment/padding/part descriptors, and PLE shard hashes).
+/// Remaining shard hashes are checked on upload.
 priv fn load_fitq_plan(
     dir: str,
     qcfg: FitqQuantConfig,
@@ -1284,10 +1249,6 @@ priv fn load_fitq_plan(
     let (expected_parts, per_shard_counts) = build_expected_parts(parsed)?
     let index_path = std.path.join(dir, "model.safetensors.index.json")
     let wm = validate_fitq_index(index_path, parsed.meta.shards, expected_parts)?
-
-    for si in 0u64..parsed.meta.shards.len() {
-        validate_fitq_shard(dir, si, parsed.meta.shards[si], parsed.meta.snapshot, expected_parts, per_shard_counts[si])?
-    }
 
     let has_table = Vec.filled<bool>(parsed.meta.shards.len(), false)
     let matrices: Vec<FitqMatrixDesc> = []
@@ -1314,14 +1275,16 @@ priv fn load_fitq_plan(
         })
     }
     let table_shards: Vec<str> = []
-    let shard_sha256: Map<str, str> = Map.new()
+    let upload_sha256: Map<str, str> = Map.new()
     let si = 0u64
     for sm in move parsed.meta.shards {
+        validate_fitq_shard(dir, si, sm, parsed.meta.snapshot, expected_parts, per_shard_counts[si], has_table[si])?
         if has_table[si] {
             table_shards.push(std.path.join(dir, sm.file))
+        } else {
+            upload_sha256.insert(move sm.file, move sm.sha256)
         }
-        shard_sha256.insert(move sm.file, move sm.sha256)
         si += 1u64
     }
-    FitqPlan { table_shards, matrices, weight_map: wm, shard_sha256 }
+    FitqPlan { table_shards, matrices, weight_map: wm, upload_sha256 }
 }

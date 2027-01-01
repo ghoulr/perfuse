@@ -133,7 +133,7 @@ void check_batch(uint64_t model, const std::vector<Query>& queries) {
 
 void check_vision(uint64_t model) {
     // Synthetic 16x16 gray JPEG.
-    const uint8_t jpeg[] = {
+    uint8_t jpeg[] = {
         255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1,
         0, 1, 0, 0, 255, 219, 0, 67, 0, 6, 4, 5, 6, 5, 4, 6,
         6, 5, 6, 7, 7, 6, 8, 10, 16, 10, 10, 9, 9, 10, 20, 14,
@@ -153,13 +153,21 @@ void check_vision(uint64_t model) {
     const std::vector<Query> mixed = {{1, 0, 17, a}, {3, 0, 21}, {2, 0, 97, b}};
     auto both = collect(model, submit(model, mixed, H), mixed.size(), H);
     auto plain = collect(model, submit(model, {{1, 0, 17}}, H), 1, H);
-    require(!std::equal(plain.begin(), plain.end(), both.begin()), "image features were ignored");
+    require(!std::equal(plain.begin(), plain.end(), both.begin()), "image query matched text-only pooling");
     check_batch(model, mixed);
+    auto original = collect(model, submit(model, {{1, 0, 17, a}}, H), 1, H);
     require_api(perfuse_cuda_collect_step(model, submit(model, {{1, 0, 3, a}}, 0), nullptr, 0), "image prefix");
     auto tail = collect(model, submit(model, {{1, 3, 17, a}}, H), 1, H);
     require(std::equal(tail.begin(), tail.end(), both.begin()), "image split changed output");
     perfuse_cuda_release_image(model, a);
     perfuse_cuda_release_image(model, b);
+    // Flip the six DC amplitude bits: gray 153 -> 103, with identical grid and MRoPE.
+    jpeg[sizeof jpeg - 4] ^= 0x3f;
+    uint64_t darker;
+    require_api(perfuse_cuda_encode_image(model, jpeg, sizeof jpeg, 2, 3, 0, &darker), "encode darker");
+    auto changed = collect(model, submit(model, {{1, 0, 17, darker}}, H), 1, H);
+    require(changed != original, "changing only the image pixels did not affect pooling");
+    perfuse_cuda_release_image(model, darker);
     std::puts("[PASS] mixed text, independent images and image split");
 }
 } // namespace

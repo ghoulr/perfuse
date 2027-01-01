@@ -91,7 +91,6 @@ struct NgramTable {
     NgramTable() = default;
     NgramTable(const NgramTable&) = delete;
     NgramTable& operator=(const NgramTable&) = delete;
-    ~NgramTable() { close(); }
 
     bool has_fitq_files() const { return !files.empty(); }
 
@@ -133,10 +132,8 @@ struct NgramTable {
             if (s[i] == '\\') {
                 if (i + 1 >= len) throw std::runtime_error("ngram safetensors: unterminated escape");
                 ++i;
-                out.push_back(s[i++]);
-            } else {
-                out.push_back(s[i++]);
             }
+            out.push_back(s[i++]);
         }
         if (i >= len || s[i] != '"') throw std::runtime_error("ngram safetensors: unterminated string");
         ++i;
@@ -215,12 +212,12 @@ struct NgramTable {
             throw std::runtime_error("invalid ngram safetensors file: " + path);
         }
         const size_t file_size = static_cast<size_t>(st.st_size);
+        NgramMappedFile out;
+        out.path = path;
         void* p = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) {
             throw std::runtime_error("mmap failed for ngram safetensors: " + path);
         }
-        NgramMappedFile out;
-        out.path = path;
         out.mapped = static_cast<const uint8_t*>(p);
         out.file_size = file_size;
 
@@ -367,6 +364,19 @@ struct NgramTable {
         }
     }
 
+    void load_i64(std::vector<int64_t>& dst, int expected_len, const std::string& key,
+                  const TensorMeta& m, const uint8_t* ptr) const {
+        if (is_bf16 && !dst.empty()) throw std::runtime_error("duplicate FITQ " + key);
+        if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != expected_len) {
+            if (is_bf16) throw std::runtime_error("invalid FITQ I64 tensor: " + key);
+            throw std::runtime_error("invalid ngram " + key.substr(key.rfind('.') + 1));
+        }
+        const size_t nbytes = m.end - m.start;
+        check_nbytes(key, nbytes, m.shape, sizeof(int64_t));
+        dst.resize(static_cast<size_t>(expected_len));
+        std::memcpy(dst.data(), ptr, nbytes);
+    }
+
     static bool parse_nonneg_int(const std::string& s, size_t pos, size_t len, int& out) {
         if (len == 0 || (len > 1 && s[pos] == '0')) return false;
         uint64_t v = 0;
@@ -478,27 +488,9 @@ struct NgramTable {
         }
         try {
             init_geometry(n_size, h_per_ngram, ple_dim, eos_id);
-            head_offsets.clear();
-            head_vocab_sizes.clear();
-            multipliers.clear();
-            shards.clear();
-            shard_row_starts.clear();
-            head_bias.reset();
             is_bf16 = true;
             row_words = head_dim;
-            bits_k = 0;
 
-            auto load_i64 = [&](std::vector<int64_t>& dst, int expected_len,
-                                const std::string& k, const TensorMeta& m,
-                                const uint8_t* ptr, size_t nbytes) {
-                if (!dst.empty()) throw std::runtime_error("duplicate FITQ " + k);
-                if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != expected_len) {
-                    throw std::runtime_error("invalid FITQ I64 tensor: " + k);
-                }
-                check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                dst.resize(static_cast<size_t>(expected_len));
-                std::memcpy(dst.data(), ptr, nbytes);
-            };
             static constexpr const char* kShardPrefix = "ngram_embedding.shard_";
             static constexpr const char* kShardTail = ".weight";
             const size_t shard_prefix_len = std::strlen(kShardPrefix);
@@ -521,11 +513,11 @@ struct NgramTable {
                         const size_t nbytes = m.end - m.start;
 
                         if (suffix == "ngram_heads_offsets") {
-                            load_i64(head_offsets, num_heads, k, m, ptr, nbytes);
+                            load_i64(head_offsets, num_heads, k, m, ptr);
                         } else if (suffix == "ngram_heads_vocab_sizes") {
-                            load_i64(head_vocab_sizes, num_heads, k, m, ptr, nbytes);
+                            load_i64(head_vocab_sizes, num_heads, k, m, ptr);
                         } else if (suffix == "layer_multipliers") {
-                            load_i64(multipliers, ngram_size, k, m, ptr, nbytes);
+                            load_i64(multipliers, ngram_size, k, m, ptr);
                         } else if (suffix.size() > shard_prefix_len + shard_tail_len &&
                                    suffix.compare(0, shard_prefix_len, kShardPrefix) == 0 &&
                                    suffix.compare(suffix.size() - shard_tail_len, shard_tail_len, kShardTail) == 0) {
@@ -565,6 +557,9 @@ struct NgramTable {
         close();
         try {
             init_geometry(n_size, h_per_ngram, ple_dim, eos_id);
+            if (head_dim > 1024) {
+                throw std::runtime_error("EXL3 PLE head_dim exceeds 1024 threads per block");
+            }
             files.push_back(mmap_file(path));
             const auto& file = files[0];
 
@@ -575,23 +570,11 @@ struct NgramTable {
                     const uint8_t* ptr = file.mapped + data_offset + m.start;
                     const size_t nbytes = m.end - m.start;
                     if (ends_with(k, ".head_offsets")) {
-                        if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != num_heads)
-                            throw std::runtime_error("invalid ngram head_offsets");
-                        check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                        head_offsets.resize(num_heads);
-                        std::memcpy(head_offsets.data(), ptr, nbytes);
+                        load_i64(head_offsets, num_heads, k, m, ptr);
                     } else if (ends_with(k, ".head_vocab_sizes")) {
-                        if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != num_heads)
-                            throw std::runtime_error("invalid ngram head_vocab_sizes");
-                        check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                        head_vocab_sizes.resize(num_heads);
-                        std::memcpy(head_vocab_sizes.data(), ptr, nbytes);
+                        load_i64(head_vocab_sizes, num_heads, k, m, ptr);
                     } else if (ends_with(k, ".layer_multipliers")) {
-                        if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != ngram_size)
-                            throw std::runtime_error("invalid ngram layer_multipliers");
-                        check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                        multipliers.resize(ngram_size);
-                        std::memcpy(multipliers.data(), ptr, nbytes);
+                        load_i64(multipliers, ngram_size, k, m, ptr);
                     } else if (ends_with(k, ".head_bias")) {
                         if (m.dtype != "F16" || m.shape.size() != 2 ||
                             m.shape[0] != num_heads || m.shape[1] != head_dim)
@@ -622,12 +605,12 @@ struct NgramTable {
                 !head_bias.ptr || shards.empty()) {
                 throw std::runtime_error("incomplete ngram_embedding.safetensors");
             }
-            row_words = static_cast<int>(shards[0].row_words);
-            bits_k = (row_words - 1) * 16 / head_dim;
-            if (bits_k <= 0 || bits_k > 8 || (row_words - 1) * 16 != head_dim * bits_k) {
+            const int64_t payload_words = shards[0].row_words - 1;
+            if (payload_words > head_dim / 2 || (payload_words * 16) % head_dim != 0) {
                 throw std::runtime_error("unsupported ngram trellis packing");
             }
-            is_bf16 = false;
+            row_words = static_cast<int>(shards[0].row_words);
+            bits_k = static_cast<int>(payload_words * 16 / head_dim);
             finalize_shards(/*require_contiguous_indices=*/false);
             finalized = true;
         } catch (...) {

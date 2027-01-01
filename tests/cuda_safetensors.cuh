@@ -1,6 +1,8 @@
 #pragma once
 
 #include "cuda_test_common.cuh"
+#include <charconv>
+#include <string_view>
 
 namespace perfuse_test {
 
@@ -32,15 +34,56 @@ struct JsonCursor {
         ++i;
     }
 
+    uint32_t hex_quad() {
+        require(s.size() - i >= 4, "truncated Unicode escape in JSON");
+        uint32_t value = 0;
+        const char* end = s.data() + i + 4;
+        auto result = std::from_chars(s.data() + i, end, value, 16);
+        require(result.ptr == end && result.ec == std::errc{}, "invalid Unicode escape in JSON");
+        i += 4;
+        return value;
+    }
+
+    void append_unicode(std::string& out) {
+        uint32_t cp = hex_quad();
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+            require(s.compare(i, 2, "\\u") == 0, "missing low surrogate in JSON");
+            i += 2;
+            const uint32_t low = hex_quad();
+            require(low >= 0xdc00 && low <= 0xdfff, "invalid low surrogate in JSON");
+            cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+        }
+        require(cp < 0xdc00 || cp > 0xdfff, "unpaired low surrogate in JSON");
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+            return;
+        }
+        const int shift = cp < 0x800 ? 6 : cp < 0x10000 ? 12 : 18;
+        const int prefix = shift == 6 ? 0xc0 : shift == 12 ? 0xe0 : 0xf0;
+        out.push_back(static_cast<char>(prefix | (cp >> shift)));
+        for (int bit = shift - 6; bit >= 0; bit -= 6)
+            out.push_back(static_cast<char>(0x80 | ((cp >> bit) & 63)));
+    }
+
     std::string parse_string() {
         expect('"');
         std::string out;
         while (i < s.size() && s[i] != '"') {
-            if (s[i] == '\\') {
-                ++i;
-                require(i < s.size(), "unterminated escape in JSON");
+            const char c = s[i++];
+            require(static_cast<unsigned char>(c) >= 0x20, "control character in JSON string");
+            if (c != '\\') {
+                out.push_back(c);
+                continue;
             }
-            out.push_back(s[i++]);
+            require(i < s.size(), "unterminated escape in JSON");
+            const char escape = s[i++];
+            if (escape == 'u') {
+                append_unicode(out);
+            } else {
+                const auto index = std::string_view("\"\\/bfnrt").find(escape);
+                require(index != std::string_view::npos, "invalid escape in JSON");
+                out.push_back("\"\\/\b\f\n\r\t"[index]);
+            }
         }
         expect('"');
         return out;

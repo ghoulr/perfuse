@@ -1,16 +1,74 @@
 #pragma once
 
-// GPU-resident log-mel frontend for Cohere Transcribe 2.0 (16 kHz mono).
-// Included inside perfuse_cuda_ops.cu's anonymous namespace (no system headers here).
+// Cohere and X-ASR use the same 256-thread, 512-point real-input FFT.
+namespace asr_fft {
+
+constexpr int kNFft = 512;
+constexpr int kLog2NFft = 9;
+constexpr int kHalfFft = kNFft / 2;
+constexpr double kTwoPi = 6.283185307179586476925286766559;
+
+// Each lane supplies samples tid and tid + 256. Leave the Nyquist bin complex
+// for Cohere; X-ASR only consumes power in bins 0..255.
+__device__ __forceinline__ void power_spectrum(float x0, float x1, float* s_re, float* s_im) {
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float s_tw_re[kHalfFft];
+    __shared__ float s_tw_im[kHalfFft];
+    double si = 0.0;
+    double ci = 0.0;
+    sincos((-kTwoPi / static_cast<double>(kNFft)) * static_cast<double>(tid), &si, &ci);
+    s_tw_re[tid] = static_cast<float>(ci);
+    s_tw_im[tid] = static_cast<float>(si);
+
+    const int r0 = static_cast<int>(__brev(static_cast<unsigned int>(tid)) >> (32 - kLog2NFft));
+    const int r1 = static_cast<int>(__brev(static_cast<unsigned int>(tid + kHalfFft)) >> (32 - kLog2NFft));
+    s_re[r0] = x0;
+    s_im[r0] = 0.0f;
+    s_re[r1] = x1;
+    s_im[r1] = 0.0f;
+    __syncthreads();
+
+    #pragma unroll
+    for (int stage = 0; stage < kLog2NFft; ++stage) {
+        const int half = 1 << stage;
+        const int k = tid & (half - 1);
+        const int group = tid >> stage;
+        const int i0 = (group << (stage + 1)) + k;
+        const int i1 = i0 + half;
+        const float ur = s_re[i0];
+        const float ui = s_im[i0];
+        const float br = s_re[i1];
+        const float bi = s_im[i1];
+        float vr = br;
+        float vi = bi;
+        if (stage > 0) {
+            const int tw_idx = k << (kLog2NFft - 1 - stage);
+            const float wr = s_tw_re[tw_idx];
+            const float wi = s_tw_im[tw_idx];
+            vr = br * wr - bi * wi;
+            vi = br * wi + bi * wr;
+        }
+        s_re[i0] = ur + vr;
+        s_im[i0] = ui + vi;
+        s_re[i1] = ur - vr;
+        s_im[i1] = ui - vi;
+        __syncthreads();
+    }
+    const float re = s_re[tid];
+    const float im = s_im[tid];
+    s_re[tid] = re * re + im * im;
+}
+
+}  // namespace asr_fft
+
 namespace cohere {
 
 namespace mel_detail {
 
+using asr_fft::kNFft;
+using asr_fft::kHalfFft;
 constexpr int kSampleRate = 16000;
 constexpr int kNMels = 128;
-constexpr int kNFft = 512;
-constexpr int kLog2NFft = 9;
-constexpr int kHalfFft = kNFft / 2;
 constexpr int kFreqBins = kNFft / 2 + 1;
 constexpr int kHopLength = 160;
 constexpr int kWinLength = 400;
@@ -21,7 +79,6 @@ constexpr int kMaxSamples = 35 * kSampleRate;
 constexpr float kPreemph = 0.97f;
 constexpr float kLogZeroGuard = 1.0f / static_cast<float>(1 << 24);
 constexpr double kNormEps = 1e-5;
-constexpr double kTwoPi = 6.283185307179586476925286766559;
 
 __device__ __forceinline__ double warp_reduce_sum_f64(double v) {
     #pragma unroll
@@ -62,62 +119,11 @@ __global__ void stft_log_mel_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ float s_re[kNFft];
     __shared__ float s_im[kNFft];
-    __shared__ float s_tw_re[kHalfFft];
-    __shared__ float s_tw_im[kHalfFft];
-
-    // Exact FP64-rounded half-circle twiddle table for 512-point DIT FFT.
-    double si = 0.0;
-    double ci = 0.0;
-    sincos((-kTwoPi / static_cast<double>(kNFft)) * static_cast<double>(tid), &si, &ci);
-    s_tw_re[tid] = static_cast<float>(ci);
-    s_tw_im[tid] = static_cast<float>(si);
 
     const int frame_start = t * kHopLength - kPad;
-    const int j0 = tid;
-    const int j1 = tid + kHalfFft;
-    const int r0 = static_cast<int>(__brev(static_cast<unsigned int>(j0)) >> (32 - kLog2NFft));
-    const int r1 = static_cast<int>(__brev(static_cast<unsigned int>(j1)) >> (32 - kLog2NFft));
-
-    s_re[r0] = load_windowed_sample(pcm, samples, window, frame_start, j0);
-    s_im[r0] = 0.0f;
-    s_re[r1] = load_windowed_sample(pcm, samples, window, frame_start, j1);
-    s_im[r1] = 0.0f;
-    __syncthreads();
-
-    #pragma unroll
-    for (int stage = 0; stage < kLog2NFft; ++stage) {
-        const int half = 1 << stage;
-        const int k = tid & (half - 1);
-        const int group = tid >> stage;
-        const int i0 = (group << (stage + 1)) + k;
-        const int i1 = i0 + half;
-
-        const float ur = s_re[i0];
-        const float ui = s_im[i0];
-        const float br = s_re[i1];
-        const float bi = s_im[i1];
-
-        float vr = br;
-        float vi = bi;
-        if (stage > 0) {
-            const int tw_idx = k << (kLog2NFft - 1 - stage);
-            const float wr = s_tw_re[tw_idx];
-            const float wi = s_tw_im[tw_idx];
-            vr = br * wr - bi * wi;
-            vi = br * wi + bi * wr;
-        }
-
-        s_re[i0] = ur + vr;
-        s_im[i0] = ui + vi;
-        s_re[i1] = ur - vr;
-        s_im[i1] = ui - vi;
-        __syncthreads();
-    }
-
-    // Power spectrum in-place into s_re[0..256].
-    const float re = s_re[tid];
-    const float im = s_im[tid];
-    s_re[tid] = re * re + im * im;
+    asr_fft::power_spectrum(
+        load_windowed_sample(pcm, samples, window, frame_start, tid),
+        load_windowed_sample(pcm, samples, window, frame_start, tid + kHalfFft), s_re, s_im);
     if (tid == 0) {
         const float re_nyq = s_re[kHalfFft];
         const float im_nyq = s_im[kHalfFft];
@@ -135,10 +141,7 @@ __global__ void stft_log_mel_kernel(
         for (int k = lane; k < kFreqBins; k += 32) {
             sum = fmaf(s_re[k], fb_row[k], sum);
         }
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-        }
+        sum = q5_k::detail::warp_reduce_sum(sum);
         if (lane == 0) {
             out_row[m] = logf(fmaxf(sum, 0.0f) + kLogZeroGuard);
         }

@@ -68,8 +68,15 @@ priv fn waiter_can_lookahead(
 priv fn retire_encoding(mut s: SeqState, mut cache: EngineCache) {
     if !s.media_pending { return }
     cache.vision_grid -= grid_size(s.images[s.next_image_idx - 1u64])
-    if s.encoding_key is .Some(key) { let _ = cache.encoding.remove(key) }
+    if s.vision_reservation is .Some((key, _)) { let _ = cache.encoding.remove(key) }
     s.media_pending = false
+}
+
+priv fn cancel_encoding(mut s: SeqState, mut cache: EngineCache) {
+    retire_encoding(mut s, mut cache)
+    if std.mem.replace(mut s.vision_reservation, .None) is .Some((_, bytes)) {
+        cache.ledger.release_vision(bytes)
+    }
 }
 
 /// Claim an in-flight image encode once the worker finishes, without launching new work.
@@ -83,47 +90,21 @@ priv fn claim_vision_pending(
         let last_idx = s.leases.len() - 1u64
         if !model.image_ready(s.leases[last_idx])? { return false }
         retire_encoding(mut s, mut cache)
-        if cache.vision_cache_enabled && s.encoding_key.is_some() {
-            let was_reserved = s.encoding_reserved
-            s.encoding_reserved = false
-            let est_bytes = s.encoding_bytes
-            s.encoding_bytes = 0u64
-            if std.mem.replace(mut s.encoding_key, .None) is .Some(key) {
-                let lease_opt: Option<core.VisionLease> = try {
-                    Option<core.VisionLease>.Some(s.leases.pop_linear()?)
-                } catch {
-                    NotFound => Option<core.VisionLease>.None
-                }
-                if move lease_opt is .Some(vl) {
-                    let vref = vl.to_ref()
-                    let raw_id = vl.into_id()
-                    let (fl, dup_id) = cache.img_cache.insert(key, raw_id, est_bytes)
-                    if dup_id is .Some(old_id) {
-                        model.release_image_id(old_id)
-                        if was_reserved {
-                            cache.ledger.release_vision(est_bytes)
-                        }
-                    }
-                    s.active_vision_refs.push(core.VisionRef {
-                        id: fl.image_id,
-                        start: vref.start,
-                        rows: vref.rows,
-                        cols: vref.cols,
-                    })
-                    s.feature_leases.push_linear(move fl)
-                } else if was_reserved {
-                    cache.ledger.release_vision(est_bytes)
-                }
-            } else if was_reserved {
+        if s.vision_reservation is .Some((key, est_bytes)) {
+            let vl = s.leases.pop_linear() catch {
+                NotFound => fail core.EngineError.InvalidConfig { msg: "missing pending vision lease" }
+            }
+            s.vision_reservation = .None
+            let vref = vl.to_ref()
+            let (fl, dup_id) = cache.img_cache.insert(key, vl.into_id(), est_bytes)
+            if dup_id is .Some(old_id) {
+                model.release_image_id(old_id)
                 cache.ledger.release_vision(est_bytes)
             }
+            vref.id = fl.image_id
+            s.active_vision_refs.push(vref)
+            s.feature_leases.push_linear(move fl)
         } else {
-            if s.encoding_reserved {
-                cache.ledger.release_vision(s.encoding_bytes)
-                s.encoding_reserved = false
-            }
-            s.encoding_key = .None
-            s.encoding_bytes = 0u64
             s.active_vision_refs.push(s.leases[last_idx].to_ref())
         }
         true

@@ -15,11 +15,46 @@ Build and run from repository root:
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+extern "C" int32_t perfuse_cuda_qwen4_test_grouped_prefill_stats(
+    uint64_t, uint64_t*, uint64_t*, uint64_t*, uint32_t*, uint32_t*);
+
+// Observe a cache epoch at warm-fill. The device increments it on each planning
+// pass, including graph replay where there is no host kernel launch to count.
+static thread_local const uint32_t** volatile epoch_probe = nullptr;
+
+#if defined(__HIP_PLATFORM_AMD__)
+extern "C" hipError_t hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** args,
+                                       size_t shared, hipStream_t stream) {
+    static auto launch = reinterpret_cast<decltype(&hipLaunchKernel)>(dlsym(RTLD_NEXT, "hipLaunchKernel"));
+#else
+extern "C" cudaError_t CUDARTAPI cudaLaunchKernel(const void* fn, dim3 grid, dim3 block, void** args,
+                                                 size_t shared, cudaStream_t stream) {
+    using Launch = cudaError_t (*)(const void*, dim3, dim3, void**, size_t, cudaStream_t);
+    static auto launch = reinterpret_cast<Launch>(dlsym(RTLD_NEXT, "cudaLaunchKernel"));
+#endif
+    if (epoch_probe) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const char* name = hipKernelNameRefByPtr(fn, stream);
+#else
+        const char* name = nullptr;
+        const auto rc = cudaFuncGetName(&name, fn);
+        if (rc != cudaSuccess) return rc;
+#endif
+        if (name && std::strstr(name, "moe_expert_cache_warmfill_kernel")) {
+            qwen4_moe_cache::MoeExpertCacheLayerView view;
+            std::memcpy(&view, args[0], sizeof(view));
+            *epoch_probe = view.cur_epoch;
+        }
+    }
+    return launch(fn, grid, block, args, shared, stream);
+}
 
 namespace {
 
@@ -79,32 +114,6 @@ uint64_t ref_expert_checksum(
     return h;
 }
 
-// Host-pinned mapped buffer helper for unit tests.
-struct MappedHostBuf {
-    void* host_ptr = nullptr;
-    void* dev_ptr = nullptr;
-    size_t bytes = 0;
-
-    MappedHostBuf() = default;
-    ~MappedHostBuf() { reset(); }
-    MappedHostBuf(const MappedHostBuf&) = delete;
-    MappedHostBuf& operator=(const MappedHostBuf&) = delete;
-
-    void reset() {
-        if (host_ptr) { cudaFreeHost(host_ptr); host_ptr = nullptr; }
-        dev_ptr = nullptr;
-        bytes = 0;
-    }
-
-    void alloc(size_t nbytes) {
-        reset();
-        if (nbytes == 0) return;
-        check_cuda(cudaHostAlloc(&host_ptr, nbytes, cudaHostAllocMapped), "cudaHostAllocMapped");
-        check_cuda(cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0), "cudaHostGetDevicePointer");
-        bytes = nbytes;
-    }
-};
-
 // Reusable unit-test fixture hosting E experts with optional pinned-resident
 // GPU experts and dynamic mapped-host experts of arbitrary 16B-aligned sizes.
 struct MockExpertLayer {
@@ -115,13 +124,14 @@ struct MockExpertLayer {
     std::vector<std::vector<uint32_t>> ref_gate, ref_up, ref_down;
     std::vector<uint64_t> ref_hashes;
 
-    MappedHostBuf host_backing;
+    MappedPinnedBuf host_backing;
     DevBuf pinned_gpu_backing;
     std::vector<const uint32_t*> host_gate_dev, host_up_dev, host_down_dev;
     std::vector<const uint32_t*> init_ptr_gate, init_ptr_up, init_ptr_down;
 
     DevBuf d_ptr_gate, d_ptr_up, d_ptr_down;
     DevBuf d_gate_bytes, d_up_bytes, d_down_bytes;
+    DevBuf d_routes, d_hashes;
     MoeExpertCacheLayer cache;
     MoeExpertCacheScratch scratch;
 
@@ -185,8 +195,8 @@ struct MockExpertLayer {
             const size_t au = align_up_256(up_bytes[e]);
             const size_t ad = align_up_256(down_bytes[e]);
             if (is_dynamic[e]) {
-                auto* hb = static_cast<uint8_t*>(host_backing.host_ptr) + host_off;
-                auto* db = static_cast<uint8_t*>(host_backing.dev_ptr) + host_off;
+                auto* hb = static_cast<uint8_t*>(host_backing.host) + host_off;
+                auto* db = static_cast<uint8_t*>(host_backing.dev) + host_off;
                 std::memcpy(hb,           ref_gate[e].data(), gate_bytes[e]);
                 std::memcpy(hb + ag,      ref_up[e].data(),   up_bytes[e]);
                 std::memcpy(hb + ag + au, ref_down[e].data(), down_bytes[e]);
@@ -228,11 +238,13 @@ struct MockExpertLayer {
             0, // budget unchecked for unit fixtures
             stream);
         scratch.ensure(MAX_EXPERTS);
+        d_routes.alloc(E * sizeof(int32_t));
+        d_hashes.alloc(E * sizeof(uint64_t));
         check_cuda(cudaStreamSynchronize(stream), "sync cache init");
     }
 
     // Verifies global cache invariants across every expert and hot slot.
-    void verify_invariants(cudaStream_t stream, const std::string& ctx) const {
+    std::vector<int32_t> verify_invariants(cudaStream_t stream, const std::string& ctx) const {
         const auto v = cache.view();
         std::vector<int32_t> v2g(E), g2v(num_gpu_slots);
         std::vector<const uint32_t*> pg(E), pu(E), pd(E);
@@ -245,6 +257,7 @@ struct MockExpertLayer {
 
         for (int s = 0; s < num_gpu_slots; ++s) {
             const int32_t e = g2v[s];
+            require(e >= -1, ctx + ": invalid slot owner");
             if (e >= 0) {
                 require(e < E && is_dynamic[e], ctx + ": non-dynamic expert occupies hot slot");
                 require(v2g[e] == s, ctx + ": g2v/v2g bijection mismatch");
@@ -258,6 +271,7 @@ struct MockExpertLayer {
                 continue;
             }
             const int32_t s = v2g[e];
+            require(s >= -1, ctx + ": invalid slot index");
             if (s < 0) {
                 require(pg[e] == host_gate_dev[e] && pu[e] == host_up_dev[e] && pd[e] == host_down_dev[e],
                         ctx + ": cold/evicted expert pointer not restored to mapped host");
@@ -273,6 +287,7 @@ struct MockExpertLayer {
                         ctx + ": resident expert pointer does not match aligned hot slot");
             }
         }
+        return v2g;
     }
 
     uint32_t read_promote_count(cudaStream_t stream) const {
@@ -282,16 +297,10 @@ struct MockExpertLayer {
         return cnt;
     }
 
-    std::vector<int32_t> read_v2g(cudaStream_t stream) const {
-        std::vector<int32_t> v(E);
-        check_cuda(cudaMemcpyAsync(v.data(), cache.virt_to_gpu, E * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "dl v2g");
-        check_cuda(cudaStreamSynchronize(stream), "sync v2g");
-        return v;
-    }
-
-    void run_consumer_and_check(const std::vector<int32_t>& routes, DevBuf& d_routes,
-                                DevBuf& d_hashes, cudaStream_t stream, const std::string& ctx) {
-        const int n = static_cast<int>(routes.size());
+    void launch(cudaStream_t stream, int n, int max_promotes = -1) {
+        require(static_cast<size_t>(n) * sizeof(uint64_t) <= d_hashes.bytes, "too many checksum routes");
+        check_cuda(cudaMemsetAsync(d_hashes.ptr, 0, d_hashes.bytes, stream), "reset checksums");
+        launch_promote_experts(stream, cache.view(), scratch, d_routes.as<int32_t>(), n, max_promotes);
         verify_consumer_checksum_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
             d_routes.as<int32_t>(),
             d_ptr_gate.as<const uint32_t*>(),
@@ -303,12 +312,25 @@ struct MockExpertLayer {
             d_hashes.as<uint64_t>(),
             n);
         check_cuda(cudaGetLastError(), "verify_consumer_checksum_kernel");
+    }
+
+    std::vector<int32_t> check_routes(cudaStream_t stream, const std::vector<int32_t>& routes,
+                                      const std::string& ctx) const {
         auto got = d_hashes.download<uint64_t>(routes.size(), stream);
         for (size_t i = 0; i < routes.size(); ++i) {
             require(got[i] == ref_hashes[routes[i]],
                     ctx + ": consumer checksum mismatch at route " + std::to_string(i) +
                     " expert " + std::to_string(routes[i]));
         }
+        return verify_invariants(stream, ctx);
+    }
+
+    std::vector<int32_t> run(cudaStream_t stream, const std::vector<int32_t>& routes,
+                             uint32_t expected, const std::string& ctx, int max_promotes = -1) {
+        d_routes.upload(routes, stream);
+        launch(stream, static_cast<int>(routes.size()), max_promotes);
+        require(read_promote_count(stream) == expected, ctx + ": unexpected promotion count");
+        return check_routes(stream, routes, ctx);
     }
 };
 
@@ -327,77 +349,19 @@ void test_hit_miss_clock_lru_and_victim_restore(cudaStream_t stream) {
     mock.init(E, S, dyn, gb, ub, db, init_hot, stream, 101u);
     mock.verify_invariants(stream, "t1 init");
 
-    DevBuf d_routes, d_hashes;
-    d_hashes.alloc(16 * sizeof(uint64_t));
+    mock.run(stream, {0, 2, 6, 0}, 0, "warm and permanent hits");
+    auto v2g = mock.run(stream, {0, 2, 3}, 1, "pin slots 0 and 2");
+    require(v2g[1] == -1 && v2g[3] == 1 && v2g[0] == 0 && v2g[2] == 2,
+            "expected eviction from the only unpinned slot");
 
-    // Step 1: Hit warm-filled experts {0, 2} + permanently resident expert {6}.
-    // Expect 0 promotions and bit-exact reads.
-    {
-        std::vector<int32_t> routes = {0, 2, 6, 0};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t1 step1");
-        require(mock.read_promote_count(stream) == 0u, "t1 step1 expected 0 promotes on hit");
-        mock.verify_invariants(stream, "t1 step1");
-    }
-
-    // Step 2: Miss expert {3} while pinning {0, 2} (slots 0 & 2 pinned in cur_epoch).
-    // Only slot 1 (holding expert 1) is unpinned -> Clock-LRU must evict expert 1,
-    // restore expert 1 pointers to mapped host, and promote expert 3 into slot 1.
-    {
-        std::vector<int32_t> routes = {0, 2, 3};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t1 step2");
-        require(mock.read_promote_count(stream) == 1u, "t1 step2 expected 1 promote");
-        auto v2g = mock.read_v2g(stream);
-        require(v2g[1] == -1 && v2g[3] == 1 && v2g[0] == 0 && v2g[2] == 2,
-                "t1 step2 unexpected slot assignment");
-        mock.verify_invariants(stream, "t1 step2");
-    }
-
-    // Step 3: Verify Clock-LRU second chance!
-    // Right now slots 0, 1, 2 hold {0, 3, 2} with ref_bits={1, 1, 1} and hand=2.
-    // Request {4}: hand scans slot 2 (clears ref->0), slot 0 (clears ref->0),
-    // slot 1 (clears ref->0), then evicts slot 2 (expert 2)! Hand becomes 0.
-    {
-        std::vector<int32_t> routes = {4};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t1 step3");
-        auto v2g = mock.read_v2g(stream);
-        require(v2g[2] == -1 && v2g[4] == 2, "t1 step3 expected clock second-chance eviction of slot 2");
-        mock.verify_invariants(stream, "t1 step3");
-    }
-
-    // Step 4: Now ref_bits for slot 0 (exp 0) and slot 1 (exp 3) are 0, slot 2 (exp 4) is 1, hand=0.
-    // Touch expert 0 (gives slot 0 ref_bit=1 and pins it) and miss expert 5.
-    // Clock skips pinned slot 0, sees slot 1 has ref_bit==0 -> evicts expert 3 (NOT expert 4).
-    {
-        std::vector<int32_t> routes = {0, 5, 7};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t1 step4");
-        auto v2g = mock.read_v2g(stream);
-        require(v2g[3] == -1 && v2g[5] == 1 && v2g[0] == 0 && v2g[4] == 2,
-                "t1 step4 expected eviction of cold ref=0 slot 1");
-        mock.verify_invariants(stream, "t1 step4");
-    }
-
-    // Step 5: Verify evicted expert {1} can still be read losslessly even if max_promotes=0.
-    {
-        std::vector<int32_t> routes = {1, 2, 3};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()), 0);
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t1 step5");
-        require(mock.read_promote_count(stream) == 0u, "t1 step5 max_promotes=0 must not promote");
-        mock.verify_invariants(stream, "t1 step5");
-    }
+    // The clock starts at slot 2 and clears all three reference bits before eviction.
+    v2g = mock.run(stream, {4}, 1, "second chance");
+    require(v2g[2] == -1 && v2g[4] == 2, "expected second-chance eviction of slot 2");
+    v2g = mock.run(stream, {0, 5, 7}, 1, "pin slot 0");
+    require(v2g[3] == -1 && v2g[5] == 1 && v2g[0] == 0 && v2g[4] == 2,
+            "expected eviction of cold ref=0 slot 1");
+    require(mock.run(stream, {1, 2, 3}, 0, "read evicted experts", 0) == v2g,
+            "max_promotes=0 changed residency");
 
     std::printf("[PASS] test_hit_miss_clock_lru_and_victim_restore\n");
 }
@@ -414,47 +378,16 @@ void test_all_slots_pinned_lossless_fallback(cudaStream_t stream) {
     MockExpertLayer mock;
     mock.init(E, S, dyn, gb, ub, db, init_hot, stream, 202u);
 
-    DevBuf d_routes, d_hashes;
-    d_hashes.alloc(16 * sizeof(uint64_t));
-
-    // Case A: Both hot slots {0, 1} are active + 3 cold misses {2, 3, 4}.
-    // All 2 slots are pinned -> 0 promotions, {2, 3, 4} fall back to zero-copy.
-    {
-        std::vector<int32_t> routes = {0, 1, 2, 3, 4, 2};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t2 caseA");
-        require(mock.read_promote_count(stream) == 0u, "t2 caseA expected 0 promotes when all slots pinned");
-        auto v2g = mock.read_v2g(stream);
-        require(v2g[0] == 0 && v2g[1] == 1 && v2g[2] == -1 && v2g[3] == -1 && v2g[4] == -1,
-                "t2 caseA unexpected residency");
-        mock.verify_invariants(stream, "t2 caseA");
-    }
-
-    // Case B: 1 hot slot {0} pinned + 1 unpinned slot {1} + 3 cold misses {2, 3, 5}.
-    // Exactly 1 cold expert gets promoted into slot 1; victim {1} restored to host;
-    // remaining 2 cold experts stay on mapped host with bit-exact consumer reads.
-    {
-        std::vector<int32_t> routes = {0, 2, 3, 5};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, mock.cache.view(), mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t2 caseB");
-        require(mock.read_promote_count(stream) == 1u, "t2 caseB expected exactly 1 promote");
-        auto v2g = mock.read_v2g(stream);
-        require(v2g[0] == 0 && v2g[1] == -1, "t2 caseB expected expert 0 kept and expert 1 evicted");
-        int newly_resident = (v2g[2] >= 0) + (v2g[3] >= 0) + (v2g[5] >= 0);
-        require(newly_resident == 1, "t2 caseB expected exactly 1 promoted cold expert");
-        mock.verify_invariants(stream, "t2 caseB");
-    }
+    auto v2g = mock.run(stream, {0, 1, 2, 3, 4, 2}, 0, "both slots pinned");
+    require(v2g == std::vector<int32_t>({0, 1, -1, -1, -1, -1}), "pinned residency changed");
+    v2g = mock.run(stream, {0, 2, 3, 5}, 1, "one pinned slot");
+    require(v2g[0] == 0 && v2g[1] == -1, "expected expert 0 kept and expert 1 evicted");
+    const int newly_resident = (v2g[2] >= 0) + (v2g[3] >= 0) + (v2g[5] >= 0);
+    require(newly_resident == 1, "expected exactly 1 promoted cold expert");
 
     std::printf("[PASS] test_all_slots_pinned_lossless_fallback\n");
 }
 
-// Test 3: Mixed EXL3 bitrates (2.0..6.0 bpw) with non-256B-multiple 16B-aligned
-// sizes, verifying 256B alignment, cooperative multi-CTA copy (count=1,3,8 < 64),
-// and grid-strided copy loop (count=72 > PROMOTE_COPY_GRID=64).
 void test_mixed_bitrates_alignment_and_copy_grid_paths(cudaStream_t stream) {
     const int E = 80;
     const int S = 74;
@@ -493,52 +426,13 @@ void test_mixed_bitrates_alignment_and_copy_grid_paths(cudaStream_t stream) {
                 "t3 slot layout overlap or overflow");
     }
 
-    DevBuf d_routes, d_hashes;
-    d_hashes.alloc(static_cast<size_t>(E) * sizeof(uint64_t));
-
-    // Sub-test A: count = 1 (all 64 CTAs cooperate on 1 expert).
-    {
-        std::vector<int32_t> routes = {0};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, v, mock.scratch, d_routes.as<int32_t>(), 1);
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t3 count=1");
-        require(mock.read_promote_count(stream) == 1u, "t3 count=1 promote mismatch");
-        mock.verify_invariants(stream, "t3 count=1");
-    }
-
-    // Sub-test B: count = 3 (64 CTAs split unevenly: 22/21/21).
-    {
-        std::vector<int32_t> routes = {1, 2, 3};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, v, mock.scratch, d_routes.as<int32_t>(), 3);
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t3 count=3");
-        require(mock.read_promote_count(stream) == 3u, "t3 count=3 promote mismatch");
-        mock.verify_invariants(stream, "t3 count=3");
-    }
-
-    // Sub-test C: count = 70 (> PROMOTE_COPY_GRID = 64 -> strided CTA loop).
-    {
-        std::vector<int32_t> routes;
-        for (int e = 4; e < 74; ++e) routes.push_back(e);
-        routes.push_back(78); // pinned resident
-        routes.push_back(79); // pinned resident
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, v, mock.scratch,
-                               d_routes.as<int32_t>(), static_cast<int>(routes.size()));
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t3 count=70");
-        require(mock.read_promote_count(stream) == 70u, "t3 count=70 promote mismatch");
-        mock.verify_invariants(stream, "t3 count=70");
-    }
-
-    // Sub-test D: Evict 4 experts and promote {74, 75, 76, 77}.
-    {
-        std::vector<int32_t> routes = {74, 75, 76, 77};
-        d_routes.upload(routes, stream);
-        launch_promote_experts(stream, v, mock.scratch, d_routes.as<int32_t>(), 4);
-        mock.run_consumer_and_check(routes, d_routes, d_hashes, stream, "t3 evict4");
-        require(mock.read_promote_count(stream) == 4u, "t3 evict4 promote mismatch");
-        mock.verify_invariants(stream, "t3 evict4");
-    }
+    mock.run(stream, {0}, 1, "cooperative copy");
+    mock.run(stream, {1, 2, 3}, 3, "uneven CTA split");
+    std::vector<int32_t> routes;
+    for (int e = 4; e < 74; ++e) routes.push_back(e);
+    routes.insert(routes.end(), {78, 79}); // Permanently resident.
+    mock.run(stream, routes, 70, "grid-strided copy");
+    mock.run(stream, {74, 75, 76, 77}, 4, "evict four");
 
     std::printf("[PASS] test_mixed_bitrates_alignment_and_copy_grid_paths\n");
 }
@@ -564,26 +458,11 @@ void test_cuda_graph_capture_and_multistep_replay(cudaStream_t stream) {
     MockExpertLayer mock;
     mock.init(E, S, dyn, gb, ub, db, {0, 1, 2, 3}, stream, 404u);
 
-    DevBuf d_routes, d_hashes;
-    d_routes.alloc(K * sizeof(int32_t));
-    d_hashes.alloc(K * sizeof(uint64_t));
-
     // Capture a single CUDA Graph: launch_promote_experts -> indirect consumer.
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "begin capture");
-    launch_promote_experts(stream, mock.cache.view(), mock.scratch, d_routes.as<int32_t>(), K);
-    verify_consumer_checksum_kernel<<<1, 32, 0, stream>>>(
-        d_routes.as<int32_t>(),
-        mock.d_ptr_gate.as<const uint32_t*>(),
-        mock.d_ptr_up.as<const uint32_t*>(),
-        mock.d_ptr_down.as<const uint32_t*>(),
-        mock.d_gate_bytes.as<uint32_t>(),
-        mock.d_up_bytes.as<uint32_t>(),
-        mock.d_down_bytes.as<uint32_t>(),
-        d_hashes.as<uint64_t>(),
-        K);
-    check_cuda(cudaGetLastError(), "capture consumer");
+    mock.launch(stream, K);
     check_cuda(cudaStreamEndCapture(stream, &graph), "end capture");
     check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate graph");
 
@@ -600,15 +479,10 @@ void test_cuda_graph_capture_and_multistep_replay(cudaStream_t stream) {
         } else {
             for (int k = 0; k < K; ++k) routes[k] = static_cast<int32_t>(rng() % E);
         }
-        d_routes.upload(routes, stream);
+        mock.d_routes.upload(routes, stream);
         check_cuda(cudaGraphLaunch(exec, stream), "replay graph");
-        auto got = d_hashes.download<uint64_t>(K, stream);
-        for (int k = 0; k < K; ++k) {
-            require(got[k] == mock.ref_hashes[routes[k]],
-                    "t4 step " + std::to_string(step) + " route " + std::to_string(k) + " checksum mismatch");
-        }
+        mock.check_routes(stream, routes, "t4 step " + std::to_string(step));
         total_promotes += mock.read_promote_count(stream);
-        mock.verify_invariants(stream, "t4 step " + std::to_string(step));
     }
     require(total_promotes > 0, "t4 expected dynamic promotions during CUDA Graph replay");
 
@@ -627,6 +501,7 @@ void test_cuda_graph_capture_and_multistep_replay(cudaStream_t stream) {
 
 struct TinyQwen4Fixture {
     uint64_t handle = 0;
+    const uint32_t* cache_epoch = nullptr;
     PerfuseCudaModelConfig mcfg{};
     PerfuseCudaQwen4Config qcfg{};
     uint32_t block_size = 16;
@@ -634,6 +509,20 @@ struct TinyQwen4Fixture {
 
     ~TinyQwen4Fixture() {
         if (handle) perfuse_cuda_destroy(handle);
+    }
+
+    uint64_t staged_bytes() const {
+        uint64_t bytes = 0;
+        require_api(perfuse_cuda_qwen4_test_grouped_prefill_stats(
+            handle, nullptr, nullptr, &bytes, nullptr, nullptr), "e2e staging stats");
+        return bytes;
+    }
+
+    uint32_t epoch() const {
+        require(cache_epoch != nullptr, "e2e expected a dynamic expert cache");
+        uint32_t value = 0;
+        check_cuda(cudaMemcpy(&value, cache_epoch, sizeof(value), cudaMemcpyDeviceToHost), "read cache epoch");
+        return value;
     }
 
     std::pair<uint32_t, std::vector<uint16_t>> step_single(
@@ -677,15 +566,18 @@ struct TinyQwen4Fixture {
             nullptr, 0,
             &slot), "e2e submit_step");
 
-        uint32_t out_tok = 0;
+        uint32_t out_tok = UINT32_MAX;
         require_api(perfuse_cuda_collect_step(handle, slot, &out_tok, 1), "e2e collect_step");
+        require(out_tok < mcfg.vocab_size, "e2e invalid token");
 
         const size_t hc_h = static_cast<size_t>(qcfg.hc_count) * mcfg.hidden_size;
-        std::vector<uint16_t> hidden(toks.size() * hc_h, 0);
+        std::vector<uint16_t> hidden(toks.size() * hc_h, 0x7e00);
         uint32_t rows = 0;
         require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(
             handle, mcfg.num_hidden_layers - 1u, hidden.data(), hidden.size(), &rows), "e2e copy_exported_hidden");
         require(rows == toks.size(), "e2e exported rows mismatch");
+        require(std::all_of(hidden.begin(), hidden.end(), [](uint16_t h) { return (h & 0x7c00) != 0x7c00; }),
+                "e2e missing or non-finite hidden value");
         return {out_tok, std::move(hidden)};
     }
 };
@@ -701,7 +593,6 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
     //   real layer staging (`staging_bytes > 0`) alongside per-layer dynamic hot slots!
     auto build_sized = [](uint32_t offload_mib, uint32_t max_batch) {
         auto f = std::make_unique<TinyQwen4Fixture>();
-        f->mcfg = {};
         f->mcfg.vocab_size = 256;
         f->mcfg.hidden_size = 512;
         f->mcfg.intermediate_size = 512;
@@ -713,7 +604,6 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
         f->mcfg.rope_theta = 1000000.0f;
         f->mcfg.rms_norm_eps = 1e-6f;
 
-        f->qcfg = {};
         f->qcfg.layer_is_full_mask = 0x8ULL; // Layer 3 is full attention
         f->qcfg.hc_count = 4;
         f->qcfg.hc_lowrank = 64;
@@ -828,19 +718,16 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
 
         for (uint32_t l = 0; l < L; ++l) {
             std::string p = "model.layers." + std::to_string(l) + ".";
+            load_hc(p + "attn_hyper_connection", true);
+            load_hc(p + "mlp_hyper_connection", true);
             if ((f->qcfg.layer_is_full_mask >> l) & 1ULL) {
-                load_hc(p + "attn_hyper_connection", true);
-                load_hc(p + "mlp_hyper_connection", true);
                 load_f16(p + "self_attn.q_norm.weight", {D}, 0.1f);
                 load_f16(p + "self_attn.k_norm.weight", {D}, 0.1f);
                 load_synthetic_exl3_weight(f->handle, rng, p + "self_attn.q_proj", H, NH * 2 * D, 32);
                 load_synthetic_exl3_weight(f->handle, rng, p + "self_attn.k_proj", H, NKV * D, 32);
                 load_synthetic_exl3_weight(f->handle, rng, p + "self_attn.v_proj", H, NKV * D, 32);
                 load_synthetic_exl3_weight(f->handle, rng, p + "self_attn.o_proj", NH * D, H, 32);
-                load_moe(p);
             } else {
-                load_hc(p + "attn_hyper_connection", true);
-                load_hc(p + "mlp_hyper_connection", true);
                 load_synthetic_exl3_weight(f->handle, rng, p + "linear_attn.in_proj_qkv", H, fdim_qkv, 32);
                 load_synthetic_exl3_weight(f->handle, rng, p + "linear_attn.in_proj_z", H, v_dim, 32);
                 load_synthetic_exl3_weight(f->handle, rng, p + "linear_attn.out_proj", v_dim, H, 32);
@@ -850,11 +737,14 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
                 load_f16(p + "linear_attn.A_log", {NV}, 0.1f, -1.0f);
                 load_f16(p + "linear_attn.dt_bias", {NV}, 0.1f);
                 load_f16(p + "linear_attn.norm.weight", {DV}, 0.1f, 1.0f);
-                load_moe(p);
             }
+            load_moe(p);
         }
 
-        require_api(perfuse_cuda_finalize(f->handle, f->num_kv_blocks, f->block_size), "e2e finalize");
+        epoch_probe = &f->cache_epoch;
+        const auto rc = perfuse_cuda_finalize(f->handle, f->num_kv_blocks, f->block_size);
+        epoch_probe = nullptr;
+        require_api(rc, "e2e finalize");
         require_api(perfuse_cuda_qwen4_test_configure_hidden_export(f->handle, 1ULL << (f->mcfg.num_hidden_layers - 1u)),
                     "e2e hidden export");
         return f;
@@ -863,6 +753,9 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
     auto base = build_sized(0, 512);
     auto dyn_offload = build_sized(2, 512);  // Dynamic cache without staging
     auto stg_offload = build_sized(2, 2048); // Dynamic cache coexisting with real staging
+    require(!base->cache_epoch, "all-resident model unexpectedly allocated a dynamic cache");
+    const auto dyn_initial = dyn_offload->epoch();
+    const auto stg_initial = stg_offload->epoch();
 
     PerfuseCudaMemoryInfo mi_dyn{}, mi_stg{};
     require_api(perfuse_cuda_memory_info(dyn_offload->handle, &mi_dyn), "e2e dyn memory_info");
@@ -883,6 +776,11 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
     auto [tok_s, hid_s] = stg_offload->step_single(1, prompt, ctx_stg);
     require(tok_b == tok_d && hid_b == hid_d, "e2e 1024-tok prefill mismatch (dynamic offload vs baseline)");
     require(tok_b == tok_s && hid_b == hid_s, "e2e 1024-tok prefill mismatch (staged+dynamic offload vs baseline)");
+    require(dyn_offload->staged_bytes() == 0 && stg_offload->staged_bytes() == mi_stg.expert_bytes,
+            "e2e expected exactly one full expert transfer on the staged path only");
+    const auto dyn_prefill = dyn_offload->epoch();
+    require(dyn_prefill > dyn_initial && stg_offload->epoch() == stg_initial,
+            "e2e only unstaged prefill should run the dynamic cache planner");
 
     uint32_t cur = tok_b;
     for (int step = 0; step < 10; ++step) {
@@ -895,6 +793,8 @@ void test_e2e_qwen4_offload_dynamic_cache_equivalence() {
                 "e2e decode step " + std::to_string(step) + " mismatch (staged+dynamic offload vs baseline)");
         cur = tb;
     }
+    require(dyn_offload->epoch() >= dyn_prefill + 10 && stg_offload->epoch() >= stg_initial + 10,
+            "e2e decode must run the dynamic cache planner on every step");
 
     std::printf("[PASS] test_e2e_qwen4_offload_dynamic_cache_equivalence (1024-tok staged prefill + 10 decode graph steps bit-exact)\n");
 }

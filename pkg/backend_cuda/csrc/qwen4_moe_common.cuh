@@ -9,10 +9,6 @@ __device__ __forceinline__ float4 moe_small_ldcg_f4(const float* p) {
     return perfuse_ld_global_cg_f4(p);
 }
 
-__device__ __forceinline__ void moe_small_stcg_f4(float* p, float4 v) {
-    perfuse_st_global_cg_f4(p, v);
-}
-
 __device__ __forceinline__ uint64_t moe_small_l2_evict_first() {
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint64_t policy;
@@ -79,7 +75,7 @@ __device__ __forceinline__ bool moe_small_group_warp(
     const bool upper = g >= n0;
     const uint32_t heads = upper ? heads1 : heads0;
     const int rank = upper ? g - n0 : g;
-    const bool selected = ((heads >> lane) & 1u) && __popc(heads & lower) == rank;
+    const bool selected = ((heads >> lane) & 1u) && static_cast<int>(__popc(heads & lower)) == rank;
     const int first = __ffs(__ballot_sync(0xffffffffu, selected)) - 1;
     out_e = __shfl_sync(0xffffffffu, upper ? e1 : e0, first);
     uint64_t mask = __ballot_sync(0xffffffffu, e0 == out_e);
@@ -99,6 +95,32 @@ __device__ __forceinline__ bool moe_small_group_warp(
     out_cnt = cnt;
     out_items_pk = pk;
     return true;
+}
+
+__device__ __forceinline__ float4 moe_small_reduce_down_row(
+    const float* down_out, const float* wt, int t, int K, int outputs, int out_col
+) {
+    const float* rb = down_out + static_cast<size_t>(t) * K * outputs + out_col;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto add = [&](float w, float4 v) {
+        acc.x += w * v.x;
+        acc.y += w * v.y;
+        acc.z += w * v.z;
+        acc.w += w * v.w;
+    };
+    if (K == 8) {
+        float ws[8];
+        float4 vals[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) ws[k] = wt[k];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) vals[k] = perfuse_ld_global_cg_f4(rb + static_cast<size_t>(k) * outputs);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) add(ws[k], vals[k]);
+    } else {
+        for (int k = 0; k < K; ++k) add(wt[k], perfuse_ld_global_cg_f4(rb + static_cast<size_t>(k) * outputs));
+    }
+    return acc;
 }
 
 } // namespace qwen4

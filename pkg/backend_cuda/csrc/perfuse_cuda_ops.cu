@@ -241,10 +241,8 @@ struct PinnedBuf {
     void ensure(size_t need_bytes) {
         if (need_bytes <= bytes) return;
         reset();
-        if (need_bytes > 0) {
-            check_cuda(cudaMallocHost(&ptr, need_bytes), "cudaMallocHost");
-            bytes = need_bytes;
-        }
+        check_cuda(cudaMallocHost(&ptr, need_bytes), "cudaMallocHost");
+        bytes = need_bytes;
     }
 
     template <typename T>
@@ -350,12 +348,11 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
         int device;
         int dtype;
         int output_type;
-        bool has_bias;
         size_t workspace;
         GemmKey key;
         bool operator==(const TunedAlgoKey& o) const {
             return device == o.device && dtype == o.dtype && output_type == o.output_type &&
-                   has_bias == o.has_bias && workspace == o.workspace && key == o.key;
+                   workspace == o.workspace && key == o.key;
         }
     };
     struct TunedAlgoKeyHash {
@@ -364,7 +361,6 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
             h = h * 1315423911ULL ^ static_cast<size_t>(k.device);
             h = h * 1315423911ULL ^ static_cast<size_t>(k.dtype);
             h = h * 1315423911ULL ^ static_cast<size_t>(k.output_type);
-            h = h * 1315423911ULL ^ static_cast<size_t>(k.has_bias);
             h = h * 1315423911ULL ^ k.workspace;
             return h;
         }
@@ -374,7 +370,7 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
     int dev_id = 0;
     const bool have_dev = (hipGetDevice(&dev_id) == hipSuccess);
     const TunedAlgoKey cache_key{dev_id, static_cast<int>(dtype), static_cast<int>(output_type),
-                                 has_bias, workspace, key};
+                                 workspace, key};
     if (want_tune && have_dev) {
         std::lock_guard<std::mutex> lk(algo_cache_mu);
         auto it = algo_cache.find(cache_key);
@@ -634,10 +630,6 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
     return cache.emplace(key, std::move(plan)).first->second;
 }
 
-// ============================================================================
-// High-Bandwidth Vectorized + SM 8.9 Tensor Core Custom CUDA Kernels
-// ============================================================================
-
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -814,7 +806,7 @@ __global__ void rmsnorm_kernel(
     if (lane == 0) warp_sums[wid] = sum_sq;
     __syncthreads();
 
-    int num_warps = (blockDim.x + 31) >> 5;
+    const unsigned num_warps = (blockDim.x + 31) >> 5;
     float total = (threadIdx.x < num_warps) ? warp_sums[threadIdx.x] : 0.0f;
     if (wid == 0) total = warp_reduce_sum(total);
     __shared__ float inv_rms;
@@ -1658,6 +1650,32 @@ __device__ __forceinline__ float2 e4m3x2_to_float2(uint16_t raw) {
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
 }
 
+__device__ __forceinline__ void unpack_fp8x16(uint4 raw, float2 (&out)[8]) {
+    const uint32_t words[] = {raw.x, raw.y, raw.z, raw.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out[2 * i] = e4m3x2_to_float2(static_cast<uint16_t>(words[i]));
+        out[2 * i + 1] = e4m3x2_to_float2(static_cast<uint16_t>(words[i] >> 16));
+    }
+}
+
+__device__ __forceinline__ uint2 pack_fp8x8(const float2* pairs, float inv_s) {
+    uint32_t packed[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 v = make_float2(pairs[i].x * inv_s, pairs[i].y * inv_s);
+        packed[i] = __nv_cvt_float2_to_fp8x2(v, __NV_SATFINITE, __NV_E4M3);
+    }
+    return make_uint2(packed[0] | (packed[1] << 16), packed[2] | (packed[3] << 16));
+}
+
+__device__ __forceinline__ uint2 pack_fp8x8(Bf16x8 v, float inv_s) {
+    float2 pairs[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) pairs[i] = __bfloat1622float2(v.v[i]);
+    return pack_fp8x8(pairs, inv_s);
+}
+
 // Pass 1 of per-tensor absmax reduction over `total` BF16 elements.
 __global__ void reduce_absmax_bf16_kernel(
     const __nv_bfloat16* __restrict__ src,
@@ -1743,7 +1761,7 @@ __global__ void quantize_act_fp8_1blk_kernel(
     float* __restrict__ scale_out,
     int active_elems,
     int padded_elems,
-    int rows = 1
+    unsigned rows = 1
 ) {
     const size_t offset = size_t(blockIdx.x) * padded_elems;
     if (blockIdx.x >= rows) {
@@ -1784,23 +1802,7 @@ __global__ void quantize_act_fp8_1blk_kernel(
     int pad_vecs = padded_elems >> 3;
     uint2* dv = reinterpret_cast<uint2*>(dst);
     for (int i = threadIdx.x; i < pad_vecs; i += blockDim.x) {
-        if (i < vecs) {
-            Bf16x8 p = sv[i];
-            uint32_t lo = 0, hi = 0;
-            float2 f0 = __bfloat1622float2(p.v[0]);
-            float2 f1 = __bfloat1622float2(p.v[1]);
-            float2 f2 = __bfloat1622float2(p.v[2]);
-            float2 f3 = __bfloat1622float2(p.v[3]);
-            uint16_t a0 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv_s, f0.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-            uint16_t a1 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv_s, f1.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-            uint16_t a2 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv_s, f2.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-            uint16_t a3 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv_s, f3.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-            lo = static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16);
-            hi = static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16);
-            dv[i] = make_uint2(lo, hi);
-        } else {
-            dv[i] = make_uint2(0u, 0u);
-        }
+        dv[i] = i < vecs ? pack_fp8x8(sv[i], inv_s) : make_uint2(0u, 0u);
     }
 }
 
@@ -1836,7 +1838,7 @@ __global__ void rmsnorm_quant_fp8_h1024_kernel(
     int lane = threadIdx.x & 31;
     const Bf16x8* wv = reinterpret_cast<const Bf16x8*>(weight);
 
-    float reg[32];
+    float2 reg[16];
     float row_amax = 0.0f;
 
     if (row < B) {
@@ -1865,8 +1867,7 @@ __global__ void rmsnorm_quant_fp8_h1024_kernel(
                 float2 f = __bfloat1622float2(xp[v].v[k]);
                 __nv_bfloat162 n2 = __hmul2(__floats2bfloat162_rn(f.x * rms_scale, f.y * rms_scale), wp.v[k]);
                 float2 nf = __bfloat1622float2(n2);
-                reg[v * 8 + 2 * k]     = nf.x;
-                reg[v * 8 + 2 * k + 1] = nf.y;
+                reg[v * 4 + k] = nf;
                 row_amax = fmaxf(row_amax, fmaxf(fabsf(nf.x), fabsf(nf.y)));
             }
         }
@@ -1892,14 +1893,7 @@ __global__ void rmsnorm_quant_fp8_h1024_kernel(
         #pragma unroll
         for (int v = 0; v < 4; ++v) {
             int vi = lane + v * 32;
-            uint16_t a0 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(reg[v * 8 + 0] * inv_s, reg[v * 8 + 1] * inv_s), __NV_SATFINITE, __NV_E4M3));
-            uint16_t a1 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(reg[v * 8 + 2] * inv_s, reg[v * 8 + 3] * inv_s), __NV_SATFINITE, __NV_E4M3));
-            uint16_t a2 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(reg[v * 8 + 4] * inv_s, reg[v * 8 + 5] * inv_s), __NV_SATFINITE, __NV_E4M3));
-            uint16_t a3 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(reg[v * 8 + 6] * inv_s, reg[v * 8 + 7] * inv_s), __NV_SATFINITE, __NV_E4M3));
-            dst_v[vi] = make_uint2(
-                static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16),
-                static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16)
-            );
+            dst_v[vi] = pack_fp8x8(reg + v * 4, inv_s);
         }
     }
     // Zero-pad rows B .. B_pad-1 for cuBLASLt FP8 alignment.
@@ -1913,7 +1907,6 @@ __global__ void rmsnorm_quant_fp8_h1024_kernel(
 }
 
 // Multi-SM 1-pass vectorized BF16 -> FP8 quantizer reading pre-reduced uint32 absmax from `amax_slot`.
-// Sweeps across ALL SMs in 8-element Bf16x8 -> uint2 bursts (~2 us per call!).
 __global__ void quantize_from_amax_fp8_kernel(
     const __nv_bfloat16* __restrict__ src,
     const uint32_t* __restrict__ amax_slot,
@@ -1932,23 +1925,8 @@ __global__ void quantize_from_amax_fp8_kernel(
     if (idx >= padded_vecs) return;
 
     uint2* dv = reinterpret_cast<uint2*>(dst);
-    if (idx < active_vecs) {
-        Bf16x8 p = reinterpret_cast<const Bf16x8*>(src)[idx];
-        float2 f0 = __bfloat1622float2(p.v[0]);
-        float2 f1 = __bfloat1622float2(p.v[1]);
-        float2 f2 = __bfloat1622float2(p.v[2]);
-        float2 f3 = __bfloat1622float2(p.v[3]);
-        uint16_t a0 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv_s, f0.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-        uint16_t a1 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv_s, f1.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-        uint16_t a2 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv_s, f2.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-        uint16_t a3 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv_s, f3.y * inv_s), __NV_SATFINITE, __NV_E4M3));
-        dv[idx] = make_uint2(
-            static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16),
-            static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16)
-        );
-    } else {
-        dv[idx] = make_uint2(0u, 0u);
-    }
+    const auto* sv = reinterpret_cast<const Bf16x8*>(src);
+    dv[idx] = idx < active_vecs ? pack_fp8x8(sv[idx], inv_s) : make_uint2(0u, 0u);
 }
 
 // High-bandwidth 128-bit uint4 (16 FP8 weights/lane) W8A16 GEMV for M in 1..2 (K % 16 == 0).
@@ -1973,16 +1951,8 @@ __global__ void gemv_fp8_vec16_kernel(
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
     for (int i = lane; i < k_vecs; i += 32) {
-        uint4 w16 = w_row[i];
         float2 wf[8];
-        wf[0] = e4m3x2_to_float2(static_cast<uint16_t>(w16.x));
-        wf[1] = e4m3x2_to_float2(static_cast<uint16_t>(w16.x >> 16));
-        wf[2] = e4m3x2_to_float2(static_cast<uint16_t>(w16.y));
-        wf[3] = e4m3x2_to_float2(static_cast<uint16_t>(w16.y >> 16));
-        wf[4] = e4m3x2_to_float2(static_cast<uint16_t>(w16.z));
-        wf[5] = e4m3x2_to_float2(static_cast<uint16_t>(w16.z >> 16));
-        wf[6] = e4m3x2_to_float2(static_cast<uint16_t>(w16.w));
-        wf[7] = e4m3x2_to_float2(static_cast<uint16_t>(w16.w >> 16));
+        unpack_fp8x16(w_row[i], wf);
 
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
@@ -2036,26 +2006,9 @@ __global__ void fused_gate_up_silu_fp8_vec16_kernel(
     for (int m = 0; m < M_VAL; ++m) { g_acc[m] = 0.0f; u_acc[m] = 0.0f; }
 
     for (int i = lane; i < k_vecs; i += 32) {
-        uint4 wg16 = wg_row[i];
-        uint4 wu16 = wu_row[i];
         float2 gf[8], uf[8];
-        gf[0] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.x));
-        gf[1] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.x >> 16));
-        gf[2] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.y));
-        gf[3] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.y >> 16));
-        gf[4] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.z));
-        gf[5] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.z >> 16));
-        gf[6] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.w));
-        gf[7] = e4m3x2_to_float2(static_cast<uint16_t>(wg16.w >> 16));
-
-        uf[0] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.x));
-        uf[1] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.x >> 16));
-        uf[2] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.y));
-        uf[3] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.y >> 16));
-        uf[4] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.z));
-        uf[5] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.z >> 16));
-        uf[6] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.w));
-        uf[7] = e4m3x2_to_float2(static_cast<uint16_t>(wu16.w >> 16));
+        unpack_fp8x16(wg_row[i], gf);
+        unpack_fp8x16(wu_row[i], uf);
 
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
@@ -2448,6 +2401,7 @@ struct PenaltyStatePool {
     int vocab_size = 0;
     int mask_words = 0;
     int capacity = 0;
+    int slot_limit = INT_MAX;
     uint64_t buf_gen = 0;
 
     DeviceBuf gen_counts;  // [capacity, vocab_size] uint32_t
@@ -2478,10 +2432,11 @@ struct PenaltyStatePool {
         }
     }
 
-    void finalize(int vocab, int init_cap, cudaStream_t stream) {
+    void finalize(int vocab, int init_cap, cudaStream_t stream, int limit = INT_MAX) {
         vocab_size = vocab;
-        mask_words = (vocab + 31) / 32;
+        mask_words = (vocab + 31u) / 32u;
         capacity = 0;
+        slot_limit = limit;
         standalone_seq_map.clear();
         standalone_free_slots.clear();
         seq_seeded.clear();
@@ -2489,18 +2444,14 @@ struct PenaltyStatePool {
             check_cuda(cudaEventCreateWithFlags(&seed_h2d_done, cudaEventDisableTiming), "create seed_h2d_done");
         }
         seed_h2d_pending = false;
-        ensure_capacity(std::max(4, init_cap), stream);
+        ensure_capacity(init_cap, stream);
     }
 
-    static int next_capacity(int cur, int needed) {
-        if (needed <= cur) return cur;
-        const int stepped = (cur < 4) ? 4 : (cur > INT_MAX - 2 ? INT_MAX : cur + 2);
-        return std::max(needed, stepped);
-    }
-
-    void ensure_capacity(int needed, cudaStream_t stream) {
+    void ensure_capacity(int64_t needed, cudaStream_t stream) {
         if (vocab_size <= 0 || needed <= capacity) return;
-        const int new_cap = next_capacity(capacity, needed);
+        if (needed > slot_limit) throw std::runtime_error("sequence slot limit exceeded");
+        const int64_t stepped = capacity < 4 ? 4 : int64_t(capacity) + 2;
+        const int new_cap = static_cast<int>(std::min<int64_t>(slot_limit, std::max(needed, stepped)));
         standalone_free_slots.reserve(static_cast<size_t>(new_cap));
         const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
         const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
@@ -2554,10 +2505,8 @@ struct PenaltyStatePool {
 
     void reset_slot_gpu(int slot, cudaStream_t stream) {
         if (slot < 0 || slot >= capacity) return;
-        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
+        zero_gen_counts_slot_gpu(slot, stream);
         const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
-        check_cuda(cudaMemsetAsync(gen_counts.as<uint8_t>() + static_cast<size_t>(slot) * gc_slot,
-                                   0, gc_slot, stream), "zero penalty gen_counts slot");
         check_cuda(cudaMemsetAsync(prompt_seen.as<uint8_t>() + static_cast<size_t>(slot) * ps_slot,
                                    0, ps_slot, stream), "zero penalty prompt_seen slot");
     }
@@ -2566,20 +2515,19 @@ struct PenaltyStatePool {
         if (slot < 0 || slot >= capacity) return;
         const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
         check_cuda(cudaMemsetAsync(gen_counts.as<uint8_t>() + static_cast<size_t>(slot) * gc_slot,
-                                   0, gc_slot, stream), "zero penalty gen_counts on restore");
+                                   0, gc_slot, stream), "zero penalty gen_counts slot");
     }
 
     int get_or_alloc_standalone_slot(uint64_t seq_id, cudaStream_t stream) {
         auto it = standalone_seq_map.find(seq_id);
         if (it != standalone_seq_map.end()) return it->second;
         if (standalone_free_slots.empty()) {
-            ensure_capacity(capacity + 1, stream);
+            ensure_capacity(int64_t(capacity) + 1, stream);
         }
         int slot = standalone_free_slots.back();
+        reset_slot_gpu(slot, stream);
         standalone_seq_map.emplace(seq_id, slot);
         standalone_free_slots.pop_back();
-        // Always zero newly assigned slots so reused dense slots cannot inherit stale state.
-        reset_slot_gpu(slot, stream);
         return slot;
     }
 
@@ -2607,22 +2555,22 @@ struct Glm5ExpertArena {
     static constexpr size_t TRELLIS_BYTES = 4096ULL * 2048 * 5 / 16;
     static constexpr size_t EXPERT_BYTES = 3 * TRELLIS_BYTES;
     static constexpr size_t SLAB_BYTES = 32 * EXPERT_BYTES;
-    static constexpr int FIRST_MOE = 3;
     static constexpr int MAPPED_LAYERS = 7;
     static constexpr size_t MAPPED_BYTES = MAPPED_LAYERS * 288 * EXPERT_BYTES;
 
     static constexpr size_t MTP_MATRIX = 4096ULL * 2048 * 2;
-    static constexpr size_t MTP_MAPPED = 27 * SLAB_BYTES;
-    static constexpr size_t MTP_DEVICE = 288 * 3 * MTP_MATRIX - MTP_MAPPED;
-    size_t mtp_bytes = 0;
     static_assert(SLAB_BYTES % (3 * MTP_MATRIX) == 0);
 
     WeightArena device;
+    size_t mapped_bytes = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    static constexpr int FIRST_MOE = 3;
+    static constexpr size_t MTP_MAPPED = 27 * SLAB_BYTES;
+    static constexpr size_t MTP_DEVICE = 288 * 3 * MTP_MATRIX - MTP_MAPPED;
+    size_t mtp_bytes = 0;
     std::vector<std::unique_ptr<PinnedBuf>> mapped;
     uint8_t* mapped_device = nullptr;
-    size_t mapped_bytes = 0;
 
-#if defined(__HIP_PLATFORM_AMD__)
     DeviceBuf upload_mapped(const uint8_t* data, size_t bytes = TRELLIS_BYTES, size_t limit = MAPPED_BYTES) {
         if (mapped_bytes + bytes > limit || mapped_bytes % SLAB_BYTES + bytes > SLAB_BYTES)
             throw std::runtime_error("GLM expert mapping budget exceeded");
@@ -2809,12 +2757,10 @@ struct Qwen3CudaState {
 
     // GPU-resident sampling penalty state & multi-SM Top-K sampling workspaces.
     PenaltyStatePool penalty_state;
-    DeviceBuf sample_ws_headers;
-    DeviceBuf sample_ws_cands;
-    int sample_ws_max_rows = 0;
-    DeviceBuf draft_sample_ws_headers;
-    DeviceBuf draft_sample_ws_cands;
-    int draft_sample_ws_max_rows = 0;
+    struct SamplingWorkspace {
+        DeviceBuf headers, cands;
+        int max_rows = 0;
+    } sample_ws, draft_sample_ws;
     uint64_t sample_ws_gen = 0;
 
     size_t working_pool_allocated_bytes() const {
@@ -2856,32 +2802,27 @@ struct Qwen3CudaState {
         }
     }
 
-    SamplingWorkspaceView ensure_sampling_workspace(int rows) {
-        if (rows > sample_ws_max_rows) {
-            const int cap = std::max(rows, std::max(32, sample_ws_max_rows * 2));
+    SamplingWorkspaceView ensure_sampling_workspace(int rows, SamplingWorkspace& ws, int min_rows) {
+        if (rows > ws.max_rows) {
+            const int cap = std::max(rows, std::max(min_rows, ws.max_rows * 2));
             // Invalidate before DeviceBuf::ensure frees live pointers so OOM cannot leave stale
             // graphs or a non-zero max_rows masking a null headers/cands buffer on smaller batches.
             ++sample_ws_gen;
-            sample_ws_max_rows = 0;
-            sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-            sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-            sample_ws_max_rows = cap;
+            ws.max_rows = 0;
+            const size_t groups = static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS;
+            ws.headers.ensure(groups * sizeof(BlockTopKHeader));
+            ws.cands.ensure(groups * FAST_TOPK_MAX * sizeof(TopKCand));
+            ws.max_rows = cap;
         }
-        return {sample_ws_headers.as<BlockTopKHeader>(), sample_ws_cands.as<TopKCand>(),
-                sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
+        return {ws.headers.as<BlockTopKHeader>(), ws.cands.as<TopKCand>(), ws.max_rows, SAMPLING_MULTISM_MAX_GROUPS};
+    }
+
+    SamplingWorkspaceView ensure_sampling_workspace(int rows) {
+        return ensure_sampling_workspace(rows, sample_ws, 32);
     }
 
     SamplingWorkspaceView ensure_draft_sampling_workspace(int rows) {
-        if (rows > draft_sample_ws_max_rows) {
-            const int cap = std::max(rows, std::max(8, draft_sample_ws_max_rows * 2));
-            ++sample_ws_gen;
-            draft_sample_ws_max_rows = 0;
-            draft_sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-            draft_sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-            draft_sample_ws_max_rows = cap;
-        }
-        return {draft_sample_ws_headers.as<BlockTopKHeader>(), draft_sample_ws_cands.as<TopKCand>(),
-                draft_sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
+        return ensure_sampling_workspace(rows, draft_sample_ws, 8);
     }
 
     DeviceBuf d_meta_packed;
@@ -2899,6 +2840,21 @@ struct Qwen3CudaState {
     StopTokenSet stop_eos{};
     bool stop_eos_configured = false;
     bool finalized = false;
+
+    GpuSamplingParams prepare_sample(uint64_t id, const PerfuseCudaSamplingParams& p, uint64_t& next_unseeded) {
+        uint64_t step = 0;
+        if (p.temperature > 0) step = p.seed ? sample_steps[id] : next_unseeded++;
+        return {p.seed ? p.seed : random_seed, step, p.temperature, p.top_p, p.top_k,
+                p.presence_penalty, p.frequency_penalty, p.repetition_penalty};
+    }
+
+    void commit_sample_steps(const uint64_t* ids, const PerfuseCudaSamplingParams* params,
+                             size_t count, uint64_t next_unseeded) {
+        for (size_t i = 0; i < count; ++i) {
+            if (params[i].seed && params[i].temperature > 0) ++sample_steps.at(ids[i]);
+        }
+        unseeded_step = next_unseeded;
+    }
 
     StopTokenSet effective_stop_eos(const qwen4::Engine& q4) const {
         if (stop_eos_configured) return stop_eos;
@@ -3383,24 +3339,24 @@ struct Qwen3CudaState {
         return gemm_cache.emplace(key, std::move(plan)).first->second;
     }
 
+    void quantize_fp8(const __nv_bfloat16* src, size_t active, size_t padded, float* scale, uint8_t* dst) {
+        const int reduce_blocks = std::clamp<size_t>((active + 2047) / 2048, 1, 1024);
+        reduce_absmax_bf16_kernel<<<reduce_blocks, 256, 0, stream>>>(src, d_amax_scratch.as<float>(), active);
+        check_cuda(cudaGetLastError(), "reduce_absmax_bf16_kernel");
+        finalize_fp8_scale_kernel<<<1, 256, 0, stream>>>(d_amax_scratch.as<float>(), scale, reduce_blocks);
+        check_cuda(cudaGetLastError(), "finalize_fp8_scale_kernel");
+        const int q_blocks = std::clamp<size_t>((padded + 255) / 256, 1, 4096);
+        quantize_bf16_to_fp8_pad_kernel<<<q_blocks, 256, 0, stream>>>(src, scale, dst, active, padded);
+        check_cuda(cudaGetLastError(), "quantize_bf16_to_fp8_pad_kernel");
+    }
+
     Fp8Matrix quantize_to_fp8(const __nv_bfloat16* src, int N, int K) {
         Fp8Matrix out;
         size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
         out.data.ensure(total);
         out.scale.ensure(sizeof(float));
         d_amax_scratch.ensure(1024 * sizeof(float));
-
-        int reduce_blocks = static_cast<int>(std::min<size_t>(1024, (total + 2047) / 2048));
-        if (reduce_blocks < 1) reduce_blocks = 1;
-        reduce_absmax_bf16_kernel<<<reduce_blocks, 256, 0, stream>>>(src, d_amax_scratch.as<float>(), total);
-        check_cuda(cudaGetLastError(), "reduce_absmax_bf16_kernel");
-        finalize_fp8_scale_kernel<<<1, 256, 0, stream>>>(d_amax_scratch.as<float>(), out.scale.as<float>(), reduce_blocks);
-        check_cuda(cudaGetLastError(), "finalize_fp8_scale_kernel");
-
-        int q_blocks = static_cast<int>(std::min<size_t>(4096, (total + 255) / 256));
-        if (q_blocks < 1) q_blocks = 1;
-        quantize_bf16_to_fp8_pad_kernel<<<q_blocks, 256, 0, stream>>>(src, out.scale.as<float>(), out.data.as<uint8_t>(), total, total);
-        check_cuda(cudaGetLastError(), "quantize_bf16_to_fp8_pad_kernel");
+        quantize_fp8(src, total, total, out.scale.as<float>(), out.data.as<uint8_t>());
         return out;
     }
 
@@ -3414,17 +3370,7 @@ struct Qwen3CudaState {
             check_cuda(cudaGetLastError(), "quantize_act_fp8_1blk_kernel");
             return;
         }
-        int reduce_blocks = static_cast<int>(std::min<size_t>(1024, (active_elems + 2047) / 2048));
-        if (reduce_blocks < 1) reduce_blocks = 1;
-        reduce_absmax_bf16_kernel<<<reduce_blocks, 256, 0, stream>>>(src, d_amax_scratch.as<float>(), active_elems);
-        check_cuda(cudaGetLastError(), "reduce_absmax_bf16_kernel(act)");
-        finalize_fp8_scale_kernel<<<1, 256, 0, stream>>>(d_amax_scratch.as<float>(), d_act_scale.as<float>(), reduce_blocks);
-        check_cuda(cudaGetLastError(), "finalize_fp8_scale_kernel(act)");
-        int q_blocks = static_cast<int>(std::min<size_t>(4096, (padded_elems + 255) / 256));
-        if (q_blocks < 1) q_blocks = 1;
-        quantize_bf16_to_fp8_pad_kernel<<<q_blocks, 256, 0, stream>>>(
-            src, d_act_scale.as<float>(), act_fp8_buf.as<uint8_t>(), active_elems, padded_elems);
-        check_cuda(cudaGetLastError(), "quantize_bf16_to_fp8_pad_kernel(act)");
+        quantize_fp8(src, active_elems, padded_elems, d_act_scale.as<float>(), act_fp8_buf.as<uint8_t>());
     }
 
     // Runs FP8 GEMM using already-quantized `act_fp8_buf` and `d_act_scale`.
@@ -4075,7 +4021,7 @@ struct Qwen3CudaState {
         check_cuda(cudaGraphLaunch(it->second.exec, stream), "launch EAGLE3 target graph");
     }
 
-    cudaGraphExec_t speculative_graph(int pages, int batch = 1) {
+    cudaGraphExec_t speculative_graph([[maybe_unused]] int pages, [[maybe_unused]] int batch = 1) {
 #if CUDART_VERSION >= 12080
         auto shape = eagle::shape_for(batch);
         int n = batch*shape.nodes;
@@ -4176,7 +4122,6 @@ struct Qwen3CudaState {
                     (void)get_or_create_fp8_plan(B_pad, op.outputs, op.inputs, residual && !stable_rows(), tx, &op.fp8, ty);
                 }
             };
-            // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
             warm_fp8(lw.qkv, false, qkv_buf.as<__nv_bfloat16>());
             warm_fp8(lw.o, true, hidden_buf.as<__nv_bfloat16>());
             warm_fp8(lw.gate_up, false, gate_up_buf.as<__nv_bfloat16>());
@@ -4198,6 +4143,7 @@ struct Qwen3CudaState {
     }
 
     void finalize(uint32_t n_blocks, uint32_t blk_size) {
+        if (finalized) throw std::runtime_error("model is already finalized");
         if (!adapters.pending.empty() && (qwen4 || use_exl3 || (draft && !eagle)))
             throw std::runtime_error("LoRA requires a dense BF16 or FP8 model without ngram speculation");
         if (cfg.int8_prefill && (!qwen4 || !use_exl3)) {
@@ -4215,7 +4161,7 @@ struct Qwen3CudaState {
         }
         int private_pages = draft ? speculative::chain_pages : 0;
         if (eagle) private_pages = std::max(private_pages, eagle::batch_limit(use_exl3));
-        if (draft && (blk_size != 16 || total_slots_u64 > INT_MAX - speculative::nodes*private_pages)) {
+        if (draft && (blk_size != 16 || total_slots_u64 + uint64_t(speculative::nodes) * private_pages > INT_MAX)) {
             throw std::runtime_error("speculative decoding requires 16-token pages and space for private KV pages");
         }
         num_kv_blocks = n_blocks;
@@ -4245,7 +4191,7 @@ struct Qwen3CudaState {
             glm.load(*this);
             cublas_workspace.ensure(WORKSPACE_BYTES);
             for (auto& slot : slots) slot.init();
-            penalty_state.finalize(cfg.vocab_size, glm5::max_sequences, stream);
+            penalty_state.finalize(cfg.vocab_size, glm5::max_sequences, stream, glm5::max_sequences);
             (void)ensure_sampling_workspace(glm5::max_sequences);
             init_state_pools();
             finalized = true;
@@ -4440,6 +4386,52 @@ struct Qwen3CudaState {
         finalized = true;
     }
 
+    void invalidate_spec_slot(int slot) {
+        if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
+        if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
+        if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot);
+    }
+
+    void prepare_spec_step(size_t rows, size_t sequences) {
+        if (qwen4_mtp_rounds)
+            qwen4_mtp_rounds->ensure_auto_prime_scratch(*qwen4, *qwen4_mtp, rows, sequences, stream);
+        if (qwen4_dflash2) qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
+    }
+
+    void reset_spec_slot(int slot) {
+        if (qwen4_dflash2) qwen4_dflash2->reset_slot(slot, 0, stream);
+        invalidate_spec_slot(slot);
+    }
+
+    template<class Scalar>
+    void sample_deferred(const StepMetadata& meta, int rows, uint32_t bslot, bool penalties, bool masked) {
+        const int vocab = cfg.vocab_size;
+        const auto ws = ensure_sampling_workspace(rows);
+        auto* logits = logits_buf.as<Scalar>();
+        if (penalties) {
+            apply_penalties_kernel<Scalar><<<dim3((vocab + 1023) / 1024, rows), 256, 0, stream>>>(
+                logits, meta.sampling, penalty_state.gen_counts.as<uint32_t>(),
+                penalty_state.prompt_seen.as<uint32_t>(), penalty_state.d_sample_slots[bslot].as<int32_t>(),
+                nullptr, nullptr, nullptr, nullptr, rows, vocab, vocab, penalty_state.mask_words, false, 0, 1, 0);
+            check_cuda(cudaGetLastError(), "apply_penalties_kernel");
+        }
+        if (masked) {
+            perfuse_logit_mask::apply_logit_mask_kernel<Scalar><<<rows, 256, 0, stream>>>(
+                logits, d_logit_masks.as<uint32_t>(), d_mask_offsets.as<int32_t>(), rows, vocab);
+            check_cuda(cudaGetLastError(), "apply_logit_mask_kernel");
+        }
+        check_cuda(launch_sample_logits<Scalar>(
+            stream, logits, meta.sampling, out_tokens_dev.as<uint32_t>(), rows, vocab, &ws),
+            "launch_sample_logits(deferred)");
+    }
+
+    void commit_sample_counts(uint32_t bslot, size_t rows) {
+        penalty_commit_samples_kernel<<<(rows + 255) / 256, 256, 0, stream>>>(
+            out_tokens_dev.as<uint32_t>(), penalty_state.d_sample_slots[bslot].as<int32_t>(),
+            penalty_state.gen_counts.as<uint32_t>(), static_cast<int>(rows), static_cast<int>(cfg.vocab_size));
+        check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel");
+    }
+
     uint32_t submit_step(
         const uint32_t* token_ids_ptr, size_t token_ids_len,
         const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
@@ -4489,17 +4481,20 @@ struct Qwen3CudaState {
         if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4 || use_glm5) && seq_ids_len != num_seqs)) {
             throw std::runtime_error("seq_ids length mismatch");
         }
-        if (use_glm5 && (num_seqs > glm5::max_sequences || vision_len))
+        if (use_glm5 && (num_seqs > glm5::max_sequences || sample_seq_ids_len > glm5::max_sequences || vision_len))
             throw std::runtime_error("GLM supports up to four text sequences");
-        if (qwen4 || use_glm5) {
-            for (size_t s = 0; s < num_seqs; ++s) {
-                for (size_t j = 0; j < s; ++j) {
-                    if (seq_ids_ptr[s] == seq_ids_ptr[j]) {
-                        throw std::runtime_error("submit_step has duplicate seq_id");
-                    }
-                }
+        auto require_unique = [](const uint64_t* ids, size_t count, const char* error) {
+            if (count > GRAPH_MAX_BATCH) {
+                std::unordered_set<uint64_t> seen;
+                seen.reserve(count);
+                for (size_t i = 0; i < count; ++i)
+                    if (!seen.insert(ids[i]).second) throw std::runtime_error(error);
+                return;
             }
-        }
+            for (size_t i = 1; i < count; ++i)
+                if (std::find(ids, ids + i, ids[i]) != ids + i) throw std::runtime_error(error);
+        };
+        if (qwen4 || use_glm5) require_unique(seq_ids_ptr, num_seqs, "submit_step has duplicate seq_id");
         if (query_starts_ptr[0] != 0 || query_starts_ptr[num_seqs] != token_ids_len) {
             throw std::runtime_error("query_starts must begin at 0 and end at token_ids_len");
         }
@@ -4510,9 +4505,17 @@ struct Qwen3CudaState {
             sampling_len != sample_token_indices_len) {
             throw std::runtime_error("sampling arrays length mismatch");
         }
+        if (sampling_len && (!sample_seq_ids_ptr || !sample_token_indices_ptr || !sampling_ptr))
+            throw std::runtime_error("null sampling array");
+        const bool same_ids = (qwen4 || use_glm5) && sampling_len == num_seqs &&
+            std::equal(seq_ids_ptr, seq_ids_ptr + num_seqs, sample_seq_ids_ptr);
+        if (!same_ids) require_unique(sample_seq_ids_ptr, sampling_len, "submit_step has duplicate sample_seq_id");
         const bool has_logit_mask = vocab_masks_len > 0 || mask_seq_offsets_len > 0 || vocab_mask_words > 0;
         if (has_logit_mask) {
             const uint32_t required_words = (cfg.vocab_size + 31u) / 32u;
+            const uint32_t valid_tokens = use_glm5 ? glm5::token_count : cfg.vocab_size;
+            const uint32_t last_word = (valid_tokens - 1u) / 32u;
+            const uint32_t tail_mask = UINT32_MAX >> ((-valid_tokens) & 31u);
             if (sample_token_indices_len == 0) {
                 throw std::runtime_error("logit masks provided for a step with zero samples");
             }
@@ -4535,16 +4538,8 @@ struct Qwen3CudaState {
                         throw std::runtime_error("mask_seq_offsets out of bounds for vocab_masks");
                     }
                     const uint32_t* row_mask = vocab_masks_ptr + static_cast<size_t>(off);
-                    const uint32_t full_words = cfg.vocab_size >> 5;
-                    const uint32_t tail_bits = cfg.vocab_size & 31u;
-                    uint32_t any_valid = 0u;
-                    for (uint32_t w = 0; w < full_words; ++w) {
-                        any_valid |= row_mask[w];
-                    }
-                    if (tail_bits > 0u) {
-                        any_valid |= (row_mask[full_words] & ((1u << tail_bits) - 1u));
-                    }
-                    if (any_valid == 0u) {
+                    if (!(row_mask[last_word] & tail_mask) &&
+                        std::none_of(row_mask, row_mask + last_word, [](uint32_t word) { return word != 0; })) {
                         throw std::runtime_error("logit mask row has zero allowed tokens");
                     }
                 }
@@ -4697,19 +4692,34 @@ struct Qwen3CudaState {
         // Reject invalid batches before recovery can clear the preceding step's exports.
         glm5::Segment segments[glm5::max_sequences]{};
         if (use_glm5) {
+            const auto& active = penalty_state.standalone_seq_map;
+            size_t needed = active.size();
             for (size_t s = 0; s < num_seqs; ++s) {
                 const int start = query_starts_ptr[s];
                 const int rows = query_starts_ptr[s + 1] - start;
                 const int pos = context_lens_ptr[s] - rows;
-                const int index = penalty_state.get_or_alloc_standalone_slot(seq_ids_ptr[s], stream);
-                if (index >= glm5::max_sequences || (pos && glm.length[index] != pos))
+                const auto it = active.find(seq_ids_ptr[s]);
+                if (pos && (it == active.end() || glm.length[it->second] != pos))
                     throw std::runtime_error("GLM requires contiguous sequence state");
                 for (int j = 0; j < rows; ++j)
                     if (positions_ptr[start + j] != uint32_t(pos + j))
                         throw std::runtime_error("invalid GLM token position");
-                segments[s] = {index, pos, start, rows};
+                needed += it == active.end();
+                segments[s] = {it == active.end() ? -1 : it->second, pos, start, rows};
             }
+            if (!same_ids) {
+                for (size_t i = 0; i < NS; ++i) {
+                    const auto id = sample_seq_ids_ptr[i];
+                    if (!active.count(id) && std::find(seq_ids_ptr, seq_ids_ptr + num_seqs, id) == seq_ids_ptr + num_seqs)
+                        ++needed;
+                }
+            }
+            if (needed > glm5::max_sequences) throw std::runtime_error("GLM sequence slot limit exceeded");
+            for (size_t s = 0; s < num_seqs; ++s)
+                if (segments[s].slot < 0)
+                    segments[s].slot = penalty_state.get_or_alloc_standalone_slot(seq_ids_ptr[s], stream);
         }
+        uint64_t next_unseeded = unseeded_step;
         bool q4_state_mutated = false;
         try {
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
@@ -4740,12 +4750,7 @@ struct Qwen3CudaState {
         slot.tokens.ensure(result_bytes);
         StepMetadata meta(slot.metadata.ptr, T, NS, num_seqs);
         for (size_t i = 0; i < NS; ++i) {
-            const auto& p = sampling_ptr[i];
-            uint64_t id = sample_seq_ids_ptr[i];
-            uint64_t step = 0;
-            if (p.temperature > 0) step = p.seed ? sample_steps[id]++ : unseeded_step++;
-            meta.sampling[i] = {p.seed ? p.seed : random_seed, step, p.temperature, p.top_p, p.top_k,
-                                p.presence_penalty, p.frequency_penalty, p.repetition_penalty};
+            meta.sampling[i] = prepare_sample(sample_seq_ids_ptr[i], sampling_ptr[i], next_unseeded);
         }
         for (size_t i = 0; i < T; ++i) {
             int32_t prev = prev_sample_slots_len ? prev_sample_slots_ptr[i] : -1;
@@ -4861,13 +4866,13 @@ struct Qwen3CudaState {
                 step_skip_mask_dev = penalty_state.d_skip_mask[bslot].as<uint8_t>();
             }
             StepMetadata dmeta(d_meta_packed.ptr, T, NS, num_seqs);
-            const bool have_seq_ids = (seq_ids_ptr != nullptr && seq_ids_len == num_seqs);
-            const bool fallback_sample_ids = (!have_seq_ids && sample_seq_ids_ptr != nullptr && NS == num_seqs);
-            if (have_seq_ids || fallback_sample_ids) {
+            auto penalty_slot = [&](uint64_t sid) {
+                return qwen4 ? qwen4->find_seq_slot(sid) : penalty_state.get_or_alloc_standalone_slot(sid, stream);
+            };
+            if (seq_ids_len || NS == num_seqs) {
                 for (size_t s = 0; s < num_seqs; ++s) {
-                    const uint64_t sid = have_seq_ids ? seq_ids_ptr[s] : sample_seq_ids_ptr[s];
-                    const int pslot = qwen4 ? qwen4->find_seq_slot(sid)
-                                            : penalty_state.get_or_alloc_standalone_slot(sid, stream);
+                    const uint64_t sid = seq_ids_len ? seq_ids_ptr[s] : sample_seq_ids_ptr[s];
+                    const int pslot = use_glm5 ? segments[s].slot : penalty_slot(sid);
                     if (pslot < 0) continue;
                     const uint32_t qs = query_starts_ptr[s];
                     const uint32_t qe = query_starts_ptr[s + 1];
@@ -4887,11 +4892,8 @@ struct Qwen3CudaState {
                 penalty_state.h_sample_slots[bslot].ensure(NS * sizeof(int32_t));
                 penalty_state.d_sample_slots[bslot].ensure(NS * sizeof(int32_t));
                 auto* hs = penalty_state.h_sample_slots[bslot].as<int32_t>();
-                for (size_t i = 0; i < NS; ++i) {
-                    const uint64_t sid = sample_seq_ids_ptr[i];
-                    hs[i] = qwen4 ? qwen4->find_seq_slot(sid)
-                                  : penalty_state.get_or_alloc_standalone_slot(sid, stream);
-                }
+                for (size_t i = 0; i < NS; ++i)
+                    hs[i] = use_glm5 && same_ids ? segments[i].slot : penalty_slot(sample_seq_ids_ptr[i]);
                 check_cuda(cudaMemcpyAsync(penalty_state.d_sample_slots[bslot].ptr, hs,
                                            NS * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
                            "upload penalty sample slots");
@@ -4905,28 +4907,11 @@ struct Qwen3CudaState {
                                      T, query_starts_ptr, context_lens_ptr,
                                      seq_ids_ptr, num_seqs, vision_seqs, stream);
             prepare_step_penalties();
-            if (qwen4_mtp) {
-                if (qwen4_mtp_rounds) {
-                    qwen4_mtp_rounds->ensure_auto_prime_scratch(*qwen4, *qwen4_mtp, T, num_seqs, stream);
-                }
+            if (qwen4_mtp || qwen4_dflash2) {
+                prepare_spec_step(T, num_seqs);
                 for (size_t s = 0; s < num_seqs; ++s) {
                     uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
-                    if (context_lens_ptr[s] == q_len) {
-                        int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
-                        qwen4_mtp->invalidate_seq(slot_id);
-                        if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
-                    }
-                }
-            }
-            if (qwen4_dflash2) {
-                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
-                for (size_t s = 0; s < num_seqs; ++s) {
-                    uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
-                    if (context_lens_ptr[s] == q_len) {
-                        int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
-                        qwen4_dflash2->reset_slot(slot_id, 0, stream);
-                        if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
-                    }
+                    if (context_lens_ptr[s] == q_len) reset_spec_slot(qwen4->find_seq_slot(seq_ids_ptr[s]));
                 }
             }
             if (use_grouped_prefill) {
@@ -4966,48 +4951,10 @@ struct Qwen3CudaState {
 
         if (defer_sample && NS > 0) {
             StepMetadata real_meta(d_meta_packed.ptr, T, NS, num_seqs);
-            const int V = static_cast<int>(cfg.vocab_size);
-            const SamplingWorkspaceView sws = ensure_sampling_workspace(static_cast<int>(NS));
-            auto run_deferred_sample = [&](auto tag) {
-                using Scalar = decltype(tag);
-                constexpr bool is_fp16 = std::is_same_v<Scalar, __half>;
-                if (any_penalties) {
-                    apply_penalties_kernel<Scalar><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
-                        logits_buf.as<Scalar>(), real_meta.sampling,
-                        penalty_state.gen_counts.as<uint32_t>(),
-                        penalty_state.prompt_seen.as<uint32_t>(),
-                        penalty_state.d_sample_slots[bslot].as<int32_t>(),
-                        nullptr, nullptr, nullptr, nullptr,
-                        static_cast<int>(NS), V, V, penalty_state.mask_words,
-                        false, 0, 1, 0);
-                    check_cuda(cudaGetLastError(),
-                               is_fp16 ? "apply_penalties_kernel(step fp16)" : "apply_penalties_kernel(step bf16)");
-                }
-                if (has_logit_mask) {
-                    perfuse_logit_mask::apply_logit_mask_kernel<Scalar><<<static_cast<int>(NS), 256, 0, stream>>>(
-                        logits_buf.as<Scalar>(), d_logit_masks.as<uint32_t>(),
-                        d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
-                    check_cuda(cudaGetLastError(),
-                               is_fp16 ? "apply_logit_mask_kernel(fp16)" : "apply_logit_mask_kernel(bf16)");
-                }
-                check_cuda(launch_sample_logits<Scalar>(
-                    stream, logits_buf.as<Scalar>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
-                    static_cast<int>(NS), V, &sws),
-                    is_fp16 ? "launch_sample_logits(deferred fp16)" : "launch_sample_logits(deferred bf16)");
-            };
-            if (qwen4 || use_exl3) run_deferred_sample(__half{});
-            else run_deferred_sample(__nv_bfloat16{});
+            if (qwen4 || use_exl3) sample_deferred<__half>(real_meta, NS, bslot, any_penalties, has_logit_mask);
+            else sample_deferred<__nv_bfloat16>(real_meta, NS, bslot, any_penalties, has_logit_mask);
         }
-
-        // Commit generated tokens into GPU-resident gen_counts (counted exactly once when sampled).
-        if (NS > 0) {
-            penalty_commit_samples_kernel<<<(NS + 255) / 256, 256, 0, stream>>>(
-                out_tokens_dev.as<uint32_t>(),
-                penalty_state.d_sample_slots[bslot].as<int32_t>(),
-                penalty_state.gen_counts.as<uint32_t>(),
-                static_cast<int>(NS), static_cast<int>(cfg.vocab_size));
-            check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel");
-        }
+        if (NS) commit_sample_counts(bslot, NS);
 
         if (embedding_dim) {
             const int h = cfg.hidden_size;
@@ -5082,12 +5029,7 @@ struct Qwen3CudaState {
                 for (size_t s = 0; s < num_seqs; ++s) {
                     const uint64_t sid = seq_ids_ptr[s];
                     qwen4->set_committed_len(sid, 0u);
-                    if (qwen4_mtp || qwen4_mtp_rounds || qwen4_dflash2_rounds) {
-                        int slot_id = qwen4->find_seq_slot(sid);
-                        if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot_id);
-                        if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
-                        if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
-                    }
+                    invalidate_spec_slot(qwen4->find_seq_slot(sid));
                 }
             }
             throw;
@@ -5099,6 +5041,7 @@ struct Qwen3CudaState {
         }
         if (use_glm5)
             for (size_t s = 0; s < num_seqs; ++s) glm.length[segments[s].slot] = context_lens_ptr[s];
+        commit_sample_steps(sample_seq_ids_ptr, sampling_ptr, NS, next_unseeded);
         slot.pending = true;
         last_count = NS;
         uint32_t submitted = next_slot;
@@ -5140,6 +5083,12 @@ struct Qwen3CudaState {
             uint64_t us = static_cast<uint64_t>(elapsed_ms * 1000.0f + 0.5f);
             last_step_gpu_us = us > 0 ? us : 1u;
         }
+    }
+
+    std::vector<qwen4_spec::RoundProgress>* round_progress() {
+        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) return &qwen4_mtp_rounds->progress;
+        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) return &qwen4_dflash2_rounds->progress;
+        return nullptr;
     }
 
     int32_t try_grouped_prefill(
@@ -5216,17 +5165,9 @@ struct Qwen3CudaState {
                 qwen4->committed_len(seq_id) != start_pos) {
                 return 1;
             }
-            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
-                if (static_cast<size_t>(existing_slot) >= qwen4_mtp_rounds->progress.size() ||
-                    qwen4_mtp_rounds->progress[existing_slot].length != start_pos) {
+            if (const auto* progress = round_progress()) {
+                if (size_t(existing_slot) >= progress->size() || (*progress)[existing_slot].length != start_pos)
                     return 1;
-                }
-            }
-            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
-                if (static_cast<size_t>(existing_slot) >= qwen4_dflash2_rounds->progress.size() ||
-                    qwen4_dflash2_rounds->progress[existing_slot].length != start_pos) {
-                    return 1;
-                }
             }
         }
 
@@ -5258,7 +5199,6 @@ struct Qwen3CudaState {
                 }
             }
         } meta_ev;
-        bool q4_state_mutated = false;
         int slot_id = -1;
         try {
         const auto plan = grouped_prefill::GroupedPrefillPlanner::plan(
@@ -5325,7 +5265,6 @@ struct Qwen3CudaState {
             qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
             slot_id = rec.slot_idx;
             rec.has_vision = false;
-            q4_state_mutated = true;
 
             *qwen4->h_seq_slots[0].as<int32_t>() = slot_id;
             *qwen4->h_seq_slots[1].as<int32_t>() = slot_id;
@@ -5338,30 +5277,13 @@ struct Qwen3CudaState {
             if (start_pos == 0u && !was_seeded) {
                 penalty_state.reset_slot_gpu(slot_id, stream);
             }
-            if (qwen4_mtp) {
-                if (qwen4_mtp_rounds) {
-                    qwen4_mtp_rounds->ensure_auto_prime_scratch(*qwen4, *qwen4_mtp, chunk_size, 1, stream);
-                }
-                if (start_pos == 0u) {
-                    qwen4_mtp->invalidate_seq(slot_id);
-                    if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
-                }
-            }
-            if (qwen4_dflash2) {
-                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
-                if (start_pos == 0u) {
-                    qwen4_dflash2->reset_slot(slot_id, 0, stream);
-                    if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
-                }
-            }
+            prepare_spec_step(chunk_size, 1);
+            if (start_pos == 0u) reset_spec_slot(slot_id);
             if (qwen4->tiered_prefetch.active() && seq_reset != 0u) {
                 qwen4->tiered_prefetch.invalidate_slot(slot_id, stream);
             }
 
-            const bool any_penalties = (do_sample != 0u) && (
-                sampling_params->presence_penalty != 0.0f ||
-                sampling_params->frequency_penalty != 0.0f ||
-                sampling_params->repetition_penalty != 1.0f);
+            uint64_t next_unseeded = unseeded_step;
 
             grouped_prefill::GroupedKvSession kv_session;
             kv_session.init(qwen4->tiered_kv, qwen4->tiered_kv_pool, stream);
@@ -5423,20 +5345,7 @@ struct Qwen3CudaState {
                     const size_t meta_bytes = StepMetadata::bytes(ct, static_cast<size_t>(NS), 1, block_table_len);
                     StepMetadata hmeta(slots[mslot].metadata.ptr, ct, static_cast<size_t>(NS), 1);
                     if (want_sample) {
-                        uint64_t step_seed = 0;
-                        if (sampling_params->temperature > 0.0f) {
-                            step_seed = sampling_params->seed ? sample_steps[seq_id]++ : unseeded_step++;
-                        }
-                        hmeta.sampling[0] = {
-                            sampling_params->seed ? sampling_params->seed : random_seed,
-                            step_seed,
-                            sampling_params->temperature,
-                            sampling_params->top_p,
-                            sampling_params->top_k,
-                            sampling_params->presence_penalty,
-                            sampling_params->frequency_penalty,
-                            sampling_params->repetition_penalty
-                        };
+                        hmeta.sampling[0] = prepare_sample(seq_id, *sampling_params, next_unseeded);
                         hmeta.indices[0] = ct - 1u;
                     }
                     std::memcpy(hmeta.tokens, token_ids_ptr + off, static_cast<size_t>(ct) * sizeof(uint32_t));
@@ -5566,7 +5475,6 @@ struct Qwen3CudaState {
                         // Final collapse, LM head, and sampling MUST run before MTP auto_prime_after_step
                         // because MTP sync reuses qwen4->streams_buf as scratch!
                         if (want_sample) {
-                            const int V = static_cast<int>(cfg.vocab_size);
                             const bool decode_math = (ct == 1u);
                             qwen4->launch_final_collapse_and_lm_head(*this, dmeta, 1, decode_math, false, false);
                             penalty_state.h_sample_slots[0].ensure(sizeof(int32_t));
@@ -5576,28 +5484,8 @@ struct Qwen3CudaState {
                                                        penalty_state.h_sample_slots[0].ptr,
                                                        sizeof(int32_t), cudaMemcpyHostToDevice, stream),
                                        "upload grouped penalty sample slot");
-                            if (any_penalties) {
-                                apply_penalties_kernel<__half><<<dim3((V + 1023) / 1024, 1), 256, 0, stream>>>(
-                                    logits_buf.as<__half>(), dmeta.sampling,
-                                    penalty_state.gen_counts.as<uint32_t>(),
-                                    penalty_state.prompt_seen.as<uint32_t>(),
-                                    penalty_state.d_sample_slots[0].as<int32_t>(),
-                                    nullptr, nullptr, nullptr, nullptr,
-                                    1, V, V, penalty_state.mask_words,
-                                    false, 0, 1, 0);
-                                check_cuda(cudaGetLastError(), "apply_penalties_kernel(grouped)");
-                            }
-                            const SamplingWorkspaceView sws = ensure_sampling_workspace(1);
-                            check_cuda(launch_sample_logits<__half>(
-                                stream, logits_buf.as<__half>(), dmeta.sampling,
-                                out_tokens_dev.as<uint32_t>(), 1, V, &sws),
-                                "launch_sample_logits(grouped)");
-                            penalty_commit_samples_kernel<<<1, 256, 0, stream>>>(
-                                out_tokens_dev.as<uint32_t>(),
-                                penalty_state.d_sample_slots[0].as<int32_t>(),
-                                penalty_state.gen_counts.as<uint32_t>(),
-                                1, V);
-                            check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel(grouped)");
+                            sample_deferred<__half>(dmeta, 1, 0, hmeta.sampling[0].has_penalties(), false);
+                            commit_sample_counts(0, 1);
                             check_cuda(cudaMemcpyAsync(slots[0].tokens.ptr, out_tokens_dev.ptr,
                                                        sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
                                        "download grouped sampled token");
@@ -5642,6 +5530,7 @@ struct Qwen3CudaState {
             meta_ev.wait(0);
             meta_ev.wait(1);
             if (do_sample != 0u) {
+                commit_sample_steps(&seq_id, sampling_params, 1, next_unseeded);
                 *out_sampled_token = *slots[0].tokens.as<uint32_t>();
             }
             last_count = 0;
@@ -5650,13 +5539,9 @@ struct Qwen3CudaState {
         } catch (...) {
             recover_after_submit_failure();
             last_count = 0;
-            if (q4_state_mutated && qwen4) {
+            if (slot_id >= 0) {
                 qwen4->set_committed_len(seq_id, 0u);
-                if (slot_id >= 0) {
-                    if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot_id);
-                    if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
-                    if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
-                }
+                invalidate_spec_slot(slot_id);
             }
             throw;
         }
@@ -5681,10 +5566,7 @@ struct Qwen3CudaState {
         }
         int slot = -1;
         if (qwen4) {
-            slot = qwen4->find_seq_slot(seq_id);
-            if (slot < 0) {
-                slot = qwen4->get_or_alloc_seq(seq_id, stream).slot_idx;
-            }
+            slot = qwen4->get_or_alloc_seq(seq_id, stream).slot_idx;
             penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
         } else {
             slot = penalty_state.get_or_alloc_standalone_slot(seq_id, stream);
@@ -5751,7 +5633,7 @@ struct Qwen3CudaState {
     }
 
     void init_state_pools() {
-        KvLayout layout{num_kv_blocks, block_size};
+        KvLayout layout{num_kv_blocks, block_size, {}, {}};
         if (qwen4) {
             qwen4->append_planes(layout, k_cache, v_cache);
             if (qwen4_mtp) qwen4_mtp->append_planes(layout, *qwen4);
@@ -5841,6 +5723,27 @@ struct Qwen3CudaState {
             throw std::runtime_error("checkpoint payload size changed after finalization");
     }
 
+    void validate_ple_history(const std::vector<int64_t>& history, const uint32_t* tail,
+                              size_t count, bool restore) const {
+        const size_t n = qwen4->cfg.ngram_size - 1;
+        if (history.size() != n)
+            throw std::runtime_error(restore ? "checkpoint_restore stored PLE history has invalid length"
+                                             : "checkpoint_save sequence PLE history has unexpected length");
+        if (!tail || !count) return;
+        if (count < n)
+            throw std::runtime_error(restore ? "checkpoint_restore tail_tokens shorter than ngram_size - 1"
+                                             : "checkpoint_save tail_tokens shorter than ngram_size - 1");
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t tok = tail[count - n + i];
+            if (tok >= cfg.vocab_size)
+                throw std::runtime_error(restore ? "checkpoint_restore tail token id out of range"
+                                                 : "checkpoint_save tail token id out of range");
+            if (tok != history[i])
+                throw std::runtime_error(restore ? "checkpoint_restore tail_tokens mismatch stored checkpoint PLE history"
+                                                 : "checkpoint_save tail_tokens do not match sequence PLE history");
+        }
+    }
+
     uint64_t checkpoint_save(
         uint64_t seq_id,
         uint32_t prefix_len,
@@ -5866,57 +5769,31 @@ struct Qwen3CudaState {
             throw std::runtime_error("checkpoint_save unknown sequence id");
         }
         const bool seq_vision = qwen4->seq_has_vision(seq_id);
-        // Validate prefix_len against authoritative committed sequence length.
         if (qwen4->committed_len(seq_id) != prefix_len) {
             throw std::runtime_error("checkpoint_save prefix_len does not match committed sequence length");
         }
-        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
-            if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->progress.size() ||
-                qwen4_mtp_rounds->progress[slot].length != prefix_len) {
-                throw std::runtime_error("checkpoint_save prefix_len does not match MTP committed length");
-            }
-        }
-        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
-            if (static_cast<size_t>(slot) >= qwen4_dflash2_rounds->progress.size() ||
-                qwen4_dflash2_rounds->progress[slot].length != prefix_len) {
-                throw std::runtime_error("checkpoint_save prefix_len does not match DFlash2 committed length");
-            }
-        }
-
-        // Capture authoritative PLE tail history from active sequence slot; if caller also
-        // passed tail_tokens, strictly verify they match the authoritative history.
-        std::vector<int64_t> ple_hist;
-        if (qwen4->has_ple) {
-            const size_t ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
-            if (ple_ctx > 0) {
-                if (qwen4->ple_stream) {
-                    check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple for checkpoint_save");
-                }
-                ple_hist = qwen4->ple_hist_pool[slot];
-                if (ple_hist.size() != ple_ctx) {
-                    throw std::runtime_error("checkpoint_save sequence PLE history has unexpected length");
-                }
-                if (tail_tokens_ptr && tail_tokens_len > 0) {
-                    if (tail_tokens_len < ple_ctx) {
-                        throw std::runtime_error("checkpoint_save tail_tokens shorter than ngram_size - 1");
-                    }
-                    for (size_t i = 0; i < ple_ctx; ++i) {
-                        const uint32_t tok = tail_tokens_ptr[tail_tokens_len - ple_ctx + i];
-                        if (tok >= cfg.vocab_size) {
-                            throw std::runtime_error("checkpoint_save tail token id out of range");
-                        }
-                        if (static_cast<int64_t>(tok) != ple_hist[i]) {
-                            throw std::runtime_error("checkpoint_save tail_tokens do not match sequence PLE history");
-                        }
-                    }
-                }
-            }
-        }
-
         state_io::CheckpointEntry entry;
+        if (const auto* progress = round_progress()) {
+            if (size_t(slot) >= progress->size() || (*progress)[slot].length != prefix_len) {
+                throw std::runtime_error(qwen4_mtp_rounds
+                    ? "checkpoint_save prefix_len does not match MTP committed length"
+                    : "checkpoint_save prefix_len does not match DFlash2 committed length");
+            }
+            const auto& pr = (*progress)[slot];
+            entry.mtp_progress_len = pr.length;
+            entry.mtp_progress_anchor = pr.anchor;
+            if (token_history.ptr) entry.mtp_progress_period = pr.period;
+        }
+
+        if (qwen4->has_ple && qwen4->cfg.ngram_size > 1) {
+            if (qwen4->ple_stream)
+                check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple for checkpoint_save");
+            entry.ple_hist = qwen4->ple_hist_pool[slot];
+            validate_ple_history(entry.ple_hist, tail_tokens_ptr, tail_tokens_len, false);
+        }
+
         entry.prefix_len = prefix_len;
         entry.has_vision = seq_vision;
-        entry.ple_hist = std::move(ple_hist);
         if (qwen4_mtp && qwen4_mtp->initialized &&
             static_cast<size_t>(slot) < qwen4_mtp->carry_valid.size()) {
             entry.carry_valid = (qwen4_mtp->carry_valid[slot] != 0);
@@ -5925,28 +5802,6 @@ struct Qwen3CudaState {
             if (qwen4_mtp_rounds->draft_head.enabled &&
                 static_cast<size_t>(slot) < qwen4_mtp_rounds->draft_head.seq_ready.size()) {
                 entry.draft_head_ready = (qwen4_mtp_rounds->draft_head.seq_ready[slot] != 0);
-            }
-            if (static_cast<size_t>(slot) < qwen4_mtp_rounds->progress.size()) {
-                const auto& pr = qwen4_mtp_rounds->progress[slot];
-                entry.mtp_progress_len = pr.length;
-                entry.mtp_progress_anchor = pr.anchor;
-#if CUDART_VERSION >= 12080
-                entry.mtp_progress_period = token_history.ptr ? pr.period : 0u;
-#else
-                entry.mtp_progress_period = 0u;
-#endif
-            }
-        }
-        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
-            if (static_cast<size_t>(slot) < qwen4_dflash2_rounds->progress.size()) {
-                const auto& pr = qwen4_dflash2_rounds->progress[slot];
-                entry.mtp_progress_len = pr.length;
-                entry.mtp_progress_anchor = pr.anchor;
-#if CUDART_VERSION >= 12080
-                entry.mtp_progress_period = token_history.ptr ? pr.period : 0u;
-#else
-                entry.mtp_progress_period = 0u;
-#endif
             }
         }
 
@@ -5989,31 +5844,9 @@ struct Qwen3CudaState {
             throw std::runtime_error("cannot restore checkpoint into an active sequence");
         }
 
-        // Validate caller-provided tail_tokens against stored authoritative PLE history
-        // so mismatched request tails can never silently corrupt restored PLE state.
         std::vector<int64_t> replay_ple_hist = entry.ple_hist;
-        if (qwen4->has_ple) {
-            const size_t ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
-            if (ple_ctx > 0) {
-                if (replay_ple_hist.size() != ple_ctx) {
-                    throw std::runtime_error("checkpoint_restore stored PLE history has invalid length");
-                }
-                if (tail_tokens_ptr && tail_tokens_len > 0) {
-                    if (tail_tokens_len < ple_ctx) {
-                        throw std::runtime_error("checkpoint_restore tail_tokens shorter than ngram_size - 1");
-                    }
-                    for (size_t i = 0; i < ple_ctx; ++i) {
-                        const uint32_t tok = tail_tokens_ptr[tail_tokens_len - ple_ctx + i];
-                        if (tok >= cfg.vocab_size) {
-                            throw std::runtime_error("checkpoint_restore tail token id out of range");
-                        }
-                        if (static_cast<int64_t>(tok) != replay_ple_hist[i]) {
-                            throw std::runtime_error("checkpoint_restore tail_tokens mismatch stored checkpoint PLE history");
-                        }
-                    }
-                }
-            }
-        }
+        if (qwen4->has_ple && qwen4->cfg.ngram_size > 1)
+            validate_ple_history(replay_ple_hist, tail_tokens_ptr, tail_tokens_len, true);
 
         if (qwen4->ple_stream) {
             check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple before checkpoint_restore");
@@ -6031,49 +5864,26 @@ struct Qwen3CudaState {
             if (qwen4_mtp && qwen4_mtp->initialized) {
                 qwen4_mtp->carry_valid[slot] = entry.carry_valid ? 1 : 0;
             }
-            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
-                if (qwen4_mtp_rounds->draft_head.enabled) {
-                    if (static_cast<size_t>(slot) < qwen4_mtp_rounds->draft_head.seq_ready.size()) {
-                        qwen4_mtp_rounds->draft_head.seq_ready[slot] = entry.draft_head_ready ? 1 : 0;
-                    }
-                }
-                if (qwen4_mtp_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
-                    qwen4_mtp_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
-                }
-                qwen4_mtp_rounds->progress[slot] = {
-                    entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
-                    entry.mtp_progress_anchor,
-#if CUDART_VERSION >= 12080
-                    token_history.ptr ? entry.mtp_progress_period : 0u
-#else
-                    0u
-#endif
-                };
+            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->draft_head.enabled &&
+                size_t(slot) < qwen4_mtp_rounds->draft_head.seq_ready.size()) {
+                qwen4_mtp_rounds->draft_head.seq_ready[slot] = entry.draft_head_ready ? 1 : 0;
             }
             if (qwen4_dflash2 && qwen4_dflash2->finalized) {
                 qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
                 qwen4_dflash2->reset_slot(slot, static_cast<int32_t>(prefix_len), stream);
             }
-            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
-                if (qwen4_dflash2_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
-                    qwen4_dflash2_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
-                }
-                qwen4_dflash2_rounds->progress[slot] = {
+            if (auto* progress = round_progress()) {
+                if (progress->size() < size_t(qwen4->pool_capacity)) progress->resize(qwen4->pool_capacity);
+                (*progress)[slot] = {
                     entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
                     entry.mtp_progress_anchor,
-#if CUDART_VERSION >= 12080
                     token_history.ptr ? entry.mtp_progress_period : 0u
-#else
-                    0u
-#endif
                 };
             }
             rec.committed_len = prefix_len;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
-            if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
-            if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
-            if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot);
+            invalidate_spec_slot(slot);
             qwen4->release_seq(seq_id);
             throw;
         }
@@ -6114,6 +5924,24 @@ struct Qwen3CudaState {
         }
     }
 };
+
+auto ngram_policy(uint32_t size, uint32_t window, [[maybe_unused]] uint32_t wide_suffix,
+                  [[maybe_unused]] const char* unsupported) {
+    if (size != UINT32_MAX && size > PERFUSE_CUDA_MTP_MAX_SUFFIX)
+        throw std::runtime_error("--ngram-size must be in 0..128");
+    if (!window || window > INT32_MAX)
+        throw std::runtime_error("--ngram-window must be a positive 32-bit signed integer");
+#if CUDART_VERSION >= 12080
+    return [=](auto& rounds) {
+        rounds.ngram_size = size == UINT32_MAX ? 24 : static_cast<int>(size);
+        rounds.ngram_window = static_cast<int>(window);
+        rounds.wide_suffix = wide_suffix != 0;
+    };
+#else
+    if (size != UINT32_MAX && size != 0) throw std::runtime_error(unsupported);
+    return [](auto&) {};
+#endif
+}
 
 bool validate_config(const PerfuseCudaModelConfig* cfg) {
     if (!cfg) { set_error("null model config"); return false; }
@@ -6396,9 +6224,6 @@ int32_t perfuse_cuda_configure_fitq(uint64_t handle) {
             state->use_exl3 || state->use_fitq || state->qwen4_offload) {
             throw std::runtime_error("FITQ requires an empty unfinalized Qwen4 model without EXL3 or offload");
         }
-        if (state->cfg.use_fp8) {
-            throw std::runtime_error("--fp8 is not supported with FITQ");
-        }
         if (state->cfg.int8_prefill) {
             throw std::runtime_error("--int8-prefill is not supported with FITQ");
         }
@@ -6556,17 +6381,8 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
         if (state->qwen4_dflash2) {
             throw std::runtime_error("Qwen4 MTP rounds cannot be combined with DFlash2");
         }
-        if (ngram_size != UINT32_MAX && ngram_size > PERFUSE_CUDA_MTP_MAX_SUFFIX) {
-            throw std::runtime_error("--ngram-size must be in 0..128");
-        }
-        if (!ngram_window || ngram_window > INT32_MAX) {
-            throw std::runtime_error("--ngram-window must be a positive 32-bit signed integer");
-        }
-#if CUDART_VERSION < 12080
-        if (ngram_size != UINT32_MAX && ngram_size != 0) {
-            throw std::runtime_error("Qwen4 MTP n-gram lookup requires CUDA Toolkit 12.8 or newer");
-        }
-#endif
+        const auto configure_ngram = ngram_policy(ngram_size, ngram_window, wide_suffix,
+            "Qwen4 MTP n-gram lookup requires CUDA Toolkit 12.8 or newer");
         if (vocab_blocks != UINT32_MAX && vocab_blocks > 0 &&
             (vocab_blocks >= state->cfg.vocab_size / 128 || vocab_blocks >= qwen4_mtp::HEAD_MAX_BLOCKS)) {
             throw std::runtime_error("--mtp-vocab-blocks must select fewer than all 128-token vocabulary blocks; use 0 for full vocabulary");
@@ -6578,13 +6394,7 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
             state->qwen4_mtp_rounds = std::make_unique<qwen4_mtp::RoundsEngine>();
         }
         auto& rounds = *state->qwen4_mtp_rounds;
-#if CUDART_VERSION >= 12080
-        rounds.ngram_size = ngram_size == UINT32_MAX ? 24 : static_cast<int>(ngram_size);
-        rounds.ngram_window = static_cast<int>(ngram_window);
-        rounds.wide_suffix = wide_suffix != 0;
-#else
-        (void)wide_suffix;
-#endif
+        configure_ngram(rounds);
         rounds.require_subset_head = vocab_blocks != UINT32_MAX && vocab_blocks != 0;
         rounds.draft_head.active_blocks = vocab_blocks == UINT32_MAX
             ? qwen4_mtp::HEAD_ACTIVE_BLOCKS : static_cast<int>(vocab_blocks);
@@ -6614,17 +6424,8 @@ int32_t perfuse_cuda_configure_dflash2(
         if (state->qwen4_dflash2 || state->qwen4_dflash2_rounds) {
             throw std::runtime_error("DFlash2 is already configured");
         }
-        if (ngram_size != UINT32_MAX && ngram_size > PERFUSE_CUDA_MTP_MAX_SUFFIX) {
-            throw std::runtime_error("--ngram-size must be in 0..128");
-        }
-        if (!ngram_window || ngram_window > INT32_MAX) {
-            throw std::runtime_error("--ngram-window must be a positive 32-bit signed integer");
-        }
-#if CUDART_VERSION < 12080
-        if (ngram_size != UINT32_MAX && ngram_size != 0) {
-            throw std::runtime_error("DFlash2 n-gram suffix lookup requires CUDA Toolkit 12.8 or newer");
-        }
-#endif
+        const auto configure_ngram = ngram_policy(ngram_size, ngram_window, wide_suffix,
+            "DFlash2 n-gram suffix lookup requires CUDA Toolkit 12.8 or newer");
         if (config->hidden_size != state->cfg.hidden_size) {
             throw std::runtime_error("DFlash2 hidden_size does not match target model");
         }
@@ -6682,13 +6483,7 @@ int32_t perfuse_cuda_configure_dflash2(
 
         auto rounds = std::make_unique<qwen4_dflash2::RoundsEngine>();
         rounds->use_block_verification = (config->use_block_verification != 0u);
-#if CUDART_VERSION >= 12080
-        rounds->ngram_size = (ngram_size == UINT32_MAX) ? 24 : static_cast<int>(ngram_size);
-        rounds->ngram_window = static_cast<int>(ngram_window);
-        rounds->wide_suffix = (wide_suffix != 0u);
-#else
-        (void)wide_suffix;
-#endif
+        configure_ngram(*rounds);
 
         state->dflash2_raw_cfg = *config;
         state->qwen4_dflash2 = std::move(eng);
@@ -6836,75 +6631,60 @@ int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionCo
     return 0;
 }
 
-int32_t perfuse_cuda_supports_images(uint64_t handle) {
 #if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
+int32_t perfuse_cuda_supports_images(uint64_t handle) {
     return handle && reinterpret_cast<Qwen3CudaState*>(handle)->encoder;
-#else
-    return 0;
-#endif
 }
 
 uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) {
-#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     if (state && state->finalized && state->encoder && tokens <= 16384) {
         return state->encoder->workspace_growth(static_cast<int>(tokens * 4));
     }
-#endif
     return 0;
 }
 
 int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
-#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
-    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-    try {
+    return ffi_call([&] {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (!state || !state->finalized || !state->encoder) throw std::runtime_error("no vision encoder");
         return state->vision_worker->available();
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-#else
-    set_error("CUDA backend built without nvJPEG");
-    return -1;
-#endif
+    });
 }
 
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
                                   uint32_t rows, uint32_t cols, uint32_t adapter_id, uint64_t* out_id) {
-    clear_error();
-#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
-    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-    try {
+    return ffi_call([&] {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
         if (adapter_id > state->adapters.pending.size()) throw std::runtime_error("unknown vision adapter");
         state->vision_worker->submit(state->next_image, data, len, rows, cols, adapter_id);
         *out_id = state->next_image++;
         return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-#else
-    set_error("CUDA backend built without nvJPEG");
-    return -1;
-#endif
+    });
 }
 
 static int32_t receive_image(uint64_t handle, uint64_t id, bool wait) {
-    if (!handle) { set_error("invalid model handle"); return -1; }
-#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
-    try {
+    return ffi_call([&] {
+        if (!handle) throw std::runtime_error("invalid model handle");
         return reinterpret_cast<Qwen3CudaState*>(handle)->receive_image(id, wait);
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
-#else
-    set_error("CUDA backend built without nvJPEG");
-    return -1;
-#endif
+    });
 }
+#else
+int32_t perfuse_cuda_supports_images(uint64_t) { return 0; }
+uint64_t perfuse_cuda_vision_workspace_growth(uint64_t, uint32_t) { return 0; }
+int32_t perfuse_cuda_can_encode_image(uint64_t) {
+    set_error("GPU backend built without JPEG support");
+    return -1;
+}
+int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t*, size_t, uint32_t, uint32_t, uint32_t, uint64_t*) {
+    return perfuse_cuda_can_encode_image(handle);
+}
+static int32_t receive_image(uint64_t handle, uint64_t, bool) {
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    return perfuse_cuda_can_encode_image(handle);
+}
+#endif
 
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
     return receive_image(handle, id, false);
@@ -7450,10 +7230,11 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
     if (state->eagle_rounds) state->eagle_rounds->release(*state, seq_id);
     if (state->use_glm5) {
         auto it = state->penalty_state.standalone_seq_map.find(seq_id);
-        if (it != state->penalty_state.standalone_seq_map.end() &&
-            !state->glm.release(it->second, state->stream)) state->finalized = false;
-        if (it != state->penalty_state.standalone_seq_map.end() && state->glm_rounds && state->glm_rounds->mtp &&
-            !state->glm_rounds->mtp->attention.slots[it->second].release(state->stream)) state->finalized = false;
+        if (it != state->penalty_state.standalone_seq_map.end()) {
+            if (!state->glm.release(it->second, state->stream)) state->finalized = false;
+            if (state->glm_rounds && state->glm_rounds->mtp &&
+                !state->glm_rounds->mtp->attention.slots[it->second].release(state->stream)) state->finalized = false;
+        }
     }
     state->penalty_state.release_seq(seq_id, state->qwen4 != nullptr);
     if (state->qwen4) {
@@ -7462,18 +7243,10 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
             state->stream) {
             cudaStreamSynchronize(state->stream);
         }
-        if (state->qwen4_mtp_rounds) {
-            state->qwen4_mtp_rounds->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
-            if (!preserve_rng) {
-                state->qwen4_mtp_rounds->erase_seq_rng(seq_id);
-            }
-        }
-        if (state->qwen4_mtp) state->qwen4_mtp->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
-        if (state->qwen4_dflash2_rounds) {
-            state->qwen4_dflash2_rounds->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
-            if (!preserve_rng) {
-                state->qwen4_dflash2_rounds->erase_seq_rng(seq_id);
-            }
+        state->invalidate_spec_slot(state->qwen4->find_seq_slot(seq_id));
+        if (!preserve_rng) {
+            if (state->qwen4_mtp_rounds) state->qwen4_mtp_rounds->erase_seq_rng(seq_id);
+            if (state->qwen4_dflash2_rounds) state->qwen4_dflash2_rounds->erase_seq_rng(seq_id);
         }
         state->qwen4->release_seq(seq_id);
     }
@@ -8004,9 +7777,7 @@ void perfuse_cuda_kv_host_free(
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {
-    if (handle == 0) return;
-    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    delete state;
+    delete reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
 }
 
 int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(

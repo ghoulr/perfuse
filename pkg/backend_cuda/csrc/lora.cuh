@@ -18,6 +18,7 @@ struct Pair {
     }
 };
 
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
 // Vision is encoded one image at a time. Only materialize the matrices changed
 // by this adapter, and keep the original weights immutable.
 __global__ void merge_kernel(const BF* base, const float* a, const float* b, BF* dst,
@@ -29,6 +30,7 @@ __global__ void merge_kernel(const BF* base, const float* a, const float* b, BF*
         sum = fmaf(b[i / in * rank + r], a[size_t(r) * in + i % in], sum);
     dst[i] = BF(fmaf(scale, sum, float(base[i])));
 }
+#endif
 
 template<class T>
 DeviceBuf upload(const std::vector<T>& host) {
@@ -289,6 +291,7 @@ struct Adapters {
             if (!std::isfinite(v)) throw std::runtime_error("non-finite LoRA weight: " + name);
     }
 
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     template<class Encoder>
     void install_vision(Encoder& encoder, cudaStream_t stream) {
         for (size_t i = 0; i < pending.size(); ++i) {
@@ -312,6 +315,8 @@ struct Adapters {
             }
         }
     }
+
+#endif
 
     // Keep the packed base projection. Each LoRA pair targets its original
     // output slice, so Q, K and V may have different weights or be absent.

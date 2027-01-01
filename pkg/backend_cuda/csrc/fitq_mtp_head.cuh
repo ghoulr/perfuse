@@ -5,12 +5,10 @@
 // exact block-128 dynamic INT8 activations (A8) fused into CTA shared memory,
 // with either fused block-level FP16 argmax (zero logits write) or compact FP16
 // subset logits for stochastic / penalized speculative drafting.
-//
-// Directly reuses fitq.cuh shared primitives (had128, load_half4_f32,
-// apply_signs4, dp4a_s8, store_out4, accum_k128_packed, dispatch_dense_words).
 
 #include "fitq.cuh"
 #include "gpu_compat.cuh"
+#include "ordered_float.cuh"
 
 #include <cstdint>
 
@@ -37,38 +35,16 @@ inline bool is_supported_head(const fitq::View& fm, int inputs, int outputs) {
 
 namespace detail {
 
-__device__ __forceinline__ uint16_t to_ordered_f16(fp16 x) {
-    uint16_t raw = __half_as_ushort(x);
-    if ((raw & 0x7FFFu) > 0x7c00u) {
-        raw = 0x8000u | 0x7c00u; // map NaN to -inf
-    } else if (raw == 0x8000u) {
-        raw = 0x0000u; // normalize -0.0 to +0.0
-    }
-    return (raw & 0x8000u) ? static_cast<uint16_t>(~raw) : static_cast<uint16_t>(raw | 0x8000u);
+__device__ __forceinline__ uint32_t argmax_key(float value, int offset) {
+    const uint32_t ord = to_ordered(__float2half(value));
+    return (ord << 7) | (127u - static_cast<uint32_t>(offset));
 }
 
-__device__ __forceinline__ float ordered_to_f32_f16(uint16_t ord) {
-    uint16_t raw = (ord & 0x8000u) ? static_cast<uint16_t>(ord & 0x7FFFu) : static_cast<uint16_t>(~ord);
-    return __half2float(__ushort_as_half(raw));
-}
-
-// Block-128 dynamic INT8 activation quantization into CTA shared memory (0-ULP identical to fitq.cuh).
-__device__ __forceinline__ void quantize_a8_to_smem(
-    const fp16* __restrict__ x_row,
-    const uint32_t* __restrict__ in_signs,
-    int n_blocks,
-    int wid,
-    int lane,
-    uint32_t (*s_a)[32],
-    float2* s_meta
-) {
-    for (int b = wid; b < n_blocks; b += 8) {
-        const int col = b * 128 + lane * 4;
-        float v[4];
-        fitq::proj_detail::load_half4_f32(x_row + col, v);
-        float2 meta;
-        fitq::proj_detail::quantize_block128(v, in_signs, col, lane, s_a[b][lane], meta);
-        if (lane == 0) s_meta[b] = meta;
+__device__ __forceinline__ void store_argmax(uint32_t key, int block, size_t idx, float* values, uint32_t* ids) {
+    key = __reduce_max_sync(0xffffffffu, key);
+    if (threadIdx.x == 0) {
+        values[idx] = ordered_to_float<fp16>(static_cast<uint16_t>(key >> 7));
+        ids[idx] = static_cast<uint32_t>(block * 128) + (127u - (key & 127u));
     }
 }
 
@@ -97,8 +73,6 @@ void fitq_subset_head_kernel(
     const int n_tile = block_col128 * 8 + wid;
     const int n_blocks = m.inputs >> 7;
     const int words = FixedW > 0 ? FixedW : m.words;
-    const bool is_plain8 = (FixedW == 64) || (FixedW == 0 && words == 64);
-    const bool needs_xor = (FixedW > 0) ? (FixedW >= 40) : (words >= 40);
 
     const int ln = lane >> 1;
     const int lk_half = lane & 1;
@@ -113,8 +87,11 @@ void fitq_subset_head_kernel(
     } s_work;
     __shared__ uint32_t s_warp_best[8];
 
-    quantize_a8_to_smem(x + static_cast<size_t>(row) * m.inputs, m.in_signs,
-                        n_blocks, wid, lane, s_a, s_meta);
+    const fp16* x_row = x + static_cast<size_t>(row) * m.inputs;
+    for (int b = wid; b < n_blocks; b += 8) {
+        const float2 meta = fitq::proj_detail::quantize_a8_warp(x_row, m.in_signs, b, lane, s_a[b]);
+        if (lane == 0) s_meta[b] = meta;
+    }
     __syncthreads();
 
     const uint32_t* streams = static_cast<const uint32_t*>(m.data);
@@ -124,19 +101,12 @@ void fitq_subset_head_kernel(
     #pragma unroll 1
     for (int b = 0; b < n_blocks; ++b) {
         int32_t acc[1] = {0};
-        if (is_plain8) {
+        if (words == 64) {
             const uint8_t* plain_w = static_cast<const uint8_t*>(m.data) + static_cast<size_t>(out_n) * m.inputs;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint2 w2 = *reinterpret_cast<const uint2*>(plain_w + (b * 8 + j) * 16 + lk_half * 8);
-                const int a_off = j * 4 + lk_half * 2;
-                acc[0] = fitq::proj_detail::dp4a_s8(w2.x ^ 0x80808080u, s_a[b][a_off], acc[0]);
-                acc[0] = fitq::proj_detail::dp4a_s8(w2.y ^ 0x80808080u, s_a[b][a_off + 1], acc[0]);
-            }
+            fitq::proj_detail::accum_k128_plain8(plain_w + b * 128, lk_half, &s_a[b], acc);
         } else if constexpr (FixedW != 64) {
-            fitq::proj_detail::accum_k128_packed<false, 1, FixedW>(
-                streams, n_tiles, n_tile, b, words, lane, base_i, lk_half,
-                s_work.tile[wid], reinterpret_cast<const uint32_t (&)[1][32]>(s_a[b]), acc);
+            fitq::proj_detail::accum_k128_packed<1, FixedW>(
+                streams, n_tiles, n_tile, b, words, lane, base_i, lk_half, s_work.tile[wid], &s_a[b], acc);
         }
         const int32_t blk_dot = acc[0] + __shfl_xor_sync(0xffffffffu, acc[0], 1);
         const float2 bm = s_meta[b];
@@ -144,9 +114,10 @@ void fitq_subset_head_kernel(
         bias += bm.y;
     }
 
-    const float c_eff = needs_xor ? (fitq::centre(words) - 128.0f) : fitq::centre(words);
+    const float c_eff = words >= 40 ? (fitq::centre(words) - 128.0f) : fitq::centre(words);
     const float val = (m.scales[out_n] * m.unit) * fmaf(-c_eff, bias, dot);
-    const size_t block_out_base = (static_cast<size_t>(row) * active_blocks + blockIdx.x) * 128;
+    const size_t out_idx = static_cast<size_t>(row) * active_blocks + blockIdx.x;
+    const size_t block_out_base = out_idx * 128;
 
     if (m.rot_out == 1) {
         if constexpr (WriteLogits) {
@@ -154,22 +125,12 @@ void fitq_subset_head_kernel(
                 out_logits[block_out_base + wid * 16 + ln] = __float2half(val);
             }
         } else {
-            uint32_t key = 0u;
-            if (lk_half == 0) {
-                const uint32_t ord = to_ordered_f16(__float2half(val));
-                key = (ord << 7) | (127u - static_cast<uint32_t>(wid * 16 + ln));
-            }
+            uint32_t key = lk_half == 0 ? argmax_key(val, wid * 16 + ln) : 0u;
             key = __reduce_max_sync(0xffffffffu, key);
             if (lane == 0) s_warp_best[wid] = key;
             __syncthreads();
             if (wid == 0) {
-                uint32_t bkey = (lane < 8) ? s_warp_best[lane] : 0u;
-                bkey = __reduce_max_sync(0xffffffffu, bkey);
-                if (lane == 0) {
-                    const size_t out_idx = static_cast<size_t>(row) * active_blocks + blockIdx.x;
-                    blk_max_val[out_idx] = ordered_to_f32_f16(static_cast<uint16_t>(bkey >> 7));
-                    blk_max_idx[out_idx] = static_cast<uint32_t>(block_col128 * 128) + (127u - (bkey & 127u));
-                }
+                store_argmax(lane < 8 ? s_warp_best[lane] : 0u, block_col128, out_idx, blk_max_val, blk_max_idx);
             }
         }
         return;
@@ -195,16 +156,9 @@ void fitq_subset_head_kernel(
             uint32_t best = 0u;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t key = (static_cast<uint32_t>(to_ordered_f16(__float2half(v[j]))) << 7)
-                                   | (127u - static_cast<uint32_t>(lane * 4 + j));
-                best = max(best, key);
+                best = max(best, argmax_key(v[j], lane * 4 + j));
             }
-            best = __reduce_max_sync(0xffffffffu, best);
-            if (lane == 0) {
-                const size_t out_idx = static_cast<size_t>(row) * active_blocks + blockIdx.x;
-                blk_max_val[out_idx] = ordered_to_f32_f16(static_cast<uint16_t>(best >> 7));
-                blk_max_idx[out_idx] = static_cast<uint32_t>(block_col128 * 128) + (127u - (best & 127u));
-            }
+            store_argmax(best, block_col128, out_idx, blk_max_val, blk_max_idx);
         }
     }
 }
@@ -223,6 +177,9 @@ inline void launch_subset_head_argmax(
     int num_rows,
     bool single_seq_slot
 ) {
+    if (!fitq::proj_detail::aligned4(hidden)) {
+        throw std::runtime_error("FITQ subset head input must be aligned to four elements");
+    }
     fitq::proj_detail::dispatch_dense_words(m.words, [&](auto w_tag) {
         detail::fitq_subset_head_kernel<decltype(w_tag)::value, false>
             <<<dim3(active_blocks, num_rows), 256, 0, stream>>>(
@@ -242,6 +199,9 @@ inline void launch_subset_head_logits(
     int num_rows,
     bool single_seq_slot
 ) {
+    if (!fitq::proj_detail::aligned4(hidden) || (m.rot_out == 128 && !fitq::proj_detail::aligned4(out_logits))) {
+        throw std::runtime_error("FITQ subset head input and rotated output must be aligned to four elements");
+    }
     fitq::proj_detail::dispatch_dense_words(m.words, [&](auto w_tag) {
         detail::fitq_subset_head_kernel<decltype(w_tag)::value, true>
             <<<dim3(active_blocks, num_rows), 256, 0, stream>>>(

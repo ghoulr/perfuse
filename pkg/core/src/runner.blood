@@ -489,7 +489,6 @@ pub fn LoadedModel.from_meta(
     meta.model_dir = model_dir.clone()
     meta.kv_cache_dtype = kv_cache_dtype
     meta.gpu_kv_blocks = gpu_kv_blocks
-    meta.validate_kv_cache_dtype()?
     let _ = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
     let model = ModelRunner.load_model(move meta, LoadRequest {
         num_kv_blocks, block_size, draft_model: draft_model.clone(), offload, enable_vision,

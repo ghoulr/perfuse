@@ -198,7 +198,6 @@ inline void launch_moe_buckets(cudaStream_t stream, const MoeGroupedScratch& sc,
 // Fused grouped Gate + Up EXL3 projection + SiLU*mul + Down input Hadamard transform.
 // Each 4-warp CTA computes up to 32 rows of one expert across 128 output columns (one had128 block),
 // writing the Hadamard-transformed FP16 input for down_proj directly into x_rot_down[sorted_pos, I].
-template<int RateG, int BookG, int RateU, int BookU>
 __launch_bounds__(128, 4)
 __global__ void moe_grouped_gate_up_kernel(
     const fp16* __restrict__ x,                   // [T, H]
@@ -252,7 +251,7 @@ __global__ void moe_grouped_gate_up_kernel(
     } smem;
 
     if (threadIdx.x < 32) {
-        if (threadIdx.x < row_count) {
+        if (static_cast<int>(threadIdx.x) < row_count) {
             int local_m = sorted_m[row_start + threadIdx.x];
             s_tok[threadIdx.x] = t_offset + local_m / K;
         } else {
@@ -265,10 +264,10 @@ __global__ void moe_grouped_gate_up_kernel(
     const uint32_t* tr_u = trs_u[e];
     const fp16* suh_g = suhs_g[e];
     const fp16* suh_u = suhs_u[e];
-    const int rate_g = RateG > 0 ? RateG : rates_g[e];
-    const int book_g = BookG >= 0 ? BookG : books_g[e];
-    const int rate_u = RateU > 0 ? RateU : rates_u[e];
-    const int book_u = BookU >= 0 ? BookU : books_u[e];
+    const int rate_g = rates_g[e];
+    const int book_g = books_g[e];
+    const int rate_u = rates_u[e];
+    const int book_u = books_u[e];
     const int step_g = 4 * rate_g;
     const int step_u = 4 * rate_u;
     const int cols = I / 16;
@@ -341,7 +340,7 @@ __global__ void moe_grouped_gate_up_kernel(
             for (int n = 0; n < 2; ++n) {
                 const uint32_t* tile = tr_g + (static_cast<size_t>(k_tile) * cols + n_tile_base + n) * step_g;
                 uint32_t b[4];
-                exl3::fragment<RateG, BookG>(tile, lane, rate_g, book_g, b);
+                exl3::fragment<0, -1>(tile, lane, rate_g, book_g, b);
                 mma_m16n8k16<fp16>(sum_g[0][n][0], fg0, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum_g[0][n][1], fg0, b[2], b[3]);
                 if (has_m1) {
@@ -359,7 +358,7 @@ __global__ void moe_grouped_gate_up_kernel(
             for (int n = 0; n < 2; ++n) {
                 const uint32_t* tile = tr_u + (static_cast<size_t>(k_tile) * cols + n_tile_base + n) * step_u;
                 uint32_t b[4];
-                exl3::fragment<RateU, BookU>(tile, lane, rate_u, book_u, b);
+                exl3::fragment<0, -1>(tile, lane, rate_u, book_u, b);
                 mma_m16n8k16<fp16>(sum_u[0][n][0], fu0, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum_u[0][n][1], fu0, b[2], b[3]);
                 if (has_m1) {
@@ -461,7 +460,6 @@ __device__ __forceinline__ void moe_down_epilogue_had128(
 }
 
 // Grouped Down EXL3 projection + output Hadamard + scatter by original route for ordered reduction.
-template<int Rate, int Book>
 __global__ void moe_grouped_down_kernel(
     const fp16* __restrict__ x_rot_down,          // [cm, I]
     const int32_t* __restrict__ sorted_m,         // [cm]
@@ -500,8 +498,8 @@ __global__ void moe_grouped_down_kernel(
     } smem;
 
     const uint32_t* tr_d = trs_d[e];
-    const int rate_d = Rate > 0 ? Rate : rates_d[e];
-    const int book_d = Book >= 0 ? Book : books_d[e];
+    const int rate_d = rates_d[e];
+    const int book_d = books_d[e];
     const int step_d = 4 * rate_d;
     const int cols = H / 16;
     const int n_tile_base = n_block * 8 + wid * 2;
@@ -554,7 +552,7 @@ __global__ void moe_grouped_down_kernel(
             for (int n = 0; n < 2; ++n) {
                 const uint32_t* tile = tr_d + (static_cast<size_t>(k_tile) * cols + n_tile_base + n) * step_d;
                 uint32_t b[4];
-                exl3::fragment<Rate, Book>(tile, lane, rate_d, book_d, b);
+                exl3::fragment<0, -1>(tile, lane, rate_d, book_d, b);
                 mma_m16n8k16<fp16>(sum[0][n][0], f0, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[0][n][1], f0, b[2], b[3]);
                 if (has_m1) {
@@ -623,16 +621,6 @@ __device__ __forceinline__ void moe_grouped_ldmatrix_x4(uint32_t (&a)[4], const 
     ldmatrix_x4(a[0], a[1], a[2], a[3], smem_ptr);
 }
 
-template<int Rate>
-__device__ __forceinline__ int moe_grouped_word(int lane) {
-    return exl3::mul1_sub4_word<Rate>(lane);
-}
-
-template<int Rate>
-__device__ __forceinline__ void moe_grouped_decode_mul1(uint32_t word, int lane, uint32_t (&b)[4]) {
-    exl3::decode_mul1_sub4_warp<Rate>(word, lane, b);
-}
-
 #if defined(__HIP_PLATFORM_AMD__)
 // Coalesced 25-lane word index for Rate2 == 6 LDS staging:
 // lane 0 loads cyclic wrap word 23, lanes 1..24 load words 0..23; lanes 25..31 are masked off.
@@ -641,7 +629,7 @@ __device__ __forceinline__ int moe_grouped_word_amd(int lane) {
     if constexpr (Rate == 6) {
         return (lane == 0) ? 23 : (lane - 1);
     } else {
-        return moe_grouped_word<Rate>(lane);
+        return exl3::mul1_sub4_word<Rate>(lane);
     }
 }
 
@@ -851,7 +839,7 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
         const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + moe_grouped_word_amd<Rate>(lane);
 #else
-        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
+        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + exl3::mul1_sub4_word<Rate>(lane);
 #endif
 
         auto load_w = [&] __attribute__((always_inline)) (const uint32_t* p) -> uint32_t {
@@ -939,7 +927,7 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b[4];
-                    moe_grouped_decode_mul1<Rate>(w[n], lane, b);
+                    exl3::decode_mul1_sub4_warp<Rate>(w[n], lane, b);
                     if (has_next) w[n] = load_w(tile_ptr + n * step);
                     const amd_wmma::F16x16 b_frag = amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
                     sum_w[0][n] = amd_wmma::mma_exact(f0, b_frag, sum_w[0][n]);
@@ -958,7 +946,7 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 uint32_t b[4];
-                moe_grouped_decode_mul1<Rate>(w[n], lane, b);
+                exl3::decode_mul1_sub4_warp<Rate>(w[n], lane, b);
                 if (has_next) w[n] = load_w(tile_ptr + n * step);
                 mma_m16n8k16<fp16>(sum[0][n][0], f0, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[0][n][1], f0, b[2], b[3]);
@@ -1278,7 +1266,7 @@ __global__ void moe_grouped_gate_up_mul1_amd_wide_kernel(
                     #pragma unroll
                     for (int n = 0; n < NT; ++n) {
                         uint32_t b[4];
-                        moe_grouped_decode_mul1<Rate>(w[n], lane, b);
+                        exl3::decode_mul1_sub4_warp<Rate>(w[n], lane, b);
                         if (has_next) w[n] = tile_ptr[n * step];
                         const amd_wmma::F16x16 b_frag = amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
                         sum_w[0][n] = amd_wmma::mma_exact(f0, b_frag, sum_w[0][n]);
@@ -1475,7 +1463,7 @@ __global__ void moe_grouped_down_mul1_kernel(
             w1 = load_w(tile_ptr + step);
         }
 #else
-        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
+        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + exl3::mul1_sub4_word<Rate>(lane);
         uint32_t w0 = load_w(tile_ptr);
         uint32_t w1 = load_w(tile_ptr + step);
 #endif
@@ -1529,7 +1517,7 @@ __global__ void moe_grouped_down_mul1_kernel(
                     }
                 } else {
                     uint32_t b0[4], b1[4];
-                    moe_grouped_decode_mul1<Rate>(w0, lane, b0);
+                    exl3::decode_mul1_sub4_warp<Rate>(w0, lane, b0);
                     if (has_next) w0 = load_w(tile_ptr);
                     const amd_wmma::F16x16 bf0 = amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
                     sum_w[0][0] = amd_wmma::mma_exact(f0, bf0, sum_w[0][0]);
@@ -1537,7 +1525,7 @@ __global__ void moe_grouped_down_mul1_kernel(
                         sum_w[1][0] = amd_wmma::mma_exact(f1, bf0, sum_w[1][0]);
                     }
 
-                    moe_grouped_decode_mul1<Rate>(w1, lane, b1);
+                    exl3::decode_mul1_sub4_warp<Rate>(w1, lane, b1);
                     if (has_next) w1 = load_w(tile_ptr + step);
                     const amd_wmma::F16x16 bf1 = amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
                     sum_w[0][1] = amd_wmma::mma_exact(f0, bf1, sum_w[0][1]);
@@ -1553,7 +1541,7 @@ __global__ void moe_grouped_down_mul1_kernel(
                 }
 
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<Rate>(w0, lane, b0);
+                exl3::decode_mul1_sub4_warp<Rate>(w0, lane, b0);
                 if (has_next) w0 = load_w(tile_ptr);
                 mma_m16n8k16<fp16>(sum[0][0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(sum[0][0][1], f0, b0[2], b0[3]);
@@ -1562,7 +1550,7 @@ __global__ void moe_grouped_down_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[1][0][1], f1, b0[2], b0[3]);
                 }
 
-                moe_grouped_decode_mul1<Rate>(w1, lane, b1);
+                exl3::decode_mul1_sub4_warp<Rate>(w1, lane, b1);
                 if (has_next) w1 = load_w(tile_ptr + step);
                 mma_m16n8k16<fp16>(sum[0][1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sum[0][1][1], f0, b1[2], b1[3]);
@@ -1795,7 +1783,7 @@ inline void launch_moe_grouped_gate_up(
     }
 
     dim3 grid(I / 128, max_tiles);
-    moe_grouped_gate_up_kernel<0, -1, 0, -1><<<grid, 128, 0, stream>>>(
+    moe_grouped_gate_up_kernel<<<grid, 128, 0, stream>>>(
         x, sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
         sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
         gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(),
@@ -1833,7 +1821,7 @@ inline void launch_moe_grouped_down_slice(
         check_cuda(cudaGetLastError(), "moe_grouped_down_mul1_kernel");
         return;
     }
-    moe_grouped_down_kernel<0, -1><<<grid, 128, 0, stream>>>(
+    moe_grouped_down_kernel<<<grid, 128, 0, stream>>>(
         x_rot_down, sc.sorted_m.as<int32_t>(),
         sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
         sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),

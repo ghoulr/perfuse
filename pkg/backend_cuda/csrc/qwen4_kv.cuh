@@ -35,6 +35,16 @@ struct alignas(32) Partial256 {
     float values[HEAD_DIM];
     float maximum;
     float sum;
+
+    __device__ __forceinline__ void store(int lane, const float (&acc)[8], float m, float s) {
+        float4* dst = reinterpret_cast<float4*>(values + lane * 8);
+        dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+        if (lane == 0) {
+            maximum = m;
+            sum = s;
+        }
+    }
 };
 
 inline size_t kv_layer_bytes(
@@ -154,21 +164,61 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-__device__ __forceinline__ void cp_async_cg(void* smem_ptr, const void* gmem_ptr) {
-    qwen4::cp_async_cg_16(smem_ptr, gmem_ptr);
-}
+// A partition visits selected blocks first, then a contiguous range. Dense
+// attention has only the contiguous range; the last sparse part owns the tail.
+struct KvRange {
+    int tokens;
+    int contiguous_start;
+    int selected_tokens;
+    const int32_t* blocks;
 
-__device__ __forceinline__ void cp_async_commit() {
-    qwen4::cp_async_commit();
-}
+    __device__ __forceinline__ int position(int i, int cr) const {
+        if (!blocks || i >= selected_tokens) return contiguous_start + (i - selected_tokens);
+        const int b = cr == 4 ? i >> 2 : i / cr;
+        const int off = cr == 4 ? i & 3 : i % cr;
+        return blocks[b] * cr + off;
+    }
+};
 
-__device__ __forceinline__ int dense_chunk_size(int attend_len, int partitions) {
-    int raw = (attend_len + partitions - 1) / partitions;
-    return max(8, (raw + 7) & ~7);
-}
+struct SplitKPlan {
+    int seq;
+    int length;
+    int selected; // Negative for dense attention.
+    int chunk;
+    int count;
 
-__device__ __forceinline__ int sparse_block_chunk(int n_sel, int partitions) {
-    return max(2, (n_sel + partitions - 1) / partitions);
+    __device__ __forceinline__ KvRange range(
+        int part, int t, int cr, int block_topk, const int32_t* sel_blocks
+    ) const {
+        const int start = part * chunk;
+        if (selected < 0) return {min(chunk, length - start), start, 0, nullptr};
+        const int tokens = min(chunk, selected - start) * cr;
+        const int tail = (length / cr) * cr;
+        const int tail_len = part == count - 1 ? length - tail : 0;
+        const auto* blocks = tokens ? sel_blocks + static_cast<size_t>(t) * block_topk + start : nullptr;
+        return {tokens + tail_len, tail, tokens, blocks};
+    }
+};
+
+template<bool Sparse>
+__device__ __forceinline__ SplitKPlan split_k_plan(
+    int t, int num_seqs, int partitions, const uint32_t* query_starts,
+    const uint32_t* context_lens, const int32_t* sel_counts
+) {
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    const int length = static_cast<int>(context_lens[s]) - (static_cast<int>(query_starts[s + 1]) - 1 - t);
+    if (length <= 0) return {s, 0, -1, 0, 0};
+    if constexpr (Sparse) {
+        const int selected = sel_counts[t];
+        if (selected >= 0) {
+            const int chunk = max(2, (selected + partitions - 1) / partitions);
+            return {s, length, selected, chunk, max(1, (selected + chunk - 1) / chunk)};
+        }
+    }
+    const int raw = (length + partitions - 1) / partitions;
+    const int chunk = max(8, (raw + 7) & ~7);
+    return {s, length, -1, chunk, (length + chunk - 1) / chunk};
 }
 
 // Normalized 32-point Walsh-Hadamard transform R = H_32 / sqrt(32) across the 32 lanes of a warp.
@@ -462,12 +512,8 @@ __global__ void qsa_pool_update_kernel(
     }
 }
 
-using sparse_index::QSA_CHUNK_TOKENS_DEFAULT;
-using sparse_index::QSA_CHUNK_TOKENS_TIERED_LONG;
 using sparse_index::qsa_chunk_tokens;
 using sparse_index::qsa_score_pools_d128_h4_kernel;
-using sparse_index::qsa_score_pools_d128_h4_mma_kernel;
-using sparse_index::qsa_select_blocks_kernel;
 using sparse_index::qsa_select_topk_kernel;
 using sparse_index::select_topk;
 
@@ -654,52 +700,13 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
     const int lane = tid & 31;
     const int group_idx = lane >> 2;
 
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    const int q_end = static_cast<int>(query_starts[s + 1]);
-    const int ctx_len = static_cast<int>(context_lens[s]);
-    const int attend_len = ctx_len - (q_end - 1 - t);
+    const auto plan = split_k_plan<Sparse>(t, num_seqs, partitions, query_starts, context_lens, sel_counts);
+    if (part >= max(1, plan.count)) return;
+    const auto range = plan.range(part, t, cr, block_topk, sel_blocks);
 
     const int head = grp * 8 + wid;
     const int gqa_ratio = num_heads / num_kv_heads;
     const int kv_head = (grp * 8) / gqa_ratio;
-
-    bool use_sparse = false;
-    int start = 0;
-    int b_start = 0;
-    int tok_count = 0;
-    int tail_start = 0;
-    int total_part_toks = 0;
-
-    if (attend_len <= 0) {
-        if (part > 0) return;
-    } else if constexpr (Sparse) {
-        int n_sel = sel_counts[t];
-        if (n_sel < 0) {
-            int chunk = dense_chunk_size(attend_len, partitions);
-            int active_parts = (attend_len + chunk - 1) / chunk;
-            if (part >= active_parts) return;
-            start = part * chunk;
-            total_part_toks = min(chunk, attend_len - start);
-        } else {
-            use_sparse = true;
-            int blk_chunk = sparse_block_chunk(n_sel, partitions);
-            int active_parts = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
-            if (part >= active_parts) return;
-            b_start = part * blk_chunk;
-            int b_end = min(b_start + blk_chunk, n_sel);
-            tok_count = (b_end > b_start) ? ((b_end - b_start) * cr) : 0;
-            tail_start = (attend_len / cr) * cr;
-            int tail_len = (part == active_parts - 1) ? (attend_len - tail_start) : 0;
-            total_part_toks = tok_count + tail_len;
-        }
-    } else {
-        int chunk = dense_chunk_size(attend_len, partitions);
-        int active_parts = (attend_len + chunk - 1) / chunk;
-        if (part >= active_parts) return;
-        start = part * chunk;
-        total_part_toks = min(chunk, attend_len - start);
-    }
 
     float q_reg[8];
     const float q_bias_lane = load_rotated_q_d256_int4(
@@ -709,71 +716,45 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
     float m_max = -INFINITY;
     float l_sum = 0.0f;
 
-    const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-    const int32_t* sb = use_sparse ? (sel_blocks + static_cast<size_t>(t) * block_topk) : nullptr;
+    const int32_t* seq_blocks = block_tables + static_cast<size_t>(plan.seq) * max_blocks_per_seq;
 
     __shared__ QuantTileD256 smem_k[2][8];
     __shared__ QuantTileD256 smem_v[2][8];
 
     auto load_tile = [&](int tile_idx, int buf) {
         int local_i = tile_idx * 8 + wid;
-        if (local_i < total_part_toks) {
-            int kv_pos;
-            if (use_sparse) {
-                if (local_i < tok_count) {
-                    int b = (cr == 4) ? (b_start + (local_i >> 2)) : (b_start + local_i / cr);
-                    int off = (cr == 4) ? (local_i & 3) : (local_i % cr);
-                    kv_pos = sb[b] * cr + off;
-                } else {
-                    kv_pos = tail_start + (local_i - tok_count);
-                }
-            } else {
-                kv_pos = start + local_i;
-            }
-            if constexpr (!Tiered) {
-                int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
-                int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
-                size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
+        if (local_i < range.tokens) {
+            const int kv_pos = range.position(local_i, cr);
+            int virt_sub, in_sub, eff_st;
+            resolve_tiered_subslot<Tiered ? SubPerBlock : 1>(
+                seq_blocks, kv_pos, block_size, slot_tokens, virt_sub, in_sub, eff_st);
+            const int32_t gpu_slot = Tiered ? virt_to_gpu[virt_sub] : virt_sub;
+            if (!Tiered || gpu_slot >= 0) {
+                const size_t kv_tile = tiered_tile_index(gpu_slot, kv_head, in_sub, num_kv_heads, eff_st);
                 if (lane < 9) {
-                    cp_async_cg(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
-                                reinterpret_cast<const uint4*>(k_cache + kv_tile) + lane);
+                    qwen4::cp_async_cg_16(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
+                                          reinterpret_cast<const uint4*>(k_cache + kv_tile) + lane);
                 } else if (lane >= 16 && lane < 25) {
                     int v_lane = lane - 16;
-                    cp_async_cg(reinterpret_cast<uint4*>(&smem_v[buf][wid]) + v_lane,
-                                reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
+                    qwen4::cp_async_cg_16(reinterpret_cast<uint4*>(&smem_v[buf][wid]) + v_lane,
+                                          reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
                 }
             } else {
-                int virt_sub, in_sub, eff_st;
-                resolve_tiered_subslot<SubPerBlock>(
-                    seq_blocks, kv_pos, block_size, slot_tokens, virt_sub, in_sub, eff_st);
-                const int32_t gpu_slot = virt_to_gpu[virt_sub];
-                if (gpu_slot >= 0) {
-                    size_t kv_tile = tiered_tile_index(gpu_slot, kv_head, in_sub, num_kv_heads, eff_st);
-                    if (lane < 9) {
-                        cp_async_cg(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
-                                    reinterpret_cast<const uint4*>(k_cache + kv_tile) + lane);
-                    } else if (lane >= 16 && lane < 25) {
-                        int v_lane = lane - 16;
-                        cp_async_cg(reinterpret_cast<uint4*>(&smem_v[buf][wid]) + v_lane,
-                                    reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
-                    }
-                } else {
-                    size_t kv_tile = tiered_tile_index(virt_sub, kv_head, in_sub, num_kv_heads, eff_st);
-                    if (lane < 9) {
-                        reinterpret_cast<uint4*>(&smem_k[buf][wid])[lane] =
-                            reinterpret_cast<const uint4*>(host_k_cache + kv_tile)[lane];
-                    } else if (lane >= 16 && lane < 25) {
-                        int v_lane = lane - 16;
-                        reinterpret_cast<uint4*>(&smem_v[buf][wid])[v_lane] =
-                            reinterpret_cast<const uint4*>(host_v_cache + kv_tile)[v_lane];
-                    }
+                const size_t kv_tile = tiered_tile_index(virt_sub, kv_head, in_sub, num_kv_heads, eff_st);
+                if (lane < 9) {
+                    reinterpret_cast<uint4*>(&smem_k[buf][wid])[lane] =
+                        reinterpret_cast<const uint4*>(host_k_cache + kv_tile)[lane];
+                } else if (lane >= 16 && lane < 25) {
+                    int v_lane = lane - 16;
+                    reinterpret_cast<uint4*>(&smem_v[buf][wid])[v_lane] =
+                        reinterpret_cast<const uint4*>(host_v_cache + kv_tile)[v_lane];
                 }
             }
         }
-        cp_async_commit();
+        qwen4::cp_async_commit();
     };
 
-    const int num_tiles = (total_part_toks + 7) >> 3;
+    const int num_tiles = (range.tokens + 7) >> 3;
     if (num_tiles > 0) {
         load_tile(0, 0);
     }
@@ -788,7 +769,7 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
         }
         __syncthreads();
 
-        int valid = min(8, total_part_toks - tile * 8);
+        int valid = min(8, range.tokens - tile * 8);
         auto attend_smem = [&](int i) {
             uint32_t k_word = smem_k[cur][i].packed[lane];
             float k_step = __half2float(smem_k[cur][i].scales[group_idx]) * 0.125f;
@@ -828,13 +809,7 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
 
     if constexpr (Split) {
         Partial256& dst = partials[(static_cast<size_t>(t) * num_heads + head) * partitions + part];
-        float4* dst4 = reinterpret_cast<float4*>(dst.values + lane * 8);
-        dst4[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-        dst4[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
-        if (lane == 0) {
-            dst.maximum = m_max;
-            dst.sum = l_sum;
-        }
+        dst.store(lane, acc, m_max, l_sum);
         return;
     }
 
@@ -1020,27 +995,7 @@ __global__ void merge_d256_kernel(
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
 
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    const int q_end = static_cast<int>(query_starts[s + 1]);
-    const int attend_len = static_cast<int>(context_lens[s]) - (q_end - 1 - t);
-
-    int count = 0;
-    if (attend_len > 0) {
-        if constexpr (Sparse) {
-            int n_sel = sel_counts[t];
-            if (n_sel < 0) {
-                int chunk = dense_chunk_size(attend_len, partitions);
-                count = (attend_len + chunk - 1) / chunk;
-            } else {
-                int blk_chunk = sparse_block_chunk(n_sel, partitions);
-                count = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
-            }
-        } else {
-            int chunk = dense_chunk_size(attend_len, partitions);
-            count = (attend_len + chunk - 1) / chunk;
-        }
-    }
+    const int count = split_k_plan<Sparse>(t, num_seqs, partitions, query_starts, context_lens, sel_counts).count;
 
     const size_t row_idx = static_cast<size_t>(t) * gridDim.x + head;
     if (count <= 0) {
@@ -1058,11 +1013,7 @@ __global__ void merge_d256_kernel(
         float s0 = (tid < count) ? blocks[tid].sum : 0.0f;
         float s1 = (tid + 32 < count) ? blocks[tid + 32].sum : 0.0f;
 
-        float maximum = fmaxf(m0, m1);
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
-        }
+        const float maximum = warp_max(fmaxf(m0, m1));
 
         float w0 = (tid < count && s0 > 0.0f) ? expf(m0 - maximum) : 0.0f;
         float w1 = (tid + 32 < count && s1 > 0.0f) ? expf(m1 - maximum) : 0.0f;

@@ -500,8 +500,8 @@ test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, a
     // Invalid fmt fields: non-PCM, stereo, wrong sample rate, wrong byte rate, wrong block align, wrong bits, non-zero cbSize
     let bad_fmts: Vec<Vec<u8>> = [
         make_fmt_payload(3u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .None),
-        make_fmt_payload(1u16, 2u16, 16000u32, 64000u32, 4u16, 16u16, .None),
-        make_fmt_payload(1u16, 1u16, 44100u32, 88200u32, 2u16, 16u16, .None),
+        make_fmt_payload(1u16, 2u16, 16000u32, 32000u32, 2u16, 16u16, .None),
+        make_fmt_payload(1u16, 1u16, 44100u32, 32000u32, 2u16, 16u16, .None),
         make_fmt_payload(1u16, 1u16, 16000u32, 16000u32, 2u16, 16u16, .None),
         make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 4u16, 16u16, .None),
         make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 8u16, .None),

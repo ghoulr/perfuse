@@ -44,7 +44,7 @@ struct Engine {
         if (!live) file.open(dir + "/zipformer.fp32", std::ios::binary | std::ios::ate);
         size_t bytes = live ? 166499904 : 612347200;
         char magic[8];
-        if (file.tellg() != bytes + sizeof(magic) || !file.seekg(0).read(magic, sizeof(magic)) ||
+        if (file.tellg() != static_cast<std::streamoff>(bytes + sizeof(magic)) || !file.seekg(0).read(magic, sizeof(magic)) ||
             std::memcmp(magic, live ? "XASR160Q" : "XASR1921", 8))
             throw std::runtime_error("invalid packed CUDA X-ASR weights in " + dir);
         std::ifstream vocab(dir + "/tokens.txt");
@@ -141,7 +141,7 @@ struct Engine {
         active = true;
         auto stream = encoder.stream;
         if (slot != current) {
-            if (current != final_slot && sessions[current].chunks) transfer(sessions[current], true);
+            if (sessions[current].chunks) transfer(sessions[current], true);
             if (!first) transfer(state, false);
             current = slot;
         }

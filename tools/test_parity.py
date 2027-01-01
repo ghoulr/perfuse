@@ -23,7 +23,14 @@ class MixedModel(Model):
         health = {"status": "ok"}
         if self.server.fault != "off":
             n = self.server.rounds
-            health["mtp_stats"] = {"rounds": n, "drafted_tokens": n * 2, "accepted_tokens": n}
+            width = 64 if self.server.fault == "chain" else 2
+            stats = {"rounds": n, "drafted_tokens": n * width, "accepted_tokens": n, "max_drafts_seen": width}
+            if self.server.fault == "overdraft":
+                stats["drafted_tokens"] += len(self.server.requests)
+            if self.server.fault == "no_rounds":
+                stats["rounds"] -= len(self.server.requests)
+                del stats["max_drafts_seen"]
+            health["mtp_stats"] = stats
         self.send(health)
 
     def do_POST(self):
@@ -109,6 +116,7 @@ class Parity(Loopback):
                      for r in requests if r["model"] == model and r.get("response_format", {}).get("type") == "json_schema"}
             self.assertEqual(paths, {(s, p, p) for s in (True, False) for p in (True, False)})
         self.assertTrue(any(r["temperature"] > 0 for r in requests))
+        self.run_model("chain", aliases=())
         self.run_model("off", cache="off", speculation="off", aliases=())
 
     def test_faults(self):
@@ -116,7 +124,8 @@ class Parity(Loopback):
                                 ("drift", "token_ids[1]"), ("stall", "No speculative"),
                                 ("echo", "Wrong SSE model"), ("partial", "SSE [DONE]"),
                                 ("usage", "token count"), ("fragment", "Expecting value"),
-                                ("error", "Invalid error response")):
+                                ("overdraft", "Inconsistent speculation counters"),
+                                ("no_rounds", "Inconsistent speculation counters"), ("error", "Invalid error response")):
             with self.subTest(fault=fault):
                 report = self.run_model(fault, code=1)
                 rows = [r for r in report["results"] if expected in json.dumps(r)]

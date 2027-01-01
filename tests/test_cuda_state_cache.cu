@@ -35,13 +35,13 @@ Build & run:
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using perfuse_test::check_cuda;
-using perfuse_test::last_api_error;
+using perfuse_test::DevBuf;
 using perfuse_test::require;
 using perfuse_test::require_api;
 
@@ -51,23 +51,18 @@ __global__ void busy_wait_cycles_kernel(uint64_t cycles, uint64_t* sink) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *sink = clock64();
 }
 
-struct DevMem {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-    DevMem() = default;
-    ~DevMem() { reset(); }
-    DevMem(const DevMem&) = delete;
-    DevMem& operator=(const DevMem&) = delete;
-    DevMem(DevMem&& o) noexcept : ptr(o.ptr), bytes(o.bytes) { o.ptr = nullptr; o.bytes = 0; }
-    void reset() { if (ptr) { cudaFree(ptr); ptr = nullptr; bytes = 0; } }
-    void alloc(size_t n) { reset(); if (n) { check_cuda(cudaMalloc(&ptr, n), "cudaMalloc"); bytes = n; } }
-};
+template<class F>
+void require_failure(const char* message, F run) {
+    try {
+        run();
+    } catch (const std::runtime_error& e) {
+        if (std::string(e.what()).find(message) == std::string::npos) throw;
+        return;
+    }
+    throw std::runtime_error(std::string("expected failure: ") + message);
+}
 
-// ============================================================================
-// Test 1: Strata Gather/Scatter Bit-Exactness (INT4 + QSA + Vision Pos + MTP)
-// ============================================================================
-
-void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp) {
+void run_strata_kv_roundtrip(bool use_int4) {
     const uint32_t num_full_layers = 2;
     const uint32_t num_kv_heads = 2;
     const uint32_t block_size = 16;
@@ -82,13 +77,12 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
     const uint32_t qsa_scale_bytes = sparse_index::SparseIndexStore::scales_page_bytes(block_size / cr);
     const uint32_t pos_page_bytes = (block_size / cr) * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
 
-    std::vector<DevMem> buffers;
+    std::vector<DevBuf> buffers;
     std::vector<std::pair<void*, uint32_t>> plane_specs;
     auto add_plane = [&](uint32_t page_bytes) {
-        DevMem m;
-        m.alloc(static_cast<size_t>(num_blocks) * page_bytes);
-        plane_specs.emplace_back(m.ptr, page_bytes);
-        buffers.push_back(std::move(m));
+        auto& buf = buffers.emplace_back();
+        buf.alloc(static_cast<size_t>(num_blocks) * page_bytes);
+        plane_specs.emplace_back(buf.ptr, page_bytes);
     };
 
     for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(kv_page_bytes); // K
@@ -97,13 +91,11 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
         add_plane(qsa_data_bytes);  // QSA pooled K int8 data
         add_plane(qsa_scale_bytes); // QSA pooled K FP16 scales
     }
-    if (with_vision_pos) add_plane(pos_page_bytes); // QSA MRoPE pos
-    if (with_mtp) {
-        add_plane(kv_page_bytes);   // MTP K
-        add_plane(kv_page_bytes);   // MTP V
-        add_plane(qsa_data_bytes);  // MTP QSA pooled K int8 data
-        add_plane(qsa_scale_bytes); // MTP QSA pooled K FP16 scales
-    }
+    add_plane(pos_page_bytes); // QSA MRoPE pos
+    add_plane(kv_page_bytes);   // MTP K
+    add_plane(kv_page_bytes);   // MTP V
+    add_plane(qsa_data_bytes);  // MTP QSA pooled K int8 data
+    add_plane(qsa_scale_bytes); // MTP QSA pooled K FP16 scales
 
     // Fill first 12 GPU blocks with deterministic pseudo-random bytes and keep host copies.
     std::mt19937_64 rng(use_int4 ? 0x4444ULL : 0x1616ULL);
@@ -184,9 +176,8 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
     uint64_t op_freed = pool.load_async(nullptr, host_slots.data(), gens.data(), dst_gpu.data(), test_pages);
     require(!pool.sync_transfer(op_freed), "freed Host L2 slot must fail metadata validation");
 
-    std::printf("[PASS] Strata KV roundtrip + corruption check (dtype=%s, vision_pos=%d, mtp=%d, planes=%zu, stride=%zu B)\n",
-                use_int4 ? "INT4" : "FP16", with_vision_pos ? 1 : 0, with_mtp ? 1 : 0,
-                plane_specs.size(), pool.host_page_stride);
+    std::printf("[PASS] Strata KV roundtrip + corruption check (dtype=%s, planes=%zu, stride=%zu B)\n",
+                use_int4 ? "INT4" : "FP16", plane_specs.size(), pool.host_page_stride);
 }
 
 // ============================================================================
@@ -235,7 +226,14 @@ void test_checkpoint_pool_roundtrip() {
     uint64_t id2 = make_entry(0x22, 256, ref2);
     require(pool.gpu_used == 2u, "2 GPU checkpoint slots used");
 
-    // Offload both to Host Pinned L2 (frees GPU L1 slots on completion).
+    // Fail the completion event after D2H submission, then retry the same entry.
+    auto& entry = pool.entries.at(id1);
+    const auto io_done = std::exchange(entry.io_done, nullptr);
+    require_failure("enqueue checkpoint offload", [&] { pool.offload_async(id1); });
+    entry.io_done = io_done;
+    require(pool.host_used == 0 && !entry.host_buf && pool.gpu_used == 2 &&
+            pool.sync_checkpoint(id1) == state_io::CKPT_STATUS_READY_GPU,
+            "offload error must roll back host ownership and preserve the GPU entry");
     require(pool.offload_async(id1), "offload ckpt1");
     require(pool.offload_async(id2), "offload ckpt2");
     require(pool.sync_checkpoint(id1) == state_io::CKPT_STATUS_READY_HOST, "ckpt1 on host");
@@ -246,6 +244,9 @@ void test_checkpoint_pool_roundtrip() {
     // when Host L2 limit (2) is full -> must return false without error or affecting ckpt3!
     uint64_t id3 = make_entry(0x33, 512, ref3);
     require(pool.gpu_used == 1u, "ckpt3 reused GPU slot");
+    pool.configure_limits(1, 2);
+    require(pool.free_gpu_buffers.empty(), "shrinking must count the live GPU checkpoint");
+    pool.configure_limits(2, 2);
     require(!pool.offload_async(id3), "offload ckpt3 should skip gracefully when host limit reached");
     require(pool.sync_checkpoint(id3) == state_io::CKPT_STATUS_READY_GPU, "ckpt3 stays intact on GPU");
 
@@ -274,7 +275,9 @@ void test_checkpoint_pool_roundtrip() {
     check_cuda(cudaMemcpy(got1.data(), pool.entries.at(id4).gpu_buf, ckpt_bytes, cudaMemcpyDeviceToHost),
                "read back replacement checkpoint");
     require(got1 == ref3, "recycled checkpoint must preserve the new payload");
+    pool.configure_limits(1, 2);
     pool.free_checkpoint(id4);
+    require(pool.free_gpu_buffers.empty(), "retiring an over-budget checkpoint must release VRAM");
     pool.free_checkpoint(id1);
     pool.free_checkpoint(id2);
     require(pool.gpu_used == 0u && pool.host_used == 0u, "all checkpoint slots released cleanly");
@@ -339,8 +342,7 @@ void test_checkpoint_cross_stream_zero_and_rollback() {
 
     // 3. save_gpu_entry rollback: populate failure must restore gpu_used, erase entry, and recycle gpu_buf.
     void* borrowed_ptr = nullptr;
-    bool threw = false;
-    try {
+    require_failure("injected populate failure", [&] {
         state_io::CheckpointEntry fail_proto;
         fail_proto.prefix_len = 32;
         (void)pool.save_gpu_entry(nb_stream, std::move(fail_proto), [&](state_io::CheckpointEntry& dst) {
@@ -349,10 +351,7 @@ void test_checkpoint_cross_stream_zero_and_rollback() {
                        "partial async copy before failure");
             throw std::runtime_error("injected populate failure");
         });
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    require(threw, "save_gpu_entry must propagate populate failure");
+    });
     require(pool.gpu_used == 0u && pool.entries.empty(), "rollback must restore gpu_used and erase entry");
     require(pool.free_gpu_buffers.size() == 1u && pool.free_gpu_buffers.back() == borrowed_ptr,
             "rollback must return borrowed gpu_buf to free pool for reuse");
@@ -396,29 +395,31 @@ void test_unaligned_cow_generation_and_overflow() {
     // Non-16B-aligned planes: block_size=12, page_bytes = 12*4 = 48 (16B), and 12*3 = 36 (NOT 16B aligned!),
     // plus 12*5 = 60 (NOT 16B aligned!). Odd block offsets are unaligned for uint4*.
     const uint32_t block_size = 12;
-    const uint32_t num_blocks = 32;
+    constexpr uint32_t depth = decltype(state_io::StrataKvPool::copy_ring)::depth;
+    constexpr uint32_t batches = 2 * depth + 1;
+    constexpr uint32_t num_blocks = 24 + 2 * batches;
     const std::vector<uint32_t> page_sizes = {48u, 36u, 60u, 100u};
 
-    std::vector<DevMem> buffers;
+    std::vector<DevBuf> buffers(page_sizes.size());
     std::vector<std::pair<void*, uint32_t>> plane_specs;
     std::vector<std::vector<uint8_t>> host_planes(page_sizes.size());
     std::mt19937_64 rng(0xC0FFEEULL);
 
     for (size_t pl = 0; pl < page_sizes.size(); ++pl) {
         const uint32_t pb = page_sizes[pl];
-        DevMem m;
-        m.alloc(static_cast<size_t>(num_blocks) * pb);
         host_planes[pl].resize(static_cast<size_t>(num_blocks) * pb, 0);
         for (size_t i = 0; i < static_cast<size_t>(16) * pb; ++i) {
             host_planes[pl][i] = static_cast<uint8_t>(rng() & 0xFFu);
         }
-        check_cuda(cudaMemcpy(m.ptr, host_planes[pl].data(), host_planes[pl].size(), cudaMemcpyHostToDevice),
-                   "upload unaligned plane");
-        plane_specs.emplace_back(m.ptr, pb);
-        buffers.push_back(std::move(m));
+        buffers[pl].upload(host_planes[pl]);
+        plane_specs.emplace_back(buffers[pl].ptr, pb);
     }
 
     state_io::StrataKvPool pool;
+    // Only upload descriptors; the synthetic 4 GiB plane is never dereferenced.
+    pool.init_geometry({{buffers[0].ptr, UINT32_MAX}, {buffers[1].ptr, 16}}, 1, block_size);
+    require(pool.planes[1].host_offset == (1ULL << 32) && pool.host_page_stride == (1ULL << 32) + 16,
+            "alignment at 4 GiB must not wrap the next host plane to offset zero");
     pool.init_geometry(plane_specs, num_blocks, block_size);
     // Verify aligned16 flags: 48 is 16B aligned; 36, 60, 100 are NOT 16B aligned.
     require(pool.planes[0].aligned16 == 1u, "48B plane should be 16B aligned");
@@ -430,13 +431,7 @@ void test_unaligned_cow_generation_and_overflow() {
     require(saved_cap == (1024u + 11u) / 12u, "block_size=12 page count");
 
     // #8: UINT64_MAX must throw cleanly WITHOUT destroying existing valid pool state!
-    bool threw = false;
-    try {
-        pool.configure_host_tokens(UINT64_MAX);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    require(threw, "UINT64_MAX host_kv_tokens must throw");
+    require_failure("uint32 page limit", [&] { pool.configure_host_tokens(UINT64_MAX); });
     require(pool.capacity_pages == saved_cap, "strong exception safety must preserve existing capacity");
 
     // #15: Gather from odd GPU blocks [1, 3, 5, 7] and scatter to even GPU blocks [16, 18, 20, 22].
@@ -447,13 +442,28 @@ void test_unaligned_cow_generation_and_overflow() {
 
     uint64_t op_off = pool.offload_async(nullptr, src_odd.data(), hslots.data(), src_odd.size(), hgens.data());
     require(pool.sync_transfer(op_off), "unaligned offload must succeed");
+    const uint32_t same_host[] = {0, 0};
+    require_failure("duplicate KV transfer destination", [&] {
+        pool.offload_async(nullptr, src_odd.data(), same_host, 2);
+    });
+    require(pool.slot_generation(0) == hgens[0] && pool.slot_valid(0),
+            "rejected offload must preserve the previous host slot");
+    const auto dep = std::exchange(pool.compute_dep, nullptr);
+    const uint32_t other_slot = 4;
+    const auto failed = pool.offload_async(nullptr, src_odd.data(), &other_slot, 1);
+    require(pool.poll_transfer(failed) == 2 && !pool.sync_transfer(failed),
+            "failed offload must issue a consumable failure ticket");
+    require_failure("failed to order KV load", [&] {
+        pool.load_async(nullptr, hslots.data(), hgens.data(), dst_even.data(), dst_even.size());
+    });
+    pool.compute_dep = dep;
+    require(pool.pending_ops.empty(), "failed KV submissions leaked a ticket");
     uint64_t op_ld = pool.load_async(nullptr, hslots.data(), hgens.data(), dst_even.data(), dst_even.size());
     require(pool.sync_transfer(op_ld), "unaligned odd->even load must pass checksum");
 
     for (size_t pl = 0; pl < page_sizes.size(); ++pl) {
         const uint32_t pb = page_sizes[pl];
-        std::vector<uint8_t> got(static_cast<size_t>(num_blocks) * pb);
-        check_cuda(cudaMemcpy(got.data(), plane_specs[pl].first, got.size(), cudaMemcpyDeviceToHost), "read unaligned");
+        const auto got = buffers[pl].download<uint8_t>(host_planes[pl].size());
         for (size_t i = 0; i < src_odd.size(); ++i) {
             require(std::memcmp(host_planes[pl].data() + static_cast<size_t>(src_odd[i]) * pb,
                                 got.data() + static_cast<size_t>(dst_even[i]) * pb, pb) == 0,
@@ -461,29 +471,31 @@ void test_unaligned_cow_generation_and_overflow() {
         }
     }
 
-    // #1 & #9: Back-to-back unsynchronized CoW GPU-to-GPU copy_blocks (exceeding ring depth!)
-    std::vector<uint32_t> cow_src = {16, 18, 20, 22};
-    std::vector<uint32_t> cow_dst1 = {24, 25, 26, 27};
-    std::vector<uint32_t> cow_dst2 = {28, 29, 30, 31};
+    // Warm all slots before delaying DMA. Every wrap writes distinct destinations,
+    // so a lost descriptor cannot be masked by a later copy to the same page.
     cudaStream_t cstream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking), "create copy stream");
-    for (int rep = 0; rep < 10; ++rep) {
-        pool.copy_blocks(cstream, cow_src.data(), cow_dst1.data(), cow_src.size());
-        pool.copy_blocks(cstream, cow_src.data(), cow_dst2.data(), cow_src.size());
+    DevBuf sink;
+    sink.alloc(sizeof(uint64_t));
+    for (uint32_t i = 0; i < depth; ++i) {
+        pool.copy_blocks(cstream, src_odd.data(), dst_even.data(), src_odd.size());
+    }
+    busy_wait_cycles_kernel<<<1, 1, 0, cstream>>>(80000000ULL, sink.as<uint64_t>());
+    check_cuda(cudaGetLastError(), "delay copy ring uploads");
+    for (uint32_t i = 0; i < batches; ++i) {
+        const uint32_t src[] = {i % 16, i % 16};
+        const uint32_t dst[] = {24 + 2 * i, 25 + 2 * i};
+        pool.copy_blocks(cstream, src, dst, 2);
     }
     check_cuda(cudaStreamSynchronize(cstream), "sync back-to-back copy_blocks");
     check_cuda(cudaStreamDestroy(cstream), "destroy copy stream");
     for (size_t pl = 0; pl < page_sizes.size(); ++pl) {
         const uint32_t pb = page_sizes[pl];
-        std::vector<uint8_t> got(static_cast<size_t>(num_blocks) * pb);
-        check_cuda(cudaMemcpy(got.data(), plane_specs[pl].first, got.size(), cudaMemcpyDeviceToHost), "read cow");
-        for (size_t i = 0; i < cow_src.size(); ++i) {
-            require(std::memcmp(host_planes[pl].data() + static_cast<size_t>(src_odd[i]) * pb,
-                                got.data() + static_cast<size_t>(cow_dst1[i]) * pb, pb) == 0,
-                    "CoW copy_blocks dst1 bit mismatch");
-            require(std::memcmp(host_planes[pl].data() + static_cast<size_t>(src_odd[i]) * pb,
-                                got.data() + static_cast<size_t>(cow_dst2[i]) * pb, pb) == 0,
-                    "CoW copy_blocks dst2 bit mismatch");
+        const auto got = buffers[pl].download<uint8_t>(host_planes[pl].size());
+        for (uint32_t dst = 24; dst < num_blocks; ++dst) {
+            const auto src = ((dst - 24) / 2) % 16;
+            require(std::memcmp(host_planes[pl].data() + src * pb, got.data() + dst * pb, pb) == 0,
+                    "CoW descriptor ring lost destination " + std::to_string(dst));
         }
     }
 
@@ -500,6 +512,14 @@ void test_unaligned_cow_generation_and_overflow() {
     require(!pool.sync_transfer(stale_op), "stale offload invalidated by free_host_slots must return false");
     require(!pool.slot_valid(h_slot), "freed host slot must NOT be resurrected by stale offload");
 
+    // Both transfers must wait for preceding writes even on the default stream.
+    auto delayed_fill = [&](uint32_t block, int value) {
+        busy_wait_cycles_kernel<<<1, 1>>>(80000000ULL, sink.as<uint64_t>());
+        check_cuda(cudaGetLastError(), "delay default stream write");
+        check_cuda(cudaMemsetAsync(buffers[0].as<uint8_t>() + block * page_sizes[0], value,
+                                   page_sizes[0], nullptr), "write page on default stream");
+    };
+    delayed_fill(g_blk, 0x3c);
     uint64_t fresh_gen = 0;
     uint64_t fresh_op = pool.offload_async(nullptr, &g_blk, &h_slot, 1, &fresh_gen);
     require(pool.sync_transfer(fresh_op), "fresh offload must succeed");
@@ -512,8 +532,12 @@ void test_unaligned_cow_generation_and_overflow() {
     pool.free_host_slots(&h_slot, &stale_gen, 1);
     require(pool.slot_valid(h_slot) && pool.slot_generation(h_slot) == fresh_gen,
             "stale free must NOT clobber newer data");
+    delayed_fill(tmp_dst, 0xa5);
     uint64_t ok_load = pool.load_async(nullptr, &h_slot, &fresh_gen, &tmp_dst, 1);
     require(pool.sync_transfer(ok_load), "load with fresh generation must still succeed");
+    const auto got = buffers[0].download<uint8_t>(host_planes[0].size());
+    require(std::all_of(got.begin() + tmp_dst * page_sizes[0], got.begin() + (tmp_dst + 1) * page_sizes[0],
+                        [](uint8_t b) { return b == 0x3c; }), "KV transfer ignored default stream writes");
 
     std::printf("[PASS] Unaligned block_size=12, back-to-back CoW copy ring, strict gen guard, and UINT64_MAX safety\n");
 }
@@ -570,19 +594,14 @@ void test_subblock_tiered_strata_and_cow() {
     std::vector<int32_t> bt = {2, 5, 9};
     std::vector<uint32_t> qs = {0u, 1u};
     std::vector<uint32_t> ctx = {3u * BLOCK_SIZE};
-    DevMem d_bt, d_qs, d_ctx;
-    d_bt.alloc(bt.size() * sizeof(int32_t));
-    d_qs.alloc(qs.size() * sizeof(uint32_t));
-    d_ctx.alloc(ctx.size() * sizeof(uint32_t));
-    check_cuda(cudaMemcpyAsync(d_bt.ptr, bt.data(), d_bt.bytes, cudaMemcpyHostToDevice, stream), "ul bt");
-    check_cuda(cudaMemcpyAsync(d_qs.ptr, qs.data(), d_qs.bytes, cudaMemcpyHostToDevice, stream), "ul qs");
-    check_cuda(cudaMemcpyAsync(d_ctx.ptr, ctx.data(), d_ctx.bytes, cudaMemcpyHostToDevice, stream), "ul ctx");
+    DevBuf d_bt, d_qs, d_ctx;
+    d_bt.upload(bt, stream);
+    d_qs.upload(qs, stream);
+    d_ctx.upload(ctx, stream);
 
     tiered_cache::launch_promote_kv(
         stream, layer.view(), scratch,
-        static_cast<const uint32_t*>(d_qs.ptr),
-        static_cast<const uint32_t*>(d_ctx.ptr),
-        static_cast<const int32_t*>(d_bt.ptr),
+        d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
         nullptr, nullptr, 1, 1, 3, NKV, BLOCK_SIZE, 4, 512, false);
     check_cuda(cudaStreamSynchronize(stream), "sync subblock promote");
 
@@ -590,6 +609,7 @@ void test_subblock_tiered_strata_and_cow() {
         int32_t g = -2;
         check_cuda(cudaMemcpy(&g, layer.virt_to_gpu + (blk * SUB_PER_BLK + sub),
                               sizeof(int32_t), cudaMemcpyDeviceToHost), "dl v2g");
+        require(g >= -1 && g < layer.num_gpu_slots, "invalid GPU sub-slot mapping");
         return g;
     };
     for (uint32_t blk : {2u, 5u, 9u}) {
@@ -615,6 +635,27 @@ void test_subblock_tiered_strata_and_cow() {
     pool.init_geometry({{layer.host_k_dev, kv_page}, {layer.host_v_dev, kv_page}}, NUM_VIRT_BLKS, BLOCK_SIZE);
     pool.configure_host_tokens(32u * BLOCK_SIZE);
 
+    const uint32_t sources[] = {2, 9}, repeated[] = {5, 5}, overlap[] = {9, 5};
+    require_failure("duplicate KV transfer destination", [&] {
+        tiered_cache::tiered_cow_copy_blocks(stream, pool, invalidator, NUM_VIRT_BLKS, sources, repeated, 2);
+    });
+    require_failure("overlapping KV copy", [&] {
+        tiered_cache::tiered_cow_copy_blocks(stream, pool, invalidator, NUM_VIRT_BLKS, sources, overlap, 2);
+    });
+    const uint32_t host_slots[] = {0, 1};
+    uint64_t gens[2];
+    require(pool.sync_transfer(pool.offload_async(stream, sources, host_slots, 2, gens)),
+            "subblock Strata offload failed");
+    require_failure("duplicate KV transfer destination", [&] {
+        tiered_cache::tiered_strata_load_async(stream, pool, invalidator, NUM_VIRT_BLKS,
+                                                host_slots, gens, repeated, 2);
+    });
+    check_cuda(cudaStreamSynchronize(stream), "sync rejected batches");
+    for (uint32_t sub = 0; sub < SUB_PER_BLK; ++sub) {
+        require(read_v2g(5, sub) >= 0 && read_v2g(9, sub) >= 0,
+                "invalid batches must not evict any destination");
+    }
+
     // 1. CoW copy logical block 2 -> 5: MUST invalidate ALL 4 sub-slots of block 5, leave 2 & 9 hot!
     const uint32_t cow_src = 2u, cow_dst = 5u;
     tiered_cache::tiered_cow_copy_blocks(stream, pool, invalidator, NUM_VIRT_BLKS, &cow_src, &cow_dst, 1);
@@ -629,13 +670,9 @@ void test_subblock_tiered_strata_and_cow() {
             "CoW Host backing must match source block bit-for-bit across all 4 sub-slots");
 
     // 2. Strata offload logical block 2 -> reload into logical block 9: MUST invalidate ALL 4 sub-slots of 9!
-    uint32_t hslot = 0u;
-    uint64_t gen = 0ULL;
     const uint32_t reload_dst = 9u;
-    uint64_t op_off = pool.offload_async(stream, &cow_src, &hslot, 1, &gen);
-    require(pool.sync_transfer(op_off), "subblock Strata offload failed");
     uint64_t op_ld = tiered_cache::tiered_strata_load_async(
-        stream, pool, invalidator, NUM_VIRT_BLKS, &hslot, &gen, &reload_dst, 1);
+        stream, pool, invalidator, NUM_VIRT_BLKS, host_slots, gens, &reload_dst, 1);
     require(pool.sync_transfer(op_ld), "subblock Strata reload checksum failed");
     check_cuda(cudaStreamSynchronize(stream), "sync subblock reload");
     for (uint32_t sub = 0; sub < SUB_PER_BLK; ++sub) {
@@ -936,7 +973,7 @@ void test_real_qwen4_exl3(const std::string& model_dir) {
     std::vector<uint32_t> ref_a = run_decode_steps(handle, 1, first_a_ref, 103, 16, bt_a_cold, block_size);
     perfuse_cuda_release_seq(handle, 1);
 
-    // Run session B completely overwriting GPU physical blocks 0..15 and active GDN/PLE slot!
+    // Session B overwrites blocks 0..8, including all seven saved pages of A.
     uint32_t first_b = run_prefill(handle, 2, prompt_b, bt_a_cold, 0, 128, block_size);
     (void)run_decode_steps(handle, 2, first_b, 128, 4, bt_a_cold, block_size);
     perfuse_cuda_release_seq(handle, 2);
@@ -1051,7 +1088,7 @@ void test_real_qwen4_exl3(const std::string& model_dir) {
     perfuse_cuda_checkpoint_free(handle, ckpt_seq0_after_mtp);
     perfuse_cuda_release_seq(handle, 0);
 
-    // Clobber blocks 0..15 with unrelated prompt B so original KV & d_history are overwritten!
+    // Overwrite the first eight KV and history blocks with prompt B.
     (void)run_prefill(handle, 31, prompt_b, bt_a_cold, 0, 128, block_size);
     perfuse_cuda_release_seq(handle, 31);
 
@@ -1158,7 +1195,7 @@ void test_real_qwen4_exl3(const std::string& model_dir) {
     std::vector<uint32_t> ref_31k = run_decode_steps(handle, 10, first_31k, len_31k, 8, bt_31k, block_size);
     perfuse_cuda_release_seq(handle, 10);
 
-    // Clobber GPU KV pages with a different short prompt on blocks 0..15 + release.
+    // Overwrite the first eight GPU KV pages with a different prompt.
     (void)run_prefill(handle, 11, prompt_b, bt_a_cold, 0, 128, block_size);
     perfuse_cuda_release_seq(handle, 11);
 
@@ -1225,8 +1262,15 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Synthetic unit tests (always run)
-        run_strata_kv_roundtrip(true, true, true);
+        const std::string name = R"("layer\u002e\u4e2d\ud83d\ude00\n")";
+        require(perfuse_test::JsonCursor{name}.parse_string() == u8"layer.\u4e2d\U0001f600\n",
+                "safetensors Unicode escapes");
+        require_failure("low surrogate", [] {
+            perfuse_test::JsonCursor{R"("\ud800\u0000")"}.parse_string();
+        });
+
+        run_strata_kv_roundtrip(true);
+        run_strata_kv_roundtrip(false);
         test_checkpoint_pool_roundtrip();
         test_checkpoint_cross_stream_zero_and_rollback();
         test_unaligned_cow_generation_and_overflow();

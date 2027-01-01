@@ -1,6 +1,6 @@
 #pragma once
 
-#include "speculative_proposer.cuh"
+#include "speculative_rounds.cuh"
 
 namespace qwen4_mtp {
 
@@ -20,10 +20,6 @@ static_assert(MAX_ROUND_DRAFTS + 1 <= qwen4::MOE_SMALL_MAX_T &&
               MAX_ROUND_DRAFTS + 1 <= qwen4::Engine::HC_FAST_MAX_ROWS);
 static_assert(MAX_ROUND_VERIFY <= Engine::MAX_DRAFT_STEPS,
               "The MTP history must cover suffix rollback");
-
-// ============================================================================
-// Single-Sequence Fast-Path Verification & State-Commit Kernels
-// ============================================================================
 
 // Greedy verification on GPU: compares target argmax [0..W-1] against draft tokens [0..W-1].
 // Writes result_buf[0] = A (1..W+1), result_buf[1..A] = confirmed tokens, and carry_src[0] = A - 1.
@@ -113,10 +109,6 @@ __global__ void ple_conv_commit_kernel(
     fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * state_len;
     qwen4_spec::roll_conv_state<16>(st, normed_conv, A, CH, c, state_len);
 }
-
-// ============================================================================
-// Fixed-Layout Single-Sequence Round Metadata & Async PLE Host Callback
-// ============================================================================
 
 struct alignas(16) RoundMetaPod {
     GpuSamplingParams verify_sampling[MAX_ROUND_VERIFY];
@@ -243,11 +235,6 @@ inline void CUDART_CB ple_round_gather_cb(void* userdata) {
     }
 }
 
-// ============================================================================
-// General Qwen4 Speculative Rounds Engine
-// (B == 1 Pure CUDA Graph Fast Path + General B >= 1 Verifier + DFlash2 Hooks)
-// ============================================================================
-
 struct RoundsEngine {
     speculative::MaskedVerify masked_verify;
     bool require_subset_head = false;
@@ -367,14 +354,7 @@ struct RoundsEngine {
     uint32_t active_slot_id = 0;
     uint64_t unseeded_draft_step = 0;
 
-    // Single-seq fast-path pending state.
-    uint64_t pending_seq_id = 0;
-    int pending_seq_slot = -1;
-    uint32_t pending_drafts = 0;
-    uint32_t pending_anchor = 0;
-    uint32_t pending_position = 0;
-    bool pending_seeded_stochastic = false;
-    uint64_t pending_rng_step_base = 0;
+    qwen4_spec::ProposalSeqInfo pending_single;
 
     // General B >= 1 pending state (populated directly during submit; overwritten on next submit).
     std::vector<qwen4_spec::ProposalSeqInfo> pending_seqs;
@@ -517,7 +497,6 @@ struct RoundsEngine {
         check_cuda(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming | cudaEventBlockingSync),
                    "create round copied event");
 
-        refresh_gdn_ptrs(q4, st.stream);
         draft_head.finalize(st, static_cast<int>(rows), std::max(1, q4.pool_capacity));
         if (require_subset_head && !draft_head.enabled) {
             throw std::runtime_error("--mtp-vocab-blocks requires a compatible 4/5/6-bit mul1 or FITQ output head");
@@ -526,20 +505,32 @@ struct RoundsEngine {
 #if CUDART_VERSION >= 12080
         if (ngram_size > 0) st.enable_token_history();
 #endif
-        captured_q4_gen = q4.graph_gen;
-        captured_mtp_gen = mtp.buf_gen;
-        captured_head_gen = draft_head.buf_gen;
-        captured_penalty_gen = st.penalty_state.buf_gen;
-        captured_sample_ws_gen = st.sample_ws_gen;
-        captured_batch_ws_gen = batch_ws.buf_gen;
+        refresh_graphs(st, q4, mtp);
         const char* disable_env = std::getenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
         disable_batch_graph = (disable_env && disable_env[0] != '\0' && disable_env[0] != '0');
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 mtp rounds");
         initialized = true;
     }
 
-    void refresh_gdn_ptrs(const qwen4::Engine& q4, cudaStream_t stream) {
-        qwen4_spec::refresh_gdn_ptrs(q4, h_gdn_rec_ptrs, h_gdn_conv_ptrs, d_gdn_rec_ptrs, d_gdn_conv_ptrs, stream);
+    template <typename State>
+    void refresh_graphs(const State& st, const qwen4::Engine& q4, const Engine& mtp) {
+        if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
+            captured_head_gen != draft_head.buf_gen ||
+            captured_penalty_gen != st.penalty_state.buf_gen ||
+            captured_sample_ws_gen != st.sample_ws_gen) {
+            invalidate_graphs();
+            qwen4_spec::refresh_gdn_ptrs(q4, h_gdn_rec_ptrs, h_gdn_conv_ptrs,
+                                         d_gdn_rec_ptrs, d_gdn_conv_ptrs, st.stream);
+            captured_q4_gen = q4.graph_gen;
+            captured_mtp_gen = mtp.buf_gen;
+            captured_head_gen = draft_head.buf_gen;
+            captured_penalty_gen = st.penalty_state.buf_gen;
+            captured_sample_ws_gen = st.sample_ws_gen;
+        } else if (captured_batch_ws_gen != batch_ws.buf_gen) {
+            // Batch workspace growth leaves single-sequence graphs and GDN pointers valid.
+            batch_graphs.clear();
+        }
+        captured_batch_ws_gen = batch_ws.buf_gen;
     }
 
     template <typename State>
@@ -720,7 +711,6 @@ struct RoundsEngine {
         State& st,
         qwen4::Engine& q4,
         Engine& mtp,
-        bool any_step_pending,
         uint64_t seq_id,
         uint32_t anchor,
         uint32_t kv_position,
@@ -730,23 +720,11 @@ struct RoundsEngine {
         uint32_t drafts,
         const PerfuseCudaSamplingParams& sampling,
         bool& mutated_gpu,
-        int& mutated_seq_slot
+        std::vector<int>& mutated_seq_slots
     ) {
-        if (!initialized || !mtp.initialized) {
-            throw std::runtime_error("Qwen4 MTP rounds engine is not finalized");
-        }
-        if (mtp.poisoned) {
-            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
-        }
-        if (pending || any_step_pending) {
-            throw std::runtime_error("cannot start speculative round while another step or round is pending");
-        }
         const bool trace = trace_timing_enabled();
         const uint64_t submit_start_ns = trace ? trace_monotonic_now_ns() : 0ULL;
         const bool wide = wide_suffix && drafts == MAX_ROUND_VERIFY - 1;
-        if (drafts == 0 || (drafts > MAX_ROUND_DRAFTS && !wide)) {
-            throw std::runtime_error("submit_mtp_round invalid draft width");
-        }
         if (anchor >= q4.model_cfg.vocab_size) {
             throw std::runtime_error("submit_mtp_round anchor token id out of range");
         }
@@ -787,10 +765,9 @@ struct RoundsEngine {
             }
         }
 
-        // All argument validations passed; from here on any failure must clean up GPU streams/state.
         st.validate_sampling_params(sampling);
         mutated_gpu = true;
-        mutated_seq_slot = seq_slot;
+        mutated_seq_slots.push_back(seq_slot);
 
         const bool stochastic = sampling.temperature > 0.0f;
         const bool pen_active = (sampling.presence_penalty != 0.0f ||
@@ -801,7 +778,7 @@ struct RoundsEngine {
         const int NV = static_cast<int>(q4.cfg.linear_num_value_heads);
         const int NK = static_cast<int>(q4.cfg.linear_num_key_heads);
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
-        const bool sparse = q4.qsa_active && end_ctx > static_cast<uint64_t>(q4.qsa_sparse_threshold);
+        const bool sparse = Engine::use_sparse(q4, end_ctx);
 
         // Ensure all shared buffers exist and sync graph generation before capture/launch.
         mtp.wait_staging();
@@ -811,7 +788,7 @@ struct RoundsEngine {
         st.penalty_state.ensure_capacity(q4.pool_capacity, st.stream);
         const SamplingWorkspaceView p_ws = st.ensure_sampling_workspace(static_cast<int>(K));
         const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(
-            static_cast<int>((!wide && use_logits_draft) ? std::max(1u, drafts) : 1u));
+            static_cast<int>((!wide && use_logits_draft) ? drafts : 1u));
         qwen4::VerifyCapture vc;
         vc.max_k = static_cast<int>(K);
         q4.ensure_scratchpads(st, K, K, 1, static_cast<size_t>(st.graph_max_blocks), &vc);
@@ -840,19 +817,7 @@ struct RoundsEngine {
                             static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint8_t), clear_single_stoch);
         }
 
-        if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
-            captured_head_gen != draft_head.buf_gen ||
-            captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen) {
-            invalidate_graphs();
-            refresh_gdn_ptrs(q4, st.stream);
-            captured_q4_gen = q4.graph_gen;
-            captured_mtp_gen = mtp.buf_gen;
-            captured_head_gen = draft_head.buf_gen;
-            captured_penalty_gen = st.penalty_state.buf_gen;
-            captured_sample_ws_gen = st.sample_ws_gen;
-            captured_batch_ws_gen = batch_ws.buf_gen;
-        }
+        refresh_graphs(st, q4, mtp);
 
         auto* d_bt = d_block_table.as<int32_t>();
         if (trace && ev_started) {
@@ -867,34 +832,20 @@ struct RoundsEngine {
             uploaded_blocks = needed_blocks;
         }
 
-        GpuSamplingParams v_base{0ULL, 0ULL, 0.0f, 1.0f, 0U,
-                                 sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
-        GpuSamplingParams d_base{0ULL, 0ULL, 0.0f, 1.0f, 0U,
-                                 sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
-        bool seeded_stochastic = false;
-        uint64_t rng_step_base = 0;
+        pending_single = {};
+        pending_single.seq_id = seq_id;
+        pending_single.seq_slot = seq_slot;
+        pending_single.anchor = anchor;
+        pending_single.kv_position = kv_position;
+        pending_single.drafts = drafts;
+        pending_single.raw_sampling = sampling;
+        pending_single.stochastic = stochastic;
+        qwen4_spec::reserve_round_rng(st, pending_single, draft_rng_steps, unseeded_draft_step, drafts);
+        const auto v_base = qwen4_spec::verify_sampling(pending_single);
+        auto d_base = v_base;
         if (stochastic) {
-            uint64_t seed = sampling.seed ? static_cast<uint64_t>(sampling.seed) : st.random_seed;
-            if (sampling.seed != 0) {
-                seeded_stochastic = true;
-                rng_step_base = st.sample_steps[seq_id];
-            } else {
-                rng_step_base = st.unseeded_step;
-                st.unseeded_step += K;
-            }
-            uint64_t draft_step = 0;
-            if (sampling.seed != 0) {
-                draft_step = draft_rng_steps[seq_id];
-                draft_rng_steps[seq_id] = draft_step + drafts;
-            } else {
-                draft_step = unseeded_draft_step;
-                unseeded_draft_step += drafts;
-            }
-            v_base = {seed, rng_step_base, sampling.temperature, sampling.top_p, sampling.top_k,
-                      sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
-            d_base = {seed ^ qwen4_spec::DRAFT_SEED_SALT, draft_step,
-                      sampling.temperature, sampling.top_p, sampling.top_k,
-                      sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
+            d_base.seed ^= qwen4_spec::DRAFT_SEED_SALT;
+            d_base.step = pending_single.draft_rng_step_base;
         }
 
         auto* d_pod = d_meta.as<RoundMetaPod>();
@@ -918,7 +869,6 @@ struct RoundsEngine {
         const bool use_subset_draft = use_logits_draft && !wide && draft_head.enabled &&
             static_cast<size_t>(seq_slot) < draft_head.seq_ready.size() && draft_head.seq_ready[seq_slot] != 0;
 
-        // 1. Draft graph: try history lookup before running the autoregressive MTP draft graph.
         if (!use_logits_draft && draft_head.enabled && !draft_head.seq_ready[seq_slot]) {
             draft_head.select_blocks(nullptr, d_pod->seq_slot, 0, st.stream);
         }
@@ -1006,7 +956,7 @@ struct RoundsEngine {
         check_cuda(cudaGraphLaunch(dgraph.exec, st.stream), "launch mtp round draft graph");
         check_cuda(cudaEventRecord(ev_draft_done, st.stream), "record round draft done");
 
-        // 2. Async PLE host gather on ple_stream (overlapped with target layer 0).
+        // Overlap PLE host gather with target layer 0.
         if (q4.has_ple) {
             const size_t ple_bytes = static_cast<size_t>(K) * q4.ngram.num_heads * q4.ngram.row_words * sizeof(uint16_t);
             ple_work.ngram = &q4.ngram;
@@ -1029,7 +979,6 @@ struct RoundsEngine {
             check_cuda(cudaEventRecord(ev_ple_ready, q4.ple_stream), "record round ple ready");
         }
 
-        // 3. Target verify + accept (greedy or GPU lossless rejection) + exact state commit.
         GraphEntry& vgraph = stochastic
             ? stochastic_verify_graphs[w_idx][sparse ? 1 : 0][use_subset_draft ? 1 : 0]
             : verify_graphs[w_idx][sparse ? 1 : 0];
@@ -1192,13 +1141,6 @@ struct RoundsEngine {
         next_slot_id ^= 1U;
         pending = true;
         pending_general = false;
-        pending_seq_id = seq_id;
-        pending_seq_slot = seq_slot;
-        pending_drafts = drafts;
-        pending_anchor = anchor;
-        pending_position = kv_position;
-        pending_seeded_stochastic = seeded_stochastic;
-        pending_rng_step_base = rng_step_base;
         if (trace) {
             pending_trace.submit_start_ns = submit_start_ns;
             pending_trace.submit_end_ns = trace_monotonic_now_ns();
@@ -1213,11 +1155,6 @@ struct RoundsEngine {
         return active_slot_id;
     }
 
-    // General B >= 1 Speculative Round Entry Point:
-    // - Automatically routes eligible B == 1 AUTO rounds to the pure CUDA Graph fast path.
-    // - Handles B >= 2 continuous batches, mixed T==0 / T>0 lossless rejection sampling,
-    //   post-vision pure-text decode (separate kv_position & rope_position), variable per-seq
-    //   draft widths, and external parallel block proposals (DFlash2 hook, up to 32 drafts/seq).
     template <typename State>
     uint32_t submit_speculative_round(
         State& st,
@@ -1259,17 +1196,10 @@ struct RoundsEngine {
             }
             const bool wide = wide_suffix && s0.drafts == MAX_ROUND_VERIFY - 1;
             if (s0.drafts >= 1 && (s0.drafts <= MAX_ROUND_DRAFTS || wide)) {
-                int single_slot = -1;
-                try {
-                    return submit_single_fast_round(
-                        st, q4, mtp, any_step_pending,
-                        s0.seq_id, s0.anchor, s0.kv_position, s0.rope_position,
-                        block_tables_ptr + s0.block_offset, s0.block_count,
-                        s0.drafts, s0.sampling, mutated_gpu, single_slot);
-                } catch (...) {
-                    if (single_slot >= 0) mutated_seq_slots.push_back(single_slot);
-                    throw;
-                }
+                return submit_single_fast_round(
+                    st, q4, mtp, s0.seq_id, s0.anchor, s0.kv_position, s0.rope_position,
+                    block_tables_ptr + s0.block_offset, s0.block_count,
+                    s0.drafts, s0.sampling, mutated_gpu, mutated_seq_slots);
             }
         }
 
@@ -1342,7 +1272,7 @@ struct RoundsEngine {
 
         const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
-        const bool sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
+        const bool sparse = Engine::use_sparse(q4, max_ctx_len);
 
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
@@ -1437,43 +1367,12 @@ struct RoundsEngine {
             ensure_buf_safe(ws.d_ple_packed, ple_bytes, bump_ws);
         }
 
-        if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
-            captured_head_gen != draft_head.buf_gen ||
-            captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen) {
-            invalidate_graphs();
-            refresh_gdn_ptrs(q4, st.stream);
-            captured_q4_gen = q4.graph_gen;
-            captured_mtp_gen = mtp.buf_gen;
-            captured_head_gen = draft_head.buf_gen;
-            captured_penalty_gen = st.penalty_state.buf_gen;
-            captured_sample_ws_gen = st.sample_ws_gen;
-            captured_batch_ws_gen = ws.buf_gen;
-        } else if (captured_batch_ws_gen != ws.buf_gen) {
-            // Batch workspace growth only invalidates batch graphs; B == 1 graphs and GDN ptrs stay live.
-            batch_graphs.clear();
-            captured_batch_ws_gen = ws.buf_gen;
-        }
+        refresh_graphs(st, q4, mtp);
 
         // Assign deterministic Philox RNG bases after all buffer allocations succeed so OOM
         // cannot mutate RNG step maps before GPU submission begins.
-        for (size_t s = 0; s < B; ++s) {
-            auto& info = infos[s];
-            if (info.stochastic) {
-                info.rng_seed = info.raw_sampling.seed
-                    ? static_cast<uint64_t>(info.raw_sampling.seed)
-                    : st.random_seed;
-                if (info.raw_sampling.seed != 0) {
-                    info.rng_step_base = st.sample_steps[info.seq_id];
-                    info.draft_rng_step_base = draft_rng_steps[info.seq_id];
-                    draft_rng_steps[info.seq_id] = info.draft_rng_step_base + info.drafts;
-                } else {
-                    info.rng_step_base = st.unseeded_step;
-                    st.unseeded_step += (info.drafts + 1);
-                    info.draft_rng_step_base = unseeded_draft_step;
-                    unseeded_draft_step += info.drafts;
-                }
-            }
+        for (auto& info : infos) {
+            qwen4_spec::reserve_round_rng(st, info, draft_rng_steps, unseeded_draft_step, info.drafts);
         }
 
         const bool has_draft_params = any_mtp_stochastic && total_mtp_slots > 0;
@@ -1497,51 +1396,20 @@ struct RoundsEngine {
 
         for (size_t s = 0; s < B; ++s) {
             const auto& info = infos[s];
-            const int32_t* bt = block_tables_ptr + info.block_offset;
             const uint32_t qs = info.query_start;
             const uint32_t d_off = info.draft_offset;
             const uint32_t W = info.drafts;
 
-            h_uv.seq_slots[s] = info.seq_slot;
-            h_uv.seq_resets[s] = 0;
-            h_uv.kv_positions[s] = info.kv_position;
-            h_uv.block_offsets[s] = static_cast<uint32_t>(s * bt_stride);
-            h_uv.draft_offsets[s] = d_off;
-            h_uv.draft_widths[s] = W;
-            h_uv.proposer_kinds[s] = static_cast<uint8_t>(info.proposer_kind);
+            qwen4_spec::stage_verify_sequence(h_uv, hv, s, info, block_tables_ptr, bt_stride, st.block_size);
             h_uv.allow_suffix[s] = (info.proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO) ? 1u : 0u;
             h_uv.seq_mtp_rank[s] = seq_mtp_rank[s];
-            h_uv.ext_offsets[s] = info.proposal_offset;
-
-            hv.starts[s] = qs;
-            hv.contexts[s] = info.kv_position + W + 1;
             hr.starts[s] = d_off;
-            hr.contexts[s] = info.kv_position + W + 1;
-            std::memcpy(hv.tables + s * bt_stride, bt, info.block_count * sizeof(int32_t));
+            hr.contexts[s] = hv.contexts[s];
 
             for (uint32_t i = 0; i <= W; ++i) {
                 const uint32_t r = qs + i;
-                const uint32_t kv_pos = info.kv_position + i;
-                const uint32_t rope_pos = info.rope_position + i;
-                const int32_t phys_slot = bt[kv_pos / st.block_size] * static_cast<int32_t>(st.block_size) +
-                                          static_cast<int32_t>(kv_pos % st.block_size);
-                hv.tokens[r] = (i == 0) ? info.anchor : static_cast<uint32_t>(~static_cast<int32_t>(d_off + i - 1));
-                hv.positions[r] = rope_pos;
-                hv.slots[r] = phys_slot;
                 hv.indices[r] = r;
-                if (info.stochastic) {
-                    hv.sampling[r] = {info.rng_seed, info.rng_step_base + i,
-                                      info.raw_sampling.temperature, info.raw_sampling.top_p,
-                                      info.raw_sampling.top_k,
-                                      info.raw_sampling.presence_penalty,
-                                      info.raw_sampling.frequency_penalty,
-                                      info.raw_sampling.repetition_penalty};
-                } else {
-                    hv.sampling[r] = {0ULL, 0ULL, 0.0f, 1.0f, 0U,
-                                      info.raw_sampling.presence_penalty,
-                                      info.raw_sampling.frequency_penalty,
-                                      info.raw_sampling.repetition_penalty};
-                }
+                hv.sampling[r] = qwen4_spec::verify_sampling(info, i);
                 int32_t d_slot = (i < W) ? static_cast<int32_t>(d_off + i) : -1;
                 int32_t l_slot = (i < W && info.stochastic && seq_mtp_rank[s] >= 0)
                     ? static_cast<int32_t>(static_cast<size_t>(i) * B_mtp + seq_mtp_rank[s])
@@ -1553,9 +1421,9 @@ struct RoundsEngine {
 
                 if (i >= 1) {
                     const uint32_t k = i - 1;
-                    hr.tokens[d_off + k] = static_cast<uint32_t>(~static_cast<int32_t>(d_off + k));
-                    hr.positions[d_off + k] = rope_pos;
-                    hr.slots[d_off + k] = phys_slot;
+                    hr.tokens[d_off + k] = hv.tokens[r];
+                    hr.positions[d_off + k] = hv.positions[r];
+                    hr.slots[d_off + k] = hv.slots[r];
                     h_uv.refill_hidden_src[d_off + k] = static_cast<int32_t>(qs + k);
                 }
             }
@@ -1879,15 +1747,13 @@ struct RoundsEngine {
         }
         if (!pending_general) {
             if (masks_len) throw std::runtime_error("unexpected masks for an unmasked MTP round");
-            if (!out_tokens || !out_counts || out_tokens_len < pending_drafts + 1 || out_counts_len < 1) {
+            if (!out_tokens || !out_counts || out_tokens_len < pending_single.drafts + 1 || out_counts_len < 1) {
                 throw std::runtime_error("collect_speculative_round output buffer null or too small");
             }
             if (out_suffix_ready_len > 0 && !out_suffix_ready) {
                 throw std::runtime_error("collect_speculative_round out_suffix_ready is null");
             }
-            uint32_t sr = 0;
-            collect_single_round(st, q4, mtp, slot, out_tokens, out_tokens_len, &out_counts[0], &sr);
-            if (out_suffix_ready_len > 0) out_suffix_ready[0] = sr;
+            collect_single_round(st, q4, mtp, out_tokens, out_counts, out_suffix_ready_len ? out_suffix_ready : nullptr);
             return;
         }
 
@@ -1933,38 +1799,7 @@ struct RoundsEngine {
         const uint32_t* h_cnts = batch_ws.h_out_counts.as<uint32_t>();
         const uint32_t* h_pers = wide_suffix ? batch_ws.h_next_periods.as<uint32_t>() : nullptr;
 
-        for (size_t s = 0; s < B; ++s) {
-            const uint32_t A = h_cnts[s];
-            if (A == 0 || A > metas[s].drafts + 1) {
-                invalidate_all();
-                throw std::runtime_error("speculative round returned invalid accept count");
-            }
-        }
-
-        for (size_t s = 0; s < B; ++s) {
-            const auto& m = metas[s];
-            const uint32_t A = h_cnts[s];
-            const uint32_t* seq_toks = h_toks + m.query_start;
-            uint32_t period = h_pers ? h_pers[s] : 0;
-
-            if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
-                static_cast<size_t>(m.seq_slot) < progress.size() &&
-                progress[m.seq_slot].length == m.kv_position) {
-                qwen4_spec::advance_ple_host_history(q4, m.seq_slot, m.anchor, seq_toks, A);
-                const uint32_t next_len = m.kv_position + A;
-                progress[m.seq_slot] = {next_len, seq_toks[A - 1], period};
-                q4.set_committed_len(m.seq_id, next_len);
-            }
-            // Advance seeded target RNG step even if the sequence was preempted while pending
-            // (preempt_seq preserves the sample_steps entry; release_seq erases it).
-            if (m.seeded_stochastic()) {
-                auto step_it = st.sample_steps.find(m.seq_id);
-                if (step_it != st.sample_steps.end() && step_it->second < m.rng_step_base + A) {
-                    step_it->second = m.rng_step_base + A;
-                }
-            }
-        }
-
+        qwen4_spec::commit_batch(st, q4, progress, metas, h_toks, h_cnts, h_pers, invalidate_all);
         qwen4_spec::copy_round_outputs(
             metas, h_toks, h_cnts, h_pers, out_tokens, out_counts, out_suffix_ready, out_suffix_ready_len);
 
@@ -1981,26 +1816,13 @@ struct RoundsEngine {
         State& st,
         qwen4::Engine& q4,
         Engine& mtp,
-        uint32_t slot,
         uint32_t* tokens,
-        size_t tokens_len,
         uint32_t* count,
         uint32_t* suffix_ready
     ) {
-        if (!pending || pending_general || slot != active_slot_id) {
-            throw std::runtime_error("invalid or idle MTP round slot");
-        }
-        const uint32_t W = pending_drafts;
-        const uint32_t max_out = W + 1;
-        if (!tokens || !count || tokens_len < max_out) {
-            throw std::runtime_error("collect_mtp_round output buffer null or smaller than drafts + 1");
-        }
-        const uint64_t seq_id = pending_seq_id;
-        const int seq_slot = pending_seq_slot;
-        const uint32_t anchor = pending_anchor;
-        const uint32_t start_pos = pending_position;
-        const bool seeded_stochastic = pending_seeded_stochastic;
-        const uint64_t rng_step_base = pending_rng_step_base;
+        const uint32_t max_out = pending_single.drafts + 1;
+        const uint64_t seq_id = pending_single.seq_id;
+        const int seq_slot = pending_single.seq_slot;
 
         // Release ticket slot before waiting so any CUDA error cannot wedge the engine.
         const bool trace = trace_timing_enabled();
@@ -2031,33 +1853,15 @@ struct RoundsEngine {
             throw std::runtime_error("MTP round returned invalid accept count");
         }
         const uint32_t* out_toks = res + 1;
-        uint32_t period = 0;
-
-        // Commit host n-gram history in-place (no heap allocation) and update committed length.
-        if (q4.find_seq_slot(seq_id) == seq_slot &&
-            static_cast<size_t>(seq_slot) < progress.size() &&
-            progress[seq_slot].length == start_pos) {
-            qwen4_spec::advance_ple_host_history(q4, seq_slot, anchor, out_toks, A);
-            if (wide_suffix) period = res[max_out + 1];
-            const uint32_t next_len = start_pos + A;
-            progress[seq_slot] = {next_len, out_toks[A - 1], period};
-            q4.set_committed_len(seq_id, next_len);
-        }
-        // Advance seeded target RNG step even if the sequence was preempted while pending
-        // (preempt_seq preserves the sample_steps entry; release_seq erases it).
-        if (seeded_stochastic) {
-            auto step_it = st.sample_steps.find(seq_id);
-            if (step_it != st.sample_steps.end() && step_it->second < rng_step_base + A) {
-                step_it->second = rng_step_base + A;
-            }
-        }
+        const uint32_t period = wide_suffix ? res[max_out + 1] : 0;
+        const bool committed = qwen4_spec::commit_sequence(st, q4, progress, pending_single, out_toks, A, period);
 
         std::memcpy(tokens, out_toks, static_cast<size_t>(A) * sizeof(uint32_t));
         if (A < max_out) {
             std::memset(tokens + A, 0, static_cast<size_t>(max_out - A) * sizeof(uint32_t));
         }
         *count = A;
-        if (suffix_ready) *suffix_ready = period != 0;
+        if (suffix_ready) *suffix_ready = committed && period != 0;
 
         if (trace) {
             pending_trace.emit(collect_start_ns, trace_monotonic_now_ns(), A,

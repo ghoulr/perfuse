@@ -40,19 +40,29 @@ test "safetensors rejects ambiguous names and unsafe shard references" {
     let outside = r#"{"weight_map":{"a":"../0.safetensors"}}"#
     assert (try weight_map(duplicates)).is_err()
     assert (try weight_map(outside)).is_err()
+    let index = r#"{"weight_map":{"a":"0.safetensors"}}"#
+    assert (try weight_map("$index {}")).is_err()
+    assert (try weight_map(r#"{"weight_map":{"a":"0.safetensors"},"weight_map":{}}"#)).is_err()
     let data = r#"{"a":{"dtype":"I16","shape":[2],"data_offsets":[0,4]},"a":{"dtype":"I32","shape":[],"data_offsets":[4,8]}}"#
     assert (try parse_safetensors_header(data, 8u64)).is_err()
     let overlap = r#"{"k":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"v":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#
     assert (try parse_safetensors_header(overlap, 8u64)).is_err()
+    let header = r#"{"a":{"dtype":"I16","shape":[2],"data_offsets":[0,4]}}"#
+    assert parse_safetensors_header("$header  ", 4u64)?.len() == 1u64
+    for bad in [
+        "$header {}",
+        header.replace("[0,4]", "[0,4,8]"),
+        header.replace("[0,4]", "[0,4.0]"),
+        header.replace("[2]", "[2.0]"),
+        header.replace("[2]", r#"[2],"shape":[2]"#),
+    ] {
+        assert (try parse_safetensors_header(bad, 4u64)) is .Err(.InvalidWeights { .. })
+    }
 }
 
 priv fn write_shard(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let header = "{\"${name}\":{\"dtype\":\"I16\",\"shape\":[2],\"data_offsets\":[0,4]}}"
-    let data = std.bytes.Bytes.new()
-    data.push_u64_le(header.len())
-    data.push_str(header)
-    data.push_u32_le(123u32)
-    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move data))?
+    write_raw_safetensors(path, header, [123u8, 0u8, 0u8, 0u8])?
 }
 
 test "each indexed tensor must live in exactly the declared shard" {
@@ -84,6 +94,7 @@ test "image budget follows Qwen smart resize and rejects malformed framing" {
     assert line_h == 1u32 && line_w == 6u32
     assert (try ImageLimit.from_pixels(0u64, 1023u64)).is_err()
     assert (try ImageLimit.from_pixels(65536u64, 65537u64)).is_err()
+    assert (try ImageLimit.from_pixels(65537u64, 65537u64)) is .Err(.InvalidConfig { .. })
     let (c, d) = image_grid(8192u32, 8192u32)?
     assert c == 128u32 && d == 128u32
     let (full_h, full_w) = image_grid(2160u32, 3840u32, ImageLimit.from_pixels(0u64)?)?
@@ -91,6 +102,10 @@ test "image budget follows Qwen smart resize and rejects malformed framing" {
     let (page_h, page_w) = image_grid(2160u32, 3840u32, ImageLimit.from_pixels(2097152u64)?)?
     assert page_h == 33u32 && page_w == 60u32
     let small = ImageLimit.from_pixels(65536u64)?
+    let (wide_h, wide_w) = image_grid(128u32, 256u32, small)?
+    assert wide_h * wide_w == 64u32
+    let (portrait_h, portrait_w) = image_grid(256u32, 128u32, small)?
+    assert portrait_h == wide_w && portrait_w == wide_h
     let (thin_h, thin_w) = image_grid(1u32, 200u32, small)?
     assert thin_h == 1u32 && thin_w == 64u32
     let (tall_h, tall_w) = image_grid(200u32, 1u32, small)?
@@ -186,7 +201,7 @@ test "EAGLE3 requires the target rotary table and validates 64-bit vocabulary of
     assert (try parse_safetensors_header(truncated, 8u64)).is_err()
 }
 
-test "load_config_json parses Qwen4 MoE hybrid metadata and disables prefix reuse" {
+test "load_config_json parses Qwen4 MoE hybrid metadata and requires recurrent anchors" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -226,6 +241,7 @@ test "load_config_json parses Qwen4 MoE hybrid metadata and disables prefix reus
         }"#)?
         let meta = load_config_json(cfg_path, 2048u32)?
         assert meta.capabilities().requires_recurrent_state
+        assert meta.arch_spec().reuse_prefix(true)
         assert meta.vision.is_none()
         assert meta.config.vocab_size == 248320u32
         assert meta.config.head_dim == 256u32
@@ -291,6 +307,19 @@ priv layer MtpCoreRunner: ModelRunner needs { WeightLoader, std.sys.Fs } {
     fn destroy_model(_h: u64) {}
 }
 
+priv const SMALL_QWEN3: str = r#"{
+    "model_type": "qwen3",
+    "vocab_size": 1000,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "eos_token_id": 999,
+    "bos_token_id": 1
+}"#
+
 test "from_dir configures Qwen4 MTP before weight load and validates speculative bounds" {
     let st = std.sync.Shared.new_mutex(MtpCoreState {})
     defer std.sync.Shared.release_mutex(move st)
@@ -299,22 +328,9 @@ test "from_dir configures Qwen4 MTP before weight load and validates speculative
         defer std.r#test.TempDir.close_quiet(move dir)
 
         // Non-Qwen4 model must reject --draft mtp before calling configure_qwen4_mtp_rounds.
-        std.sys.write_text(dir.join("config.json")?, r#"{
-            "model_type": "qwen3",
-            "vocab_size": 1000,
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 32
-        }"#)?
+        std.sys.write_text(dir.join("config.json")?, SMALL_QWEN3)?
         write_shard(dir.join("model.safetensors")?, "a")?
-        let non_q4 = try LoadedModel.from_dir(dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp")
-        if move non_q4 is .Ok(m) {
-            LoadedModel.close(move m)
-            assert false
-        }
+        assert_load_invalid_config(try LoadedModel.from_dir(dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp"))
         assert std.sync.Shared.with_mutex(st, { s => !s.events.contains("configure_mtp") })
 
         // Qwen4 model must call init -> configure_mtp -> load_weight -> finalize in strict order.
@@ -340,13 +356,7 @@ test "from_dir configures Qwen4 MTP before weight load and validates speculative
         let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, ModelOptions {}, "mtp", .Fp16, .Fixed(0u32), mtp)?
         defer LoadedModel.close(move model)
         assert model.speculative_rounds() && !model.speculation.full_width_single
-        assert std.sync.Shared.with_mutex(st, { s =>
-            s.events.len() == 4u64 &&
-            s.events[0] == "init" &&
-            s.events[1] == "configure_mtp" &&
-            s.events[2] == "load_weight" &&
-            s.events[3] == "finalize"
-        })
+        assert std.sync.Shared.with_mutex(st, { s => s.events == ["init", "configure_mtp", "load_weight", "finalize"] })
 
         // General speculative batch API validates empty batch, bounds, and ticket metadata.
         let empty_sb = SpecRoundBatch.new()
@@ -402,6 +412,8 @@ test "from_dir configures Qwen4 MTP before weight load and validates speculative
             mut scnts.items.slice_mut(0u64, 2u64),
             mut ssfx.items.slice_mut(0u64, 2u64),
         )?
+        assert stoks == [200u32, 201u32, 202u32, 203u32, 204u32, 205u32, 206u32]
+        assert scnts == [2u32, 2u32] && ssfx == [1u32, 1u32]
     }
 }
 
@@ -538,17 +550,7 @@ test "offload and INT8 prefill reject non-Qwen4 or non-EXL3 checkpoints" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg_path = dir.join("config.json")?
         // Non-Qwen4 model WITH EXL3 quantization_config must still be rejected.
-        std.sys.write_text(cfg_path, r#"{
-            "model_type": "qwen3",
-            "vocab_size": 1000,
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 32,
-            "quantization_config": { "quant_method": "exl3" }
-        }"#)?
+        std.sys.write_text(cfg_path, SMALL_QWEN3.replace("}", r#","quantization_config":{"quant_method":"exl3"}}"#))?
         write_shard(dir.join("model.safetensors")?, "a")?
         assert_qwen4_features_rejected(dir.path())
         // Qwen4 model with non-EXL3 quantization_config must be rejected.
@@ -564,7 +566,8 @@ test "offload and INT8 prefill reject non-Qwen4 or non-EXL3 checkpoints" {
                 "layer_types": ["full_attention"],
                 "num_experts": 2,
                 "num_experts_per_tok": 1,
-                "moe_intermediate_size": 128
+                "moe_intermediate_size": 128,
+                "eos_token_id": 999
             },
             "quantization_config": { "quant_method": "awq" }
         }"#)?
@@ -1074,33 +1077,11 @@ priv fn test_qwen4_target_meta(num_layers: u32 = 40u32) -> ModelMeta {
         rope_theta: 10000000.0f32,
         tie_word_embeddings: 0u8,
     }
-    let q4 = Qwen4Config {
-        layer_is_full_mask: 8u64,
-        hc_count: 4u32,
-        hc_lowrank: 256u32,
-        linear_conv_kernel_dim: 4u32,
-        linear_num_key_heads: 16u32,
-        linear_num_value_heads: 32u32,
-        linear_key_head_dim: 128u32,
-        linear_value_head_dim: 128u32,
-        num_experts: 256u32,
-        num_experts_per_tok: 8u32,
-        moe_intermediate_size: 512u32,
-        shared_expert_intermediate_size: 512u32,
-        rotary_dim: 64u32,
-        indexer_n_heads: 4u32,
-        indexer_kv_heads: 1u32,
-        indexer_head_dim: 128u32,
-        indexer_budget: 2048u32,
-        indexer_compress_ratio: 4u32,
-        ple_layer_idx: 1i32,
-        ple_embed_dim: 2048u32,
-        ple_conv_kernel_size: 4u32,
-        ngram_size: 3u32,
-        heads_per_ngram: 8u32,
-        ple_eos_token_id: 248044u32,
-        output_gate_sigmoid: 1u8,
-    }
+    let q4 = test_qwen4_config()
+    q4.num_experts = 256u32
+    q4.num_experts_per_tok = 8u32
+    q4.ple_layer_idx = 1i32
+    q4.ple_eos_token_id = 248044u32
     ModelMeta {
         qwen4: .Some(q4),
         config: cfg,
@@ -1269,16 +1250,13 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
         assert (try parse_dflash2_config(bad, "bad.json", target)) is .Err(.InvalidConfig { .. })
     }
 
-    // Missing rope_parameters falls back to top-level rope_theta.
-    let no_rp = REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
-    "rope_theta": 10000000,
-    "partial_rotary_factor": 1.0,
-    "rope_type": "default",
-    "use_fope": false
-  },
-"#, "")
-    let df_no_rp = parse_dflash2_config(no_rp, "bad.json", target)?
-    assert df_no_rp.rope_theta == 10000000.0f32
+    let distinct = REAL_DFLASH2_CONFIG_JSON.replace(r#""max_window_layers": 5,
+  "rope_theta": 10000000"#, r#""max_window_layers": 5, "rope_theta": 2000000"#)
+        .replace(r#""rope_parameters": {
+    "rope_theta": 10000000"#, r#""rope_parameters": {"rope_theta": 3000000"#)
+    assert parse_dflash2_config(distinct, "config.json", target)?.rope_theta == 3000000.0f32
+    let no_rp = distinct.replace("rope_parameters", "unused")
+    assert parse_dflash2_config(no_rp, "config.json", target)?.rope_theta == 2000000.0f32
 
     // EAGLE3 / non-DFlash2 configs return false from parse_is_dflash2.
     assert !parse_is_dflash2(r#"{"model_type": "llama", "target_model_type": "qwen3_vl", "architectures": ["LlamaForCausalLM"]}"#, "config.json")?
@@ -1393,14 +1371,10 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         assert m_df.speculation.full_width_single && m_df.speculative_rounds()
         assert m_df.speculation.max_drafts == 7u32
         std.sync.Shared.with_mutex(st, { s =>
-            assert s.events.len() == 7u64
-            assert s.events[0] == "init"
-            assert s.events[1] == "configure_dflash2"
-            assert s.events[2] == "load_dflash2_weight"
-            assert s.events[3] == "load_weight"
-            assert s.events[4] == "load_weight"
-            assert s.events[5] == "load_weight"
-            assert s.events[6] == "finalize"
+            assert s.events == [
+                "init", "configure_dflash2", "load_dflash2_weight", "load_weight",
+                "load_weight", "load_weight", "finalize",
+            ]
             assert s.configured_wide_suffix
             let .Some(df) = s.configured_df else { assert false; return }
             assert df.block_size == 8u32 && df.num_target_layers == 5u32
@@ -1488,11 +1462,8 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         defer std.r#test.TempDir.close_quiet(move lora_dir)
         std.sys.write_text(lora_dir.join("adapter_config.json")?, r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"bias":"none"}"#)?
         let lhdr = r#"{"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#
-        let lraw = std.bytes.Bytes.new()
-        lraw.push_u64_le(lhdr.len())
-        lraw.push_str(lhdr)
-        lraw.push_u64_le(0u64)
-        std.sys.Fs.write(lora_dir.join("adapter_model.safetensors")?, std.bytes.Bytes.into_vec(move lraw))?
+        let lraw: [u8; 8] = [0u8; 8]
+        write_raw_safetensors(lora_dir.join("adapter_model.safetensors")?, lhdr, lraw)?
         let lmods: Vec<LoraModule> = [LoraModule { name: "a", path: lora_dir.path() }]
 
         for fp8 in [false, true] {
@@ -1534,6 +1505,50 @@ priv fn assert_load_invalid_config(move res: Result<LoadedModel, EngineError>) n
     }
 }
 
+test "small Qwen vocabularies use configured token IDs and require a reachable EOS" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.json")?
+        let no_bos = SMALL_QWEN3.replace("bos_token_id", "unused")
+        std.sys.write_text(path, no_bos)?
+        let small = inspect_model_meta(dir.path())?
+        assert small.eos_token_ids == [999u32] && small.bos_token_id == 999u32
+        let missing = no_bos.replace("eos_token_id", "unused_eos")
+        std.sys.write_text(path, missing)?
+        assert (try inspect_model_meta(dir.path())) is .Err(.InvalidConfig { msg }) && msg.contains("eos_token_id")
+        std.sys.write_text(path, missing.replace("1000", "151646"))?
+        let normal = inspect_model_meta(dir.path())?
+        assert normal.eos_token_ids == [151645u32] && normal.bos_token_id == 151643u32
+        let q4 = test_fitq_qwen4_config_json("").replace("eos_token_id", "unused_eos")
+        std.sys.write_text(path, q4)?
+        std.sys.write_text(dir.join("generation_config.json")?, r#"{"eos_token_id":[42,42,64]}"#)?
+        let meta = inspect_model_meta(dir.path())?
+        assert meta.eos_token_ids == [42u32, 64u32] && meta.bos_token_id == 1u32
+        assert meta.qwen4 is .Some(cfg) && cfg.ple_eos_token_id == 42u32
+    }
+}
+
+test "EXL3 PLE enforces the thread block limit only for active quantized tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.json")?
+        let exl3 = test_fitq_qwen4_config_json(r#"{"quant_method":"exl3"}"#)
+            .replace(r#""ple_embed_dim": 128"#, r#""ple_embed_dim": 32768"#)
+        std.sys.write_text(path, exl3)?
+        assert (try inspect_model_meta(dir.path())) is .Err(.InvalidConfig { msg }) && msg.contains("EXL3 PLE")
+        for valid in [
+            exl3.replace("32768", "16384"),
+            exl3.replace("ple_layer_ids", "unused"),
+            exl3.replace(r#""exl3""#, r#""fitq","version":"2.0","tile_order":"input_major","manifest":"fitq_manifest.json""#),
+        ] {
+            std.sys.write_text(path, valid)?
+            let _ = inspect_model_meta(dir.path())?
+        }
+    }
+}
+
 test "model config rejects out-of-range EOS/BOS IDs and PLE n-gram multiplication overflow" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -1542,18 +1557,7 @@ test "model config rejects out-of-range EOS/BOS IDs and PLE n-gram multiplicatio
         let gen_path = dir.join("generation_config.json")?
 
         // Valid boundary: vocab_size - 1 accepted.
-        let base_q3 = r#"{
-            "model_type": "qwen3",
-            "vocab_size": 1000,
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 32,
-            "eos_token_id": 999,
-            "bos_token_id": 0
-        }"#
+        let base_q3 = SMALL_QWEN3.replace(r#""bos_token_id": 1"#, r#""bos_token_id": 0"#)
         std.sys.write_text(cfg_path, base_q3)?
         let meta = load_config_json(cfg_path, 64u32)?
         assert meta.eos_token_ids == [999u32] && meta.bos_token_id == 0u32
@@ -1641,18 +1645,7 @@ test "LoadedModel.from_meta reuses inspected metadata without re-reading config.
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg_path = dir.join("config.json")?
-        std.sys.write_text(cfg_path, r#"{
-            "model_type": "qwen3",
-            "vocab_size": 1000,
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 32,
-            "eos_token_id": 999,
-            "bos_token_id": 1
-        }"#)?
+        std.sys.write_text(cfg_path, SMALL_QWEN3)?
         write_shard(dir.join("model.safetensors")?, "a")?
         let probe = inspect_model_meta(dir.path())?
         std.sys.Fs.remove(cfg_path)?
@@ -1942,18 +1935,7 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
         })
 
         // 4. Non-Qwen4 checkpoint + Auto -> succeeds with zero offload and never calls embed hook.
-        std.sys.write_text(dir.join("config.json")?, r#"{
-            "model_type": "qwen3",
-            "vocab_size": 1000,
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 32,
-            "eos_token_id": 999,
-            "bos_token_id": 1
-        }"#)?
+        std.sys.write_text(dir.join("config.json")?, SMALL_QWEN3)?
         let st_q3 = std.sync.Shared.new_mutex(AutoOffloadState { free_vram: .Some(1u64 * MIB_BYTES) })
         defer std.sync.Shared.release_mutex(move st_q3)
         provide { AutoOffloadRunnerWeights(st_q3), FakeRunner } {

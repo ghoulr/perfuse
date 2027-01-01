@@ -11,38 +11,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace grouped_prefill {
 
 using fp16 = __half;
+using tiered_cache::check_tiered_cuda;
 
-// ============================================================================
-// Phase 5: Model-Agnostic Adaptive Layer-Grouped Prefill
-//
-// Eliminates PCIe cold KV readbacks during ultra-long cold / suffix prefill
-// (when context exceeds single-layer GPU hot KV capacity) by temporarily
-// pooling the unified contiguous GPU KV HBM across K <= num_kv_layers active
-// KV layers per group and staging only the compact inter-group residual
-// streams in host RAM (FP32 preferred, FP16 fallback, clean non-OOM decline).
-//
-// Invariants:
-//   1. Driven purely by `sparse_index::LayerTopologyDesc` + runtime capacity
-//      (zero hardcoded layer counts or model names).
-//   2. Zero extra persistent VRAM: reuses `TieredKvGpuPool` (`0` extra bytes)
-//      and allocates temporary grouped metadata + host staging strictly within
-//      RAII scopes freed immediately on exit or exception.
-//   3. Direct-write pre-claim when `need_slots <= group_gpu_slots`: pre-maps
-//      all `0..need_slots-1` sub-slots into the expanded GPU pool before chunk 0
-//      (copying existing prefix `[0..start_ctx)` once if `start_ctx > 0`), so
-//      `write_attention_cache` writes directly to BOTH Host and GPU in one pass
-//      with ZERO H2D promote copies and ZERO PCIe readbacks!
-//   4. Overflow fallback when `need_slots > group_gpu_slots`: pre-claims each
-//      chunk's newly written sub-slots via Clock-LRU before write-through and
-//      falls back seamlessly to normal Clock-LRU + Mapped Host reads.
-// ============================================================================
-
+// Layer groups share the entire GPU KV pool. Between groups, host staging
+// preserves FP32 residuals when possible and rounds to FP16 under memory pressure.
 enum class ResidualStagingMode : uint8_t {
     None = 0,
     Fp32 = 1,
@@ -62,8 +39,6 @@ struct GroupedPrefillPlan {
     ResidualStagingMode staging_mode = ResidualStagingMode::None;
     int max_kv_per_group = 0;
     int need_slots = 0;
-    int single_layer_gpu_slots = 0;
-    int total_gpu_slots = 0;
     size_t staging_bytes = 0;
     std::vector<LayerGroup> groups;
 };
@@ -87,9 +62,7 @@ struct GroupedPrefillPlanner {
         if (!tiered_kv_active || !qsa_active) return out;
         if (topo.num_layers <= 0 || topo.num_kv_layers <= 1) return out;
         if (single_layer_gpu_slots <= 0 || slot_tokens <= 0 || chunk_size == 0u) return out;
-        if (total_tokens == 0u || static_cast<uint64_t>(total_tokens) < 2ULL * static_cast<uint64_t>(chunk_size)) {
-            return out;
-        }
+        if (total_tokens < 2ULL * chunk_size) return out;
         if (topo.residual_bytes_per_token == 0u || (topo.residual_bytes_per_token % sizeof(float)) != 0u) {
             return out;
         }
@@ -104,14 +77,11 @@ struct GroupedPrefillPlanner {
 
         const int64_t total_gpu_slots_64 =
             static_cast<int64_t>(topo.num_kv_layers) * static_cast<int64_t>(single_layer_gpu_slots);
-        if (total_gpu_slots_64 <= 0 || total_gpu_slots_64 > static_cast<int64_t>(INT32_MAX)) {
-            return out;
-        }
+        if (total_gpu_slots_64 > INT32_MAX) return out;
 
         const int need_slots = static_cast<int>(need_slots_64);
         const int total_gpu_slots = static_cast<int>(total_gpu_slots_64);
-        int K = static_cast<int>(total_gpu_slots_64 / static_cast<int64_t>(need_slots));
-        K = std::max(1, std::min(K, topo.num_kv_layers));
+        const int K = std::max(1, total_gpu_slots / need_slots);
 
         // Check host memory budget for inter-group residual staging (50% FP32, 70% FP16, else decline).
         if (host_avail_bytes == 0ULL) return out;
@@ -141,60 +111,28 @@ struct GroupedPrefillPlanner {
         uint32_t cur_start = 0u;
         int cur_kv_start = 0;
         int cur_kv_count = 0;
+        auto append_group = [&](uint32_t end) {
+            groups.push_back({cur_start, end, cur_kv_start, cur_kv_count, total_gpu_slots / cur_kv_count});
+            cur_start = end;
+            cur_kv_start += cur_kv_count;
+            cur_kv_count = 0;
+        };
         for (int l = 0; l < topo.num_layers; ++l) {
-            if (topo.needs_kv[l]) {
-                ++cur_kv_count;
-                if (cur_kv_count == K) {
-                    LayerGroup g{};
-                    g.l_start = cur_start;
-                    g.l_end = static_cast<uint32_t>(l + 1);
-                    g.kv_start = cur_kv_start;
-                    g.kv_count = cur_kv_count;
-                    g.group_gpu_slots = total_gpu_slots / cur_kv_count;
-                    groups.push_back(g);
-                    cur_start = static_cast<uint32_t>(l + 1);
-                    cur_kv_start += cur_kv_count;
-                    cur_kv_count = 0;
-                }
-            }
+            if (topo.needs_kv[l] && ++cur_kv_count == K) append_group(l + 1);
         }
-        if (cur_start < static_cast<uint32_t>(topo.num_layers)) {
-            if (cur_kv_count > 0) {
-                LayerGroup g{};
-                g.l_start = cur_start;
-                g.l_end = static_cast<uint32_t>(topo.num_layers);
-                g.kv_start = cur_kv_start;
-                g.kv_count = cur_kv_count;
-                g.group_gpu_slots = total_gpu_slots / cur_kv_count;
-                groups.push_back(g);
-            } else if (!groups.empty()) {
-                groups.back().l_end = static_cast<uint32_t>(topo.num_layers);
-            }
-        }
-
+        if (cur_kv_count > 0) append_group(topo.num_layers);
         if (groups.size() < 2u) return out;
+        groups.back().l_end = topo.num_layers;
 
         out.eligible = true;
         out.staging_mode = mode;
         out.max_kv_per_group = K;
         out.need_slots = need_slots;
-        out.single_layer_gpu_slots = single_layer_gpu_slots;
-        out.total_gpu_slots = total_gpu_slots;
         out.staging_bytes = staging_bytes;
         out.groups = std::move(groups);
         return out;
     }
 };
-
-inline void check_grouped_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
-    }
-}
-
-// ============================================================================
-// Stream Conversion & Direct-Write Pre-Claim Kernels
-// ============================================================================
 
 __global__ void residual_f32_to_f16_kernel(
     const float* __restrict__ src,
@@ -409,7 +347,7 @@ inline void launch_preclaim_all_and_copy_prefix(
     const unsigned grid_claim = static_cast<unsigned>((need_slots + 255) / 256);
     grouped_preclaim_all_kernel<<<grid_claim, 256, 0, stream>>>(
         view, d_block_table, num_blocks, need_slots);
-    check_grouped_cuda(cudaGetLastError(), "grouped_preclaim_all_kernel");
+    check_tiered_cuda(cudaGetLastError(), "grouped_preclaim_all_kernel");
 
     if (start_ctx_len > 0u) {
         const int eff_st = (view.slot_tokens > 0) ? view.slot_tokens : view.block_size;
@@ -421,7 +359,7 @@ inline void launch_preclaim_all_and_copy_prefix(
             std::min<int>(prefix_slots, tiered_cache::PROMOTE_COPY_GRID));
         grouped_copy_prefix_kernel<<<grid_copy, 256, 0, stream>>>(
             view, prefix_slots, u4_per_plane_slot);
-        check_grouped_cuda(cudaGetLastError(), "grouped_copy_prefix_kernel");
+        check_tiered_cuda(cudaGetLastError(), "grouped_copy_prefix_kernel");
     }
 }
 
@@ -435,12 +373,8 @@ inline void launch_claim_chunk_slots(
 ) {
     grouped_claim_chunk_slots_kernel<<<1, 256, 0, stream>>>(
         view, query_starts, context_lens, block_table, max_blocks_per_seq);
-    check_grouped_cuda(cudaGetLastError(), "grouped_claim_chunk_slots_kernel");
+    check_tiered_cuda(cudaGetLastError(), "grouped_claim_chunk_slots_kernel");
 }
-
-// ============================================================================
-// RAII Host Inter-Group Residual Staging (Zero-Leak, Double-Buffered Bounce)
-// ============================================================================
 
 class HostResidualStaging {
 public:
@@ -456,11 +390,7 @@ public:
     size_t d2h_off[2] = {0, 0};
     size_t d2h_bytes[2] = {0, 0};
 
-    ResidualStagingMode mode = ResidualStagingMode::None;
-    size_t total_tokens = 0;
-    size_t residual_elems = 0;
     size_t row_bytes = 0;
-    size_t max_chunk_tokens = 0;
 
     HostResidualStaging() = default;
     ~HostResidualStaging() { reset(); }
@@ -490,22 +420,18 @@ public:
         host_buf = static_cast<uint8_t*>(raw_host);
 
         try {
-            check_grouped_cuda(cudaMallocHost(&bounce_in, chunk_bytes), "alloc grouped bounce_in");
+            check_tiered_cuda(cudaMallocHost(&bounce_in, chunk_bytes), "alloc grouped bounce_in");
             for (int b = 0; b < 2; ++b) {
-                check_grouped_cuda(cudaMallocHost(&bounce_out[b], chunk_bytes), "alloc grouped bounce_out");
-                check_grouped_cuda(cudaEventCreateWithFlags(&d2h_done[b], cudaEventDisableTiming),
+                check_tiered_cuda(cudaMallocHost(&bounce_out[b], chunk_bytes), "alloc grouped bounce_out");
+                check_tiered_cuda(cudaEventCreateWithFlags(&d2h_done[b], cudaEventDisableTiming),
                                    "create grouped d2h_done");
             }
-            check_grouped_cuda(cudaEventCreateWithFlags(&h2d_done, cudaEventDisableTiming),
+            check_tiered_cuda(cudaEventCreateWithFlags(&h2d_done, cudaEventDisableTiming),
                                "create grouped h2d_done");
             if (staging_mode == ResidualStagingMode::Fp16) {
-                check_grouped_cuda(cudaMalloc(&dev_fp16, chunk_bytes), "alloc grouped dev_fp16");
+                check_tiered_cuda(cudaMalloc(&dev_fp16, chunk_bytes), "alloc grouped dev_fp16");
             }
-            mode = staging_mode;
-            total_tokens = n_tokens;
-            residual_elems = res_elems;
             row_bytes = r_bytes;
-            max_chunk_tokens = chunk_cap;
             return true;
         } catch (...) {
             reset();
@@ -516,26 +442,20 @@ public:
     void upload_chunk(cudaStream_t stream, size_t tok_off, size_t ct, float* dst_streams_f32) {
         if (ct == 0) return;
         if (h2d_pending) {
-            check_grouped_cuda(cudaEventSynchronize(h2d_done), "sync grouped h2d_done");
+            check_tiered_cuda(cudaEventSynchronize(h2d_done), "sync grouped h2d_done");
             h2d_pending = false;
         }
         const size_t bytes = ct * row_bytes;
         std::memcpy(bounce_in, host_buf + tok_off * row_bytes, bytes);
-        if (mode == ResidualStagingMode::Fp32) {
-            check_grouped_cuda(cudaMemcpyAsync(dst_streams_f32, bounce_in, bytes,
-                                               cudaMemcpyHostToDevice, stream),
-                               "grouped upload fp32 streams");
-        } else {
-            check_grouped_cuda(cudaMemcpyAsync(dev_fp16, bounce_in, bytes,
-                                               cudaMemcpyHostToDevice, stream),
-                               "grouped upload fp16 streams");
-            const size_t n = ct * residual_elems;
-            const unsigned blocks = static_cast<unsigned>(
-                std::min<size_t>(4096u, std::max<size_t>(1u, ((n + 3u) / 4u + 255u) / 256u)));
-            residual_f16_to_f32_kernel<<<blocks, 256, 0, stream>>>(dev_fp16, dst_streams_f32, n);
-            check_grouped_cuda(cudaGetLastError(), "residual_f16_to_f32_kernel");
+        void* dst = dev_fp16 ? static_cast<void*>(dev_fp16) : dst_streams_f32;
+        check_tiered_cuda(cudaMemcpyAsync(dst, bounce_in, bytes, cudaMemcpyHostToDevice, stream),
+                          dev_fp16 ? "grouped upload fp16 streams" : "grouped upload fp32 streams");
+        if (dev_fp16) {
+            const size_t n = bytes / sizeof(fp16);
+            residual_f16_to_f32_kernel<<<conversion_blocks(n), 256, 0, stream>>>(dev_fp16, dst_streams_f32, n);
+            check_tiered_cuda(cudaGetLastError(), "residual_f16_to_f32_kernel");
         }
-        check_grouped_cuda(cudaEventRecord(h2d_done, stream), "record grouped h2d_done");
+        check_tiered_cuda(cudaEventRecord(h2d_done, stream), "record grouped h2d_done");
         h2d_pending = true;
     }
 
@@ -550,21 +470,16 @@ public:
         const int b = static_cast<int>(chunk_idx & 1u);
         flush_out_slot(b);
         const size_t bytes = ct * row_bytes;
-        if (mode == ResidualStagingMode::Fp32) {
-            check_grouped_cuda(cudaMemcpyAsync(bounce_out[b], src_streams_f32, bytes,
-                                               cudaMemcpyDeviceToHost, stream),
-                               "grouped download fp32 streams");
-        } else {
-            const size_t n = ct * residual_elems;
-            const unsigned blocks = static_cast<unsigned>(
-                std::min<size_t>(4096u, std::max<size_t>(1u, ((n + 3u) / 4u + 255u) / 256u)));
-            residual_f32_to_f16_kernel<<<blocks, 256, 0, stream>>>(src_streams_f32, dev_fp16, n);
-            check_grouped_cuda(cudaGetLastError(), "residual_f32_to_f16_kernel");
-            check_grouped_cuda(cudaMemcpyAsync(bounce_out[b], dev_fp16, bytes,
-                                               cudaMemcpyDeviceToHost, stream),
-                               "grouped download fp16 streams");
+        const void* src = src_streams_f32;
+        if (dev_fp16) {
+            const size_t n = bytes / sizeof(fp16);
+            residual_f32_to_f16_kernel<<<conversion_blocks(n), 256, 0, stream>>>(src_streams_f32, dev_fp16, n);
+            check_tiered_cuda(cudaGetLastError(), "residual_f32_to_f16_kernel");
+            src = dev_fp16;
         }
-        check_grouped_cuda(cudaEventRecord(d2h_done[b], stream), "record grouped d2h_done");
+        check_tiered_cuda(cudaMemcpyAsync(bounce_out[b], src, bytes, cudaMemcpyDeviceToHost, stream),
+                          dev_fp16 ? "grouped download fp16 streams" : "grouped download fp32 streams");
+        check_tiered_cuda(cudaEventRecord(d2h_done[b], stream), "record grouped d2h_done");
         d2h_pending[b] = true;
         d2h_off[b] = tok_off * row_bytes;
         d2h_bytes[b] = bytes;
@@ -577,7 +492,7 @@ public:
 
     void flush_all() {
         if (h2d_pending && h2d_done) {
-            check_grouped_cuda(cudaEventSynchronize(h2d_done), "flush grouped h2d_done");
+            check_tiered_cuda(cudaEventSynchronize(h2d_done), "flush grouped h2d_done");
             h2d_pending = false;
         }
         flush_downloads();
@@ -602,25 +517,22 @@ public:
         if (bounce_in) { cudaFreeHost(bounce_in); bounce_in = nullptr; }
         if (dev_fp16) { cudaFree(dev_fp16); dev_fp16 = nullptr; }
         if (host_buf) { std::free(host_buf); host_buf = nullptr; }
-        mode = ResidualStagingMode::None;
-        total_tokens = 0;
-        residual_elems = 0;
         row_bytes = 0;
-        max_chunk_tokens = 0;
     }
 
 private:
+    static unsigned conversion_blocks(size_t n) {
+        constexpr size_t elems_per_block = 256 * 4;
+        return static_cast<unsigned>(std::min<size_t>(4096, (n - 1) / elems_per_block + 1));
+    }
+
     void flush_out_slot(int b) {
         if (!d2h_pending[b]) return;
-        check_grouped_cuda(cudaEventSynchronize(d2h_done[b]), "sync grouped d2h_done");
+        check_tiered_cuda(cudaEventSynchronize(d2h_done[b]), "sync grouped d2h_done");
         std::memcpy(host_buf + d2h_off[b], bounce_out[b], d2h_bytes[b]);
         d2h_pending[b] = false;
     }
 };
-
-// ============================================================================
-// RAII Temporary Rebinding of TieredKvGpuPool Across Layer Groups
-// ============================================================================
 
 class GroupedKvSession {
 public:
@@ -640,7 +552,6 @@ public:
     int32_t* meta_g2v = nullptr;
     uint32_t* meta_ref = nullptr;
     uint32_t* meta_pin = nullptr;
-    int total_gpu_slots = 0;
     int bound_kv_start = -1;
     int bound_kv_count = 0;
     bool active_session = false;
@@ -663,13 +574,12 @@ public:
         layers = &kv_layers;
         pool = &gpu_pool;
         stream = compute_stream;
-        total_gpu_slots = gpu_pool.total_gpu_slots;
 
         try {
-            const size_t n_slots = static_cast<size_t>(total_gpu_slots);
-            check_grouped_cuda(cudaMalloc(&meta_g2v, n_slots * sizeof(int32_t)), "alloc grouped meta_g2v");
-            check_grouped_cuda(cudaMalloc(&meta_ref, n_slots * sizeof(uint32_t)), "alloc grouped meta_ref");
-            check_grouped_cuda(cudaMalloc(&meta_pin, n_slots * sizeof(uint32_t)), "alloc grouped meta_pin");
+            const size_t n_slots = static_cast<size_t>(gpu_pool.total_gpu_slots);
+            check_tiered_cuda(cudaMalloc(&meta_g2v, n_slots * sizeof(int32_t)), "alloc grouped meta_g2v");
+            check_tiered_cuda(cudaMalloc(&meta_ref, n_slots * sizeof(uint32_t)), "alloc grouped meta_ref");
+            check_tiered_cuda(cudaMalloc(&meta_pin, n_slots * sizeof(uint32_t)), "alloc grouped meta_pin");
 
             saved.resize(kv_layers.size());
             for (size_t i = 0; i < kv_layers.size(); ++i) {
@@ -698,11 +608,11 @@ public:
         }
         const int g_slots = grp.group_gpu_slots;
         const size_t used_slots = static_cast<size_t>(grp.kv_count) * static_cast<size_t>(g_slots);
-        check_grouped_cuda(cudaMemsetAsync(meta_g2v, 0xFF, used_slots * sizeof(int32_t), stream),
+        check_tiered_cuda(cudaMemsetAsync(meta_g2v, 0xFF, used_slots * sizeof(int32_t), stream),
                            "clear grouped meta_g2v");
-        check_grouped_cuda(cudaMemsetAsync(meta_ref, 0, used_slots * sizeof(uint32_t), stream),
+        check_tiered_cuda(cudaMemsetAsync(meta_ref, 0, used_slots * sizeof(uint32_t), stream),
                            "clear grouped meta_ref");
-        check_grouped_cuda(cudaMemsetAsync(meta_pin, 0, used_slots * sizeof(uint32_t), stream),
+        check_tiered_cuda(cudaMemsetAsync(meta_pin, 0, used_slots * sizeof(uint32_t), stream),
                            "clear grouped meta_pin");
 
         for (int j = 0; j < grp.kv_count; ++j) {
@@ -715,12 +625,12 @@ public:
             ly.ref_bits = meta_ref + off;
             ly.pin_epoch = meta_pin + off;
             ly.num_gpu_slots = g_slots;
-            check_grouped_cuda(cudaMemsetAsync(ly.virt_to_gpu, 0xFF,
+            check_tiered_cuda(cudaMemsetAsync(ly.virt_to_gpu, 0xFF,
                                                static_cast<size_t>(ly.num_virt_slots) * sizeof(int32_t), stream),
                                "clear grouped layer virt_to_gpu");
-            check_grouped_cuda(cudaMemsetAsync(ly.clock_hand, 0, sizeof(uint32_t), stream), "clear grouped clock_hand");
-            check_grouped_cuda(cudaMemsetAsync(ly.cur_epoch, 0, sizeof(uint32_t), stream), "clear grouped cur_epoch");
-            check_grouped_cuda(cudaMemsetAsync(ly.cache_bonus, 0, sizeof(float), stream), "clear grouped cache_bonus");
+            check_tiered_cuda(cudaMemsetAsync(ly.clock_hand, 0, sizeof(uint32_t), stream), "clear grouped clock_hand");
+            check_tiered_cuda(cudaMemsetAsync(ly.cur_epoch, 0, sizeof(uint32_t), stream), "clear grouped cur_epoch");
+            check_tiered_cuda(cudaMemsetAsync(ly.cache_bonus, 0, sizeof(float), stream), "clear grouped cache_bonus");
         }
         bound_kv_start = grp.kv_start;
         bound_kv_count = grp.kv_count;
@@ -733,25 +643,30 @@ public:
             (*layers)[i].clear_gpu_mapping_async(stream);
         }
         // Ensure all grouped kernels finish reading meta_* before freeing temporary device memory.
-        check_grouped_cuda(cudaStreamSynchronize(stream), "sync stream before freeing grouped kv meta");
+        check_tiered_cuda(cudaStreamSynchronize(stream), "sync stream before freeing grouped kv meta");
         free_meta();
         active_session = false;
     }
 
 private:
+    void restore_layer(size_t i) noexcept {
+        auto& ly = (*layers)[i];
+        const auto& sv = saved[i];
+        ly.gpu_k = sv.gpu_k;
+        ly.gpu_v = sv.gpu_v;
+        ly.gpu_to_virt = sv.gpu_to_virt;
+        ly.ref_bits = sv.ref_bits;
+        ly.pin_epoch = sv.pin_epoch;
+        ly.num_gpu_slots = sv.num_gpu_slots;
+    }
+
     void unbind_current() {
         if (!layers || bound_kv_start < 0 || bound_kv_count <= 0) return;
         for (int j = 0; j < bound_kv_count; ++j) {
             const int k = bound_kv_start + j;
             auto& ly = (*layers)[static_cast<size_t>(k)];
-            const auto& sv = saved[static_cast<size_t>(k)];
-            ly.gpu_k = sv.gpu_k;
-            ly.gpu_v = sv.gpu_v;
-            ly.gpu_to_virt = sv.gpu_to_virt;
-            ly.ref_bits = sv.ref_bits;
-            ly.pin_epoch = sv.pin_epoch;
-            ly.num_gpu_slots = sv.num_gpu_slots;
-            check_grouped_cuda(cudaMemsetAsync(ly.virt_to_gpu, 0xFF,
+            restore_layer(k);
+            check_tiered_cuda(cudaMemsetAsync(ly.virt_to_gpu, 0xFF,
                                                static_cast<size_t>(ly.num_virt_slots) * sizeof(int32_t), stream),
                                "unbind grouped layer virt_to_gpu");
         }
@@ -762,14 +677,7 @@ private:
     void restore_layer_pointers() noexcept {
         if (!layers || saved.size() != layers->size()) return;
         for (size_t i = 0; i < layers->size(); ++i) {
-            auto& ly = (*layers)[i];
-            const auto& sv = saved[i];
-            ly.gpu_k = sv.gpu_k;
-            ly.gpu_v = sv.gpu_v;
-            ly.gpu_to_virt = sv.gpu_to_virt;
-            ly.ref_bits = sv.ref_bits;
-            ly.pin_epoch = sv.pin_epoch;
-            ly.num_gpu_slots = sv.num_gpu_slots;
+            restore_layer(i);
         }
         bound_kv_start = -1;
         bound_kv_count = 0;
@@ -779,7 +687,6 @@ private:
         if (meta_g2v) { cudaFree(meta_g2v); meta_g2v = nullptr; }
         if (meta_ref) { cudaFree(meta_ref); meta_ref = nullptr; }
         if (meta_pin) { cudaFree(meta_pin); meta_pin = nullptr; }
-        total_gpu_slots = 0;
     }
 
     void teardown_noexcept() noexcept {

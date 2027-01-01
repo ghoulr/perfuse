@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu_compat.cuh"
+#include "mma.cuh"
 
 namespace attention {
 struct TreePath {
@@ -196,48 +196,13 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
     }
 }
 
-__device__ __forceinline__ void cp_async_cg(void* smem_ptr, const void* gmem_ptr) {
-#if defined(__HIP_PLATFORM_AMD__)
-    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-#else
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr) : "memory");
-#endif
-}
-
-__device__ __forceinline__ void cp_async_cg_z(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
-#if defined(__HIP_PLATFORM_AMD__)
-    if (src_bytes >= 16) {
-        *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-    } else if (src_bytes <= 0) {
-        *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
-    } else {
-        auto* dst = reinterpret_cast<uint8_t*>(smem_ptr);
-        const auto* src = reinterpret_cast<const uint8_t*>(gmem_ptr);
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) dst[i] = (i < src_bytes) ? src[i] : 0u;
-    }
-#else
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
-#endif
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-#if !defined(__HIP_PLATFORM_AMD__)
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
-}
-
 __device__ __forceinline__ void wait_for_tile() {
-#if !defined(__HIP_PLATFORM_AMD__)
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-#endif
+    cuda_mma::cp_async_wait<0>();
     __syncthreads();
 }
 
-__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
 #if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = lane >> 2;
     const int col_pair = lane & 3;
@@ -250,12 +215,10 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t
     r1 = load_m(1);
     r2 = load_m(2);
     r3 = load_m(3);
-#else
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-#endif
 }
+#else
+using cuda_mma::ldmatrix_x4;
+#endif
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -265,7 +228,7 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, ui
     r2 = transpose(r2);
     r3 = transpose(r3);
 #else
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    uint32_t addr = cuda_mma::smem_u32(smem_ptr);
     asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 #endif
@@ -307,8 +270,8 @@ __device__ __forceinline__ void load_kv_tile(
             } else {
                 const T* base = cache + (size_t(block) * kv_heads + head) * 16 * 128;
                 const auto* src = reinterpret_cast<const uint4*>(base) + row * 16 + c;
-                if constexpr (Masked) cp_async_cg_z(dst, src, valid ? 16 : 0);
-                else cp_async_cg(dst, src);
+                if constexpr (Masked) cuda_mma::cp_async_cg_16_zfill(dst, src, valid ? 16 : 0);
+                else cuda_mma::cp_async_cg_16(dst, src);
             }
         }
     }
@@ -484,11 +447,11 @@ __global__ void paged_prefill(const T* __restrict__ query,
                 int smem_r = g * Rows + local_r;
                 int tok = base + min(local_r, tile_tokens - 1);
                 const uint4* src = reinterpret_cast<const uint4*>(q_ptr + size_t(tok) * q_stride);
-                cp_async_cg(&smem.kv.v[smem_r][c ^ (smem_r & 7)], src + c);
+                cuda_mma::cp_async_cg_16(&smem.kv.v[smem_r][c ^ (smem_r & 7)], src + c);
             }
         }
         load_kv_tile<true, T, Int4>(smem.kv.k, keys, table, 0, limit, kv_head, kv_heads, path);
-        cp_async_commit();
+        cuda_mma::cp_async_commit();
         wait_for_tile();
     }
 
@@ -502,7 +465,7 @@ __global__ void paged_prefill(const T* __restrict__ query,
     auto run_step = [&](int iter, auto masked_tag) __attribute__((always_inline)) {
         constexpr bool Masked = decltype(masked_tag)::value;
         load_kv_tile<Masked, T, Int4>(smem.kv.v, values, table, iter, limit, kv_head, kv_heads, path);
-        cp_async_commit();
+        cuda_mma::cp_async_commit();
 
         const int kv_sub = k_split * (chunks * 16);
         const int kv_start = iter * 64 + kv_sub;
@@ -529,7 +492,7 @@ __global__ void paged_prefill(const T* __restrict__ query,
             } else {
                 load_kv_tile<true, T, Int4>(smem.kv.k, keys, table, iter + 1, limit, kv_head, kv_heads, path);
             }
-            cp_async_commit();
+            cuda_mma::cp_async_commit();
         }
 
         if (warp_active) {
@@ -586,7 +549,7 @@ __global__ void verify(const T* q, const T* k, const T* v, const uint32_t* conte
                        Partial* partials, int kv_heads, const TreePath* paths, int width, int stride) {
     int seq = blockIdx.z;
     int prefix = int(contexts[seq])-1;
-    if (blockIdx.y > (prefix+15)/16) return;
+    if (int(blockIdx.y) > (prefix+15)/16) return;
     int head = blockIdx.x*Group, heads = gridDim.x*Group;
     size_t offset = size_t(head/(heads/kv_heads))*16*128;
     static_assert(TreePath::capacity == 16);

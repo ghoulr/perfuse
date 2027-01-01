@@ -59,27 +59,7 @@ struct SamplingWorkspaceView {
     int max_groups = 0;
 };
 
-template<class T>
-__device__ __forceinline__ uint16_t to_ordered(T x) {
-    constexpr bool half = std::is_same_v<T, __half>;
-    constexpr uint16_t inf = half ? 0x7c00u : 0x7f80u;
-    uint16_t raw;
-    if constexpr (half) raw = __half_as_ushort(x);
-    else raw = __bfloat16_as_ushort(x);
-    if ((raw & 0x7FFFu) > inf) {
-        raw = 0x8000u | inf; // map NaN to -inf
-    } else if (raw == 0x8000u) {
-        raw = 0x0000u; // normalize -0.0 to +0.0
-    }
-    return (raw & 0x8000u) ? static_cast<uint16_t>(~raw) : static_cast<uint16_t>(raw | 0x8000u);
-}
-
-template<class T>
-__device__ __forceinline__ float ordered_to_float(uint16_t ord) {
-    uint16_t raw = (ord & 0x8000u) ? static_cast<uint16_t>(ord & 0x7FFFu) : static_cast<uint16_t>(~ord);
-    if constexpr (std::is_same_v<T, __half>) return __half2float(__ushort_as_half(raw));
-    else return __bfloat162float(__ushort_as_bfloat16(raw));
-}
+#include "ordered_float.cuh"
 
 __device__ __forceinline__ bool is_greedy_temperature(float temperature) {
     return !(temperature > 0.0f);
@@ -109,11 +89,20 @@ __device__ __forceinline__ bool is_pack8_aligned(const T* ptr, int count) {
     return ((reinterpret_cast<uintptr_t>(ptr) & (alignof(Pack8<T>) - 1u)) == 0u) && ((count & 7) == 0);
 }
 
-// Deterministic 40-bit unsigned fixed-point quantization of exp((x - max) / T) in [0, 1].
-__device__ __forceinline__ uint64_t quantize_weight_u40(float w) {
+// Keep 40 fractional bits unless a row of unit weights could overflow uint64_t.
+__device__ __forceinline__ float top_p_scale(int count) {
+    const int bits = min(40, 32 + __clz(count));
+    return static_cast<float>(1ULL << bits);
+}
+
+__device__ __forceinline__ uint64_t quantize_weight(float w, float scale) {
     if (!(w > 0.0f)) return 0ULL;
-    if (w >= 1.0f) return (1ULL << 40);
-    return static_cast<uint64_t>(__float2ull_rn(w * 1099511627776.0f));
+    return __float2ull_rn(fminf(w, 1.0f) * scale);
+}
+
+__device__ __forceinline__ uint64_t top_p_rank(float top_p, uint64_t total) {
+    const uint64_t rank = static_cast<uint64_t>(ceil(static_cast<double>(top_p) * total));
+    return rank == 0 ? 1 : (rank > total ? total : rank);
 }
 
 // ============================================================================
@@ -431,15 +420,8 @@ __device__ __forceinline__ void warp_qsum_add(
     }
 }
 
-__device__ __forceinline__ double warp_reduce_sum_f64(double v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-__device__ __forceinline__ uint32_t warp_reduce_sum_u32(uint32_t v) {
+template<class T>
+__device__ __forceinline__ T warp_sum_down(T v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_down_sync(0xFFFFFFFFu, v, off);
@@ -474,8 +456,7 @@ __device__ __forceinline__ void bitonic_sort_cands_64(TopKCand* s_cands) {
     }
 }
 
-// Builds exact normalized candidate probabilities using identical weight & U40 Top-P semantics
-// as `prepare_filtered_dist` so fast and general paths are bit-for-bit identical across all G.
+// Candidate lists always fit the full 40-bit fixed-point scale.
 template<class T>
 __device__ __forceinline__ int finalize_candidate_dist(
     TopKCand* s_cands,
@@ -509,30 +490,21 @@ __device__ __forceinline__ int finalize_candidate_dist(
     if (threadIdx.x == 0) {
         int kept = count;
         if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            constexpr float scale = 0x1p40f;
             uint64_t total_q = 0ULL;
             for (int i = 0; i < count; ++i) {
-                total_q += quantize_weight_u40(static_cast<float>(s_probs[i]));
+                total_q += quantize_weight(static_cast<float>(s_probs[i]), scale);
             }
             if (total_q > 0ULL) {
-                double cutoff_d = static_cast<double>(sp.top_p) * static_cast<double>(total_q);
-                uint64_t cutoff_q = static_cast<uint64_t>(ceil(cutoff_d));
-                if (cutoff_q == 0ULL) cutoff_q = 1ULL;
-                if (cutoff_q > total_q) cutoff_q = total_q;
+                const uint64_t cutoff_q = top_p_rank(sp.top_p, total_q);
                 uint64_t cum_q = 0ULL;
-                int last_nz = 0;
-                bool found = false;
                 for (int i = 0; i < count; ++i) {
-                    uint64_t q = quantize_weight_u40(static_cast<float>(s_probs[i]));
-                    if (q == 0ULL) continue;
-                    last_nz = i + 1;
-                    cum_q += q;
+                    cum_q += quantize_weight(static_cast<float>(s_probs[i]), scale);
                     if (cum_q >= cutoff_q) {
                         kept = i + 1;
-                        found = true;
                         break;
                     }
                 }
-                if (!found && last_nz > 0) kept = last_nz;
             }
         }
         double total = 0.0;
@@ -556,13 +528,16 @@ __device__ __forceinline__ uint32_t sample_from_candidates_t0(
     const double* s_probs,
     int count,
     double u,
-    uint32_t exclude_idx = UINT32_MAX
+    uint32_t exclude_idx = UINT32_MAX,
+    bool* invalid_mass = nullptr
 ) {
     double total = 0.0;
     for (int i = 0; i < count; ++i) {
         if (s_cands[i].idx != exclude_idx) total += s_probs[i];
     }
-    if (!(total > 0.0)) return s_cands[0].idx;
+    const bool invalid = !(total > 0.0) || !isfinite(total);
+    if (invalid_mass) *invalid_mass = invalid;
+    if (invalid) return s_cands[0].idx;
     double target = u * total;
     double acc = 0.0;
     uint32_t picked = s_cands[0].idx;
@@ -596,6 +571,38 @@ __device__ __forceinline__ bool dist_keeps(uint16_t ord, uint32_t idx, const Fil
     return (ord > d.p_thresh_ord) || (ord == d.p_thresh_ord && idx <= d.eq_cutoff_idx);
 }
 
+__device__ __forceinline__ void reduce_argmax(
+    float best_val, uint32_t best_idx, float* s_vals, uint32_t* s_idxs
+) {
+    s_vals[threadIdx.x] = best_val;
+    s_idxs[threadIdx.x] = best_idx;
+    __syncthreads();
+    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            float ov = s_vals[threadIdx.x + stride];
+            uint32_t oi = s_idxs[threadIdx.x + stride];
+            if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_idxs[threadIdx.x])) {
+                s_vals[threadIdx.x] = ov;
+                s_idxs[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<class Pack>
+__device__ __forceinline__ void argmax_pack(
+    const Pack& pack, uint32_t base, float& best_val, uint32_t& best_idx
+) {
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f = unpack2(pack.v[k]);
+        uint32_t idx0 = base + static_cast<uint32_t>(2 * k);
+        if (f.x > best_val) { best_val = f.x; best_idx = idx0; }
+        if (f.y > best_val) { best_val = f.y; best_idx = idx0 + 1u; }
+    }
+}
+
 template<class T>
 __device__ __forceinline__ void row_argmax_256(
     const T* __restrict__ row,
@@ -610,15 +617,8 @@ __device__ __forceinline__ void row_argmax_256(
         int vecs = vocab_size >> 3;
         const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
         for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-            Pack8<T> pack = rv[i];
-            uint32_t base = static_cast<uint32_t>(i << 3);
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float2 f = unpack2(pack.v[k]);
-                uint32_t idx0 = base + static_cast<uint32_t>(2 * k);
-                if (f.x > best_val) { best_val = f.x; best_idx = idx0; }
-                if (f.y > best_val) { best_val = f.y; best_idx = idx0 + 1u; }
-            }
+            const Pack8<T> pack = rv[i];
+            argmax_pack(pack, static_cast<uint32_t>(i << 3), best_val, best_idx);
         }
     } else {
         for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
@@ -627,40 +627,22 @@ __device__ __forceinline__ void row_argmax_256(
         }
     }
 
-    s_vals[threadIdx.x] = best_val;
-    s_idxs[threadIdx.x] = best_idx;
-    __syncthreads();
-
-    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            float ov = s_vals[threadIdx.x + stride];
-            uint32_t oi = s_idxs[threadIdx.x + stride];
-            if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_idxs[threadIdx.x])) {
-                s_vals[threadIdx.x] = ov;
-                s_idxs[threadIdx.x] = oi;
-            }
-        }
-        __syncthreads();
-    }
+    reduce_argmax(best_val, best_idx, s_vals, s_idxs);
 }
 
 // Return the bin containing the one-based rank, leaving its rank within that bin.
-__device__ __forceinline__ uint32_t select_radix_bin(const uint32_t* hist, uint32_t& rank) {
-    uint32_t cum = 0u;
+template<class Bin, class Rank>
+__device__ __forceinline__ uint32_t select_radix_bin(const Bin* hist, Rank& rank) {
     for (int bin = 255; bin >= 0; --bin) {
-        if (cum + hist[bin] >= rank) {
-            rank -= cum;
-            return static_cast<uint32_t>(bin);
-        }
-        cum += hist[bin];
+        if (hist[bin] >= rank) return static_cast<uint32_t>(bin);
+        rank -= hist[bin];
     }
     return 0u;
 }
 
-template<class T>
-__device__ __forceinline__ void topk_high_histogram(const T* row, int row_len, uint32_t* s_hist) {
-    s_hist[threadIdx.x] = 0u;
-    __syncthreads();
+// Round up to whole warps so every lane participates in each histogram vote.
+template<class T, class Add>
+__device__ __forceinline__ void scan_radix_row(const T* row, int row_len, Add add) {
     if (is_pack8_aligned(row, row_len)) {
         const int vecs = row_len >> 3;
         const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
@@ -672,18 +654,31 @@ __device__ __forceinline__ void topk_high_histogram(const T* row, int row_len, u
             const T* elems = reinterpret_cast<const T*>(&pack);
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(elems[k]) >> 8) : 0u;
-                warp_hist_add(s_hist, bin, valid);
+                add(valid ? to_ordered(elems[k]) : 0u, valid);
             }
         }
     } else {
         const int limit = ((row_len + 31) & ~31);
         for (int i = threadIdx.x; i < limit; i += blockDim.x) {
             const bool valid = i < row_len;
-            uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(row[i]) >> 8) : 0u;
-            warp_hist_add(s_hist, bin, valid);
+            add(valid ? to_ordered(row[i]) : 0u, valid);
         }
     }
+}
+
+template<bool High, class T>
+__device__ __forceinline__ void radix_histogram(
+    const T* row, int row_len, uint32_t* s_hist, uint32_t target_hi = 0, uint32_t min_ord = 0
+) {
+    s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+    scan_radix_row(row, row_len, [&](uint32_t ord, bool valid) {
+        if constexpr (High) {
+            warp_hist_add(s_hist, ord >> 8, valid);
+        } else {
+            warp_hist_add(s_hist, ord & 0xFFu, valid && ord >= min_ord && (ord >> 8) == target_hi);
+        }
+    });
     __syncthreads();
 }
 
@@ -700,34 +695,7 @@ __device__ __forceinline__ uint32_t topk_threshold(
     __syncthreads();
 
     const uint32_t target_hi = s_meta[0];
-    s_hist[threadIdx.x] = 0u;
-    __syncthreads();
-    if (is_pack8_aligned(row, row_len)) {
-        const int vecs = row_len >> 3;
-        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-        const int limit = ((vecs + 31) & ~31);
-        for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
-            const bool valid = vi < vecs;
-            Pack8<T> pack{};
-            if (valid) pack = rv[vi];
-            const T* elems = reinterpret_cast<const T*>(&pack);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
-                bool hit = valid && ((ord >> 8) == target_hi);
-                warp_hist_add(s_hist, ord & 0xFFu, hit);
-            }
-        }
-    } else {
-        const int limit = ((row_len + 31) & ~31);
-        for (int i = threadIdx.x; i < limit; i += blockDim.x) {
-            const bool valid = i < row_len;
-            uint16_t ord = valid ? to_ordered(row[i]) : 0u;
-            bool hit = valid && ((ord >> 8) == target_hi);
-            warp_hist_add(s_hist, ord & 0xFFu, hit);
-        }
-    }
-    __syncthreads();
+    radix_histogram<false>(row, row_len, s_hist, target_hi);
 
     if (threadIdx.x == 0) {
         uint32_t rank = s_meta[1];
@@ -757,7 +725,7 @@ __device__ __forceinline__ int extract_block_topk_cands(
     if (top_k == 0u || top_k > FAST_TOPK_MAX || top_k >= static_cast<uint32_t>(row_len)) {
         return 0;
     }
-    topk_high_histogram(row, row_len, s_hist);
+    radix_histogram<true>(row, row_len, s_hist);
     const uint32_t k_thresh = topk_threshold(row, row_len, top_k, s_hist, s_meta);
     const uint32_t total_ge = s_meta[4];
     if (total_ge == 0u || total_ge > FAST_TOPK_MAX) {
@@ -800,6 +768,19 @@ __device__ __forceinline__ int extract_block_topk_cands(
     return out_cnt;
 }
 
+// Preserve the same chunk order for target and residual masses.
+__device__ __forceinline__ double sum_chunk_masses(const double* s_dsum, double* s_dmeta) {
+    if (threadIdx.x == 0) {
+        double total = 0.0;
+        for (int t = 0; t < 256; ++t) total += s_dsum[t];
+        s_dmeta[3] = total;
+    }
+    __syncthreads();
+    const double total = s_dmeta[3];
+    __syncthreads();
+    return total;
+}
+
 // Coalesced warp-per-chunk general filtered distribution (handles any top_k / top_p / arbitrary ties).
 template<class T>
 __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
@@ -837,152 +818,55 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     const uint16_t min_nz_ord = compute_min_nz_ord<T>(max_f, sp.temperature, tiny_pos_t);
 
     uint32_t k_thresh_ord = 0u;
+    int max_candidates = vocab_size;
     if (sp.top_k > 0u && sp.top_k < static_cast<uint32_t>(vocab_size)) {
-        topk_high_histogram(row, vocab_size, s_hist);
+        radix_histogram<true>(row, vocab_size, s_hist);
         k_thresh_ord = topk_threshold(row, vocab_size, sp.top_k, s_hist, s_meta);
+        max_candidates = static_cast<int>(s_meta[4]); // Includes ties at the K-th score.
     }
     const uint32_t eff_k_thresh = max(k_thresh_ord, static_cast<uint32_t>(min_nz_ord));
 
-    // 3. Exact deterministic Top-P cutoff using warp-aggregated 64-bit fixed-point bins.
     if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        const float scale = top_p_scale(max_candidates);
         unsigned long long* s_qsum = reinterpret_cast<unsigned long long*>(s_dsum);
         s_qsum[threadIdx.x] = 0ULL;
         __syncthreads();
-        if (is_pack8_aligned(row, vocab_size)) {
-            const int vecs = vocab_size >> 3;
-            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-            const int limit = (vecs + 31) & ~31;
-            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
-                const bool valid = vi < vecs;
-                Pack8<T> pack{};
-                if (valid) pack = rv[vi];
-                const T* elems = reinterpret_cast<const T*>(&pack);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
-                    bool keep = valid && (ord >= eff_k_thresh);
-                    uint64_t q = 0ULL;
-                    if (keep) {
-                        float w = eval_logit_weight_f32(ordered_to_float<T>(ord), max_f, inv_temp, tiny_pos_t);
-                        q = quantize_weight_u40(w);
-                    }
-                    warp_qsum_add(s_qsum, ord >> 8, q, q > 0ULL);
-                }
-            }
-        } else {
-            const int limit = (vocab_size + 31) & ~31;
-            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
-                const bool valid = i < vocab_size;
-                uint16_t ord = valid ? to_ordered(row[i]) : 0u;
-                bool keep = valid && (ord >= eff_k_thresh);
-                uint64_t q = 0ULL;
-                if (keep) {
-                    float w = eval_logit_weight_f32(ordered_to_float<T>(ord), max_f, inv_temp, tiny_pos_t);
-                    q = quantize_weight_u40(w);
-                }
-                warp_qsum_add(s_qsum, ord >> 8, q, q > 0ULL);
-            }
-        }
+        auto weight = [&](uint16_t ord) {
+            return quantize_weight(eval_logit_weight_f32(
+                ordered_to_float<T>(ord), max_f, inv_temp, tiny_pos_t), scale);
+        };
+        scan_radix_row(row, vocab_size, [&](uint16_t ord, bool valid) {
+            uint64_t q = valid && ord >= eff_k_thresh ? weight(ord) : 0ULL;
+            warp_qsum_add(s_qsum, ord >> 8, q, q > 0ULL);
+        });
         __syncthreads();
+        auto* s_qmeta = reinterpret_cast<uint64_t*>(s_dmeta);
         if (threadIdx.x == 0) {
             uint64_t total_q = 0ULL;
             for (int hi = 0; hi < 256; ++hi) total_q += static_cast<uint64_t>(s_qsum[hi]);
-            uint64_t cutoff_q = 1ULL;
-            if (total_q > 0ULL) {
-                double cutoff_d = static_cast<double>(sp.top_p) * static_cast<double>(total_q);
-                cutoff_q = static_cast<uint64_t>(ceil(cutoff_d));
-                if (cutoff_q == 0ULL) cutoff_q = 1ULL;
-                if (cutoff_q > total_q) cutoff_q = total_q;
-            }
-            uint64_t cum_q = 0ULL;
-            uint32_t phi = 0u;
-            uint32_t last_nz_hi = 0u;
-            uint64_t cum_before_last_nz = 0ULL;
-            bool found_hi = false;
-            for (int hi = 255; hi >= 0; --hi) {
-                uint64_t bin_q = static_cast<uint64_t>(s_qsum[hi]);
-                if (bin_q == 0ULL) continue;
-                last_nz_hi = static_cast<uint32_t>(hi);
-                cum_before_last_nz = cum_q;
-                if (cum_q + bin_q >= cutoff_q) {
-                    phi = static_cast<uint32_t>(hi);
-                    found_hi = true;
-                    break;
-                }
-                cum_q += bin_q;
-            }
-            if (!found_hi) {
-                phi = last_nz_hi;
-                cum_q = cum_before_last_nz;
-            }
-            uint64_t* s_qmeta = reinterpret_cast<uint64_t*>(s_dmeta);
-            s_meta[1] = phi;
-            s_qmeta[1] = cum_q;
-            s_qmeta[2] = cutoff_q;
+            uint64_t rank = top_p_rank(sp.top_p, total_q);
+            s_meta[1] = select_radix_bin(s_qsum, rank);
+            s_qmeta[1] = rank;
         }
         __syncthreads();
         uint32_t p_hi = s_meta[1];
-        s_hist[threadIdx.x] = 0u;
-        __syncthreads();
-        if (is_pack8_aligned(row, vocab_size)) {
-            const int vecs = vocab_size >> 3;
-            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-            const int limit = (vecs + 31) & ~31;
-            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
-                const bool valid = vi < vecs;
-                Pack8<T> pack{};
-                if (valid) pack = rv[vi];
-                const T* elems = reinterpret_cast<const T*>(&pack);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
-                    bool hit = valid && (ord >= eff_k_thresh) && ((ord >> 8) == p_hi);
-                    warp_hist_add(s_hist, ord & 0xFFu, hit);
-                }
-            }
-        } else {
-            const int limit = (vocab_size + 31) & ~31;
-            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
-                const bool valid = i < vocab_size;
-                uint16_t ord = valid ? to_ordered(row[i]) : 0u;
-                bool hit = valid && (ord >= eff_k_thresh) && ((ord >> 8) == p_hi);
-                warp_hist_add(s_hist, ord & 0xFFu, hit);
-            }
-        }
-        __syncthreads();
+        radix_histogram<false>(row, vocab_size, s_hist, p_hi, eff_k_thresh);
         if (threadIdx.x == 0) {
-            const uint64_t* s_qmeta = reinterpret_cast<const uint64_t*>(s_dmeta);
-            uint64_t cum_q = s_qmeta[1];
-            const uint64_t cutoff_q = s_qmeta[2];
+            uint64_t rank = s_qmeta[1];
             uint32_t p_thresh = eff_k_thresh;
             uint32_t keep_eq = 0xFFFFFFFFu;
-            uint32_t last_nz_ord = eff_k_thresh;
-            uint32_t last_nz_cnt = 0u;
-            bool found = false;
             for (int lo = 255; lo >= 0; --lo) {
                 uint32_t cnt = s_hist[lo];
                 if (cnt == 0u) continue;
                 uint16_t ord = static_cast<uint16_t>((p_hi << 8) | lo);
-                float wf = eval_logit_weight_f32(ordered_to_float<T>(ord), max_f, inv_temp, tiny_pos_t);
-                uint64_t q = quantize_weight_u40(wf);
-                last_nz_ord = ord;
-                last_nz_cnt = cnt;
-                if (q > 0ULL) {
-                    uint64_t bin_q = static_cast<uint64_t>(cnt) * q;
-                    if (cum_q + bin_q >= cutoff_q) {
-                        uint64_t need_q = (cutoff_q > cum_q) ? (cutoff_q - cum_q) : 1ULL;
-                        uint64_t keep = (need_q + q - 1ULL) / q;
-                        p_thresh = ord;
-                        keep_eq = min(cnt, max(1u, static_cast<uint32_t>(keep)));
-                        found = true;
-                        break;
-                    }
-                    cum_q += bin_q;
+                const uint64_t q = weight(ord);
+                const uint64_t bin_q = cnt * q;
+                if (bin_q >= rank) {
+                    p_thresh = ord;
+                    keep_eq = static_cast<uint32_t>(1 + (rank - 1) / q);
+                    break;
                 }
-            }
-            if (!found && last_nz_cnt > 0u) {
-                p_thresh = last_nz_ord;
-                keep_eq = last_nz_cnt;
+                rank -= bin_q;
             }
             s_meta[3] = p_thresh;
             s_meta[4] = keep_eq;
@@ -996,7 +880,7 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     st.p_thresh_ord = s_meta[3];
     st.keep_eq = s_meta[4];
 
-    // 4. Coalesced warp-per-chunk eq_cutoff_idx and chunk probability masses in s_dsum[0..255].
+    // Coalesced warp-per-chunk eq_cutoff_idx and chunk probability masses in s_dsum[0..255].
     const int chunk = (vocab_size + 255) / 256;
     const int warp_id = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1011,7 +895,7 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
             for (int i = c_start + lane; i < c_end; i += 32) {
                 if (to_ordered(row[i]) == st.p_thresh_ord) ++cnt;
             }
-            cnt = warp_reduce_sum_u32(cnt);
+            cnt = warp_sum_down(cnt);
             if (lane == 0) s_hist[c] = cnt;
         }
         __syncthreads();
@@ -1053,19 +937,12 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
                 cmass += static_cast<double>(eval_logit_weight_f32(ordered_to_float<T>(ord), max_f, inv_temp, tiny_pos_t));
             }
         }
-        cmass = warp_reduce_sum_f64(cmass);
+        cmass = warp_sum_down(cmass);
         if (lane == 0) s_dsum[c] = cmass;
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        double total = 0.0;
-        for (int t = 0; t < 256; ++t) total += s_dsum[t];
-        s_dmeta[3] = total;
-    }
-    __syncthreads();
-    st.total_mass = s_dmeta[3];
-    __syncthreads();
+    st.total_mass = sum_chunk_masses(s_dsum, s_dmeta);
     return st;
 }
 
@@ -1242,13 +1119,7 @@ __global__ void topk_multism_stage1_kernel(
             if (valid) {
                 pack = rv[vi];
                 const uint32_t base = static_cast<uint32_t>(s_start + (vi << 3));
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    float2 f = unpack2(pack.v[k]);
-                    uint32_t idx0 = base + static_cast<uint32_t>(2 * k);
-                    if (f.x > best_val) { best_val = f.x; best_idx = idx0; }
-                    if (f.y > best_val) { best_val = f.y; best_idx = idx0 + 1u; }
-                }
+                argmax_pack(pack, base, best_val, best_idx);
             }
             if (want_topk) {
                 const T* elems = reinterpret_cast<const T*>(&pack);
@@ -1276,21 +1147,7 @@ __global__ void topk_multism_stage1_kernel(
         }
     }
 
-    s_vals[threadIdx.x] = best_val;
-    s_idxs[threadIdx.x] = best_idx;
-    __syncthreads();
-
-    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            float ov = s_vals[threadIdx.x + stride];
-            uint32_t oi = s_idxs[threadIdx.x + stride];
-            if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_idxs[threadIdx.x])) {
-                s_vals[threadIdx.x] = ov;
-                s_idxs[threadIdx.x] = oi;
-            }
-        }
-        __syncthreads();
-    }
+    reduce_argmax(best_val, best_idx, s_vals, s_idxs);
 
     if (!want_topk) {
         if (threadIdx.x == 0) *out_hdr = {s_vals[0], s_idxs[0], 0u, 0u, 0u};
@@ -1456,9 +1313,22 @@ __device__ __forceinline__ int merge_stage1_topk(
     return out_cnt;
 }
 
-// ============================================================================
-// Sampling Kernels (Single-Block & Multi-SM Stage 2)
-// ============================================================================
+template<bool UseStage1, class T>
+__device__ __forceinline__ int row_candidates(
+    const T* row, int row_len, uint32_t top_k, bool greedy, size_t r,
+    const BlockTopKHeader* headers, const TopKCand* cands, int groups,
+    float* s_vals, uint32_t* s_idxs, uint32_t* s_hist, uint32_t* s_meta, TopKCand* s_cands
+) {
+    if constexpr (UseStage1) {
+        return merge_stage1_topk(headers + r * groups, cands + r * groups * FAST_TOPK_MAX,
+                                 groups, top_k, row_len, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands);
+    }
+    if (greedy) {
+        row_argmax_256(row, row_len, s_vals, s_idxs);
+        return 0;
+    }
+    return extract_block_topk_cands(row, row_len, top_k, s_hist, s_meta, s_cands);
+}
 
 // Shared implementation for both single-block sample_logits_kernel and multi-SM Stage 2.
 template<class T, bool USE_STAGE1>
@@ -1492,17 +1362,8 @@ __device__ __forceinline__ void sample_logits_row_impl(
     __shared__ TopKCand s_cands[FAST_TOPK_MAX];
     __shared__ double s_probs[FAST_TOPK_MAX];
 
-    int cand_cnt = 0;
-    if constexpr (USE_STAGE1) {
-        cand_cnt = merge_stage1_topk(
-            headers + static_cast<size_t>(s) * G,
-            cands + static_cast<size_t>(s) * G * FAST_TOPK_MAX,
-            G, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands);
-    } else if (greedy) {
-        row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
-    } else {
-        cand_cnt = extract_block_topk_cands<T>(row, vocab_size, sp.top_k, s_hist, s_meta, s_cands);
-    }
+    const int cand_cnt = row_candidates<USE_STAGE1>(
+        row, vocab_size, sp.top_k, greedy, s, headers, cands, G, s_vals, s_idxs, s_hist, s_meta, s_cands);
 
     if (greedy) {
         if (threadIdx.x == 0) {
@@ -1512,11 +1373,11 @@ __device__ __forceinline__ void sample_logits_row_impl(
         return;
     }
 
+    const double u = philox_uniform_f64(sp.seed, sp.step);
     if (cand_cnt > 0) {
         int kept = finalize_candidate_dist<T>(s_cands, s_probs, cand_cnt, sp, s_meta);
         if (kept > 0) {
             if (threadIdx.x == 0) {
-                double u = philox_uniform_f64(sp.seed, sp.step);
                 uint32_t picked = sample_from_candidates_t0(s_cands, s_probs, kept, u);
                 out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
                                               subset_active_blocks, sub_slot_idx);
@@ -1540,7 +1401,6 @@ __device__ __forceinline__ void sample_logits_row_impl(
         return;
     }
 
-    double u = philox_uniform_f64(sp.seed, sp.step);
     uint32_t picked = sample_from_dist_dsum_t0<T>(
         row, vocab_size, dist, static_cast<double>(sp.temperature), u, dist.total_mass,
         UINT32_MAX, s_dsum, s_meta, s_dmeta);
@@ -1642,17 +1502,8 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     __shared__ double s_probs_q[FAST_TOPK_MAX];
     __shared__ int16_t s_blk_to_sub[SAMPLING_MAX_SUBSET_BLOCKS];
 
-    int p_cnt = 0;
-    if constexpr (USE_STAGE1) {
-        p_cnt = merge_stage1_topk(
-            p_headers + static_cast<size_t>(r) * Gp,
-            p_cands + static_cast<size_t>(r) * Gp * FAST_TOPK_MAX,
-            Gp, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
-    } else if (greedy) {
-        row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
-    } else {
-        p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
-    }
+    const int p_cnt = row_candidates<USE_STAGE1>(
+        t_row, vocab_size, sp.top_k, greedy, r, p_headers, p_cands, Gp, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
 
     if (greedy) {
         if (threadIdx.x == 0) {
@@ -1753,13 +1604,8 @@ __device__ __forceinline__ void speculative_verify_row_impl(
                 int c = static_cast<int>(d) / chunk;
                 s_dsum[c] = s_dsum[c] > w_p_d ? (s_dsum[c] - w_p_d) : 0.0;
             }
-            double tot = 0.0;
-            for (int t = 0; t < 256; ++t) tot += s_dsum[t];
-            s_dmeta[3] = tot;
         }
-        __syncthreads();
-        const double total_res = s_dmeta[3];
-        __syncthreads();
+        const double total_res = sum_chunk_masses(s_dsum, s_dmeta);
         if (!(total_res > 0.0) || !isfinite(total_res)) {
             if (threadIdx.x == 0) {
                 const int chunk = (vocab_size + 255) / 256;
@@ -1787,21 +1633,11 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     const double temp_q = static_cast<double>(sp_q.temperature);
 
     // Build q's distribution (fast candidate path if 1 <= sp_q.top_k <= 64, else general coalesced).
-    int q_cnt = 0;
-    bool q_argmax_ready = false;
-    if constexpr (USE_STAGE1) {
-        if (q_headers && Gq > 0) {
-            q_cnt = merge_stage1_topk(
-                q_headers + static_cast<size_t>(desc.draft_logit_slot) * Gq,
-                q_cands + static_cast<size_t>(desc.draft_logit_slot) * Gq * FAST_TOPK_MAX,
-                Gq, sp_q.top_k, q_len, false, s_vals, s_idxs, s_hist, s_meta, s_cands_q);
-            q_argmax_ready = true;
-        } else {
-            q_cnt = extract_block_topk_cands<T>(q_row, q_len, sp_q.top_k, s_hist, s_meta, s_cands_q);
-        }
-    } else {
-        q_cnt = extract_block_topk_cands<T>(q_row, q_len, sp_q.top_k, s_hist, s_meta, s_cands_q);
-    }
+    const bool q_argmax_ready = USE_STAGE1 && q_headers && Gq > 0;
+    const int q_cnt = q_argmax_ready
+        ? row_candidates<true>(q_row, q_len, sp_q.top_k, false, desc.draft_logit_slot,
+                               q_headers, q_cands, Gq, s_vals, s_idxs, s_hist, s_meta, s_cands_q)
+        : extract_block_topk_cands(q_row, q_len, sp_q.top_k, s_hist, s_meta, s_cands_q);
 
     bool q_fast = false;
     int q_kept = 0;
@@ -1896,14 +1732,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            double total_res = 0.0;
-            for (int i = 0; i < p_kept; ++i) total_res += s_probs_p[i];
-            if (!(total_res > 0.0) || !isfinite(total_res)) {
-                // Degenerate rounding guard: fallback to highest-prob candidate.
-                out_row_tokens[r] = s_cands_p[0].idx;
-            } else {
-                out_row_tokens[r] = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, uv.u1);
-            }
+            out_row_tokens[r] = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, uv.u1);
         }
         return;
     }
@@ -1944,20 +1773,12 @@ __device__ __forceinline__ void speculative_verify_row_impl(
                 }
             }
         }
-        cres = warp_reduce_sum_f64(cres);
+        cres = warp_sum_down(cres);
         if (lane == 0) s_dsum[c] = cres;
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        double tot = 0.0;
-        for (int t = 0; t < 256; ++t) tot += s_dsum[t];
-        s_dmeta[3] = tot;
-    }
-    __syncthreads();
-
-    const double total_res = s_dmeta[3];
-    __syncthreads();
+    const double total_res = sum_chunk_masses(s_dsum, s_dmeta);
     if (!(total_res > 0.0) || !isfinite(total_res)) {
         s_dsum[threadIdx.x] = saved_p_dsum;
         __syncthreads();
@@ -2207,8 +2028,7 @@ __global__ void speculative_accept_batch_kernel(
 
 // ============================================================================
 // GPU-Resident 16-Sparse Lossless Rejection & Block Verifier (DFlash2)
-// Zero [B, W, V] dense probability buffer; reuses exact U40 Top-K / Top-P and
-// penalty pipelines from sampling.cuh; 100% CUDA-Graph-capturable.
+// Reuses the target sampling and penalty kernels without a dense [B, W, V] probability buffer.
 // ============================================================================
 
 static constexpr int SPARSE_VERIFY_MAX_W = 32;
@@ -2340,17 +2160,8 @@ __global__ void sparse_verify_row_stats_kernel(
     __shared__ TopKCand s_cands_p[FAST_TOPK_MAX];
     __shared__ double s_probs_p[FAST_TOPK_MAX];
 
-    int p_cnt = 0;
-    if constexpr (USE_STAGE1) {
-        p_cnt = merge_stage1_topk(
-            p_headers + static_cast<size_t>(r) * Gp,
-            p_cands + static_cast<size_t>(r) * Gp * FAST_TOPK_MAX,
-            Gp, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
-    } else if (greedy) {
-        row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
-    } else {
-        p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
-    }
+    const int p_cnt = row_candidates<USE_STAGE1>(
+        t_row, vocab_size, sp.top_k, greedy, r, p_headers, p_cands, Gp, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
 
     if (greedy) {
         if (threadIdx.x == 0) {
@@ -2436,7 +2247,7 @@ __global__ void sparse_verify_row_stats_kernel(
             rs.p_cands[j] = (qf > 0.0f) ? eval_p(cid) : 0.0;
             if (cid == d && qf > 0.0f) q_match = static_cast<double>(qf);
         }
-        const double q_d = warp_reduce_sum_f64(q_match);
+        const double q_d = warp_sum_down(q_match);
         if (j == 0) {
             rs.p_draft = eval_p(d);
             rs.q_draft = q_d;
@@ -2616,6 +2427,12 @@ __global__ void sparse_verify_decide_and_sample_kernel(
             s_q_vals[threadIdx.x] = (qf > 0.0f) ? static_cast<double>(qf) : 0.0;
         }
         __syncthreads();
+        auto sparse_q = [&](uint32_t tok) {
+            for (int j = 0; j < K; ++j) {
+                if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) return s_q_vals[j];
+            }
+            return 0.0;
+        };
 
         __shared__ float s_vals[256];
         __shared__ uint32_t s_idxs[256];
@@ -2627,43 +2444,27 @@ __global__ void sparse_verify_decide_and_sample_kernel(
         __shared__ TopKCand s_cands_p[FAST_TOPK_MAX];
         __shared__ double s_probs_p[FAST_TOPK_MAX];
         __shared__ uint32_t s_chunk_mask[8];
-        __shared__ int s_fallback_p;
+        __shared__ bool s_fallback_p;
 
         if (rs.p_fast != 0u) {
-            int p_cnt = 0;
-            if constexpr (USE_STAGE1) {
-                p_cnt = merge_stage1_topk(
-                    p_headers + r * static_cast<size_t>(Gp),
-                    p_cands + r * static_cast<size_t>(Gp) * FAST_TOPK_MAX,
-                    Gp, sp.top_k, vocab_size, false, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
-            } else {
-                p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
-            }
+            const int p_cnt = row_candidates<USE_STAGE1>(
+                t_row, vocab_size, sp.top_k, false, r, p_headers, p_cands, Gp,
+                s_vals, s_idxs, s_hist, s_meta, s_cands_p);
             const int p_kept = (p_cnt > 0) ? finalize_candidate_dist<T>(s_cands_p, s_probs_p, p_cnt, sp, s_meta) : 0;
             if (p_kept > 0) {
                 const double orig_p = (threadIdx.x < static_cast<unsigned>(p_kept)) ? s_probs_p[threadIdx.x] : 0.0;
                 if (threadIdx.x < static_cast<unsigned>(p_kept)) {
                     const uint32_t tok = s_cands_p[threadIdx.x].idx;
-                    double qx = 0.0;
-                    for (int j = 0; j < K; ++j) {
-                        if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
-                    }
-                    const double diff = res_scale * orig_p - qx;
+                    const double diff = res_scale * orig_p - sparse_q(tok);
                     s_probs_p[threadIdx.x] = (diff > 0.0) ? diff : 0.0;
                 }
                 __syncthreads();
                 if (threadIdx.x == 0) {
-                    double total_res = 0.0;
-                    for (int i = 0; i < p_kept; ++i) total_res += s_probs_p[i];
-                    if (total_res > 0.0 && isfinite(total_res)) {
-                        s_done_tok = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, u_final);
-                        s_fallback_p = 0;
-                    } else {
-                        s_fallback_p = 1;
-                    }
+                    s_done_tok = sample_from_candidates_t0(
+                        s_cands_p, s_probs_p, p_kept, u_final, UINT32_MAX, &s_fallback_p);
                 }
                 __syncthreads();
-                if (s_fallback_p != 0) {
+                if (s_fallback_p) {
                     if (threadIdx.x < static_cast<unsigned>(p_kept)) s_probs_p[threadIdx.x] = orig_p;
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -2709,18 +2510,13 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                             eval_logit_weight_f32(ordered_to_float<T>(ord_p), max_p_f, inv_temp_p, tiny_pos_p));
                         cmass_p += wp;
                         if (has_q && wp > 0.0) {
-                            double qx = 0.0;
-                            const uint32_t tok = static_cast<uint32_t>(i);
-                            for (int j = 0; j < K; ++j) {
-                                if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
-                            }
-                            const double diff = wp * scale_p - qx;
+                            const double diff = wp * scale_p - sparse_q(static_cast<uint32_t>(i));
                             if (diff > 0.0) cmass_res += diff;
                         }
                     }
                 }
-                cmass_p = warp_reduce_sum_f64(cmass_p);
-                cmass_res = has_q ? warp_reduce_sum_f64(cmass_res) : (cmass_p * scale_p);
+                cmass_p = warp_sum_down(cmass_p);
+                cmass_res = has_q ? warp_sum_down(cmass_res) : (cmass_p * scale_p);
                 if (lane == 0) {
                     s_p_dsum[c] = cmass_p;
                     s_dsum[c] = cmass_res;
@@ -2728,15 +2524,7 @@ __global__ void sparse_verify_decide_and_sample_kernel(
             }
             __syncthreads();
 
-            if (threadIdx.x == 0) {
-                double tot_res = 0.0;
-                for (int t = 0; t < 256; ++t) tot_res += s_dsum[t];
-                s_dmeta[3] = tot_res;
-            }
-            __syncthreads();
-
-            const double total_res = s_dmeta[3];
-            __syncthreads();
+            const double total_res = sum_chunk_masses(s_dsum, s_dmeta);
             if (!(total_res > 0.0) || !isfinite(total_res)) {
                 // Degenerate residual mass <= 0 due to FP rounding: fall back cleanly to p_c(x).
                 uint32_t picked = sample_from_dist_dsum_t0<T>(
@@ -2761,11 +2549,7 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                             if (wp > 0.0) {
                                 double rmass = wp * scale_p;
                                 if (has_q) {
-                                    double qx = 0.0;
-                                    const uint32_t tok = static_cast<uint32_t>(i);
-                                    for (int j = 0; j < K; ++j) {
-                                        if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
-                                    }
+                                    const double qx = sparse_q(static_cast<uint32_t>(i));
                                     rmass = (rmass > qx) ? (rmass - qx) : 0.0;
                                 }
                                 if (rmass > 0.0) {

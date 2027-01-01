@@ -337,6 +337,7 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
         r#"{"type":"object","allOf":[{"required":["x"]}]}"#,
         r#"{"type":"object","anyOf":[{"required":["x"]}]}"#,
         r#"{"type":"object","minProperties":1}"#,
+        r##"{"type":"object","$defs":{"d":false},"$dynamicRef":"#/$defs/d"}"##,
         r#"{"type":"string"}"#,
     ] {
         assert forced_tool_compile_rejects_bad_request(tok, vocab, single_tool_req(bad_root))?

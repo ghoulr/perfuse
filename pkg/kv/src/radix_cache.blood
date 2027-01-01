@@ -291,6 +291,8 @@ pub struct RadixStateCache {
     priv tick: u64 = 0u64
     priv nodes: Map<u64, RadixNode>
     priv index: Map<RadixBlockKey, u64>
+    // Only recurrent keys with multiple independently computed pages need a list.
+    priv alternatives: Map<u64, Vec<u64>> = Map.new()
     priv root_children: Vec<u64> = []
     priv free_gpu_blocks: Vec<u32>
     priv free_host_slots: Vec<u32>
@@ -455,19 +457,30 @@ pub fn RadixStateCache.drain_deferred_evictions(mut c: RadixStateCache) -> Evict
 }
 
 priv fn RadixStateCache.insert_index(mut c: RadixStateCache, move key: RadixBlockKey, id: u64) {
-    // Preserve the original path for longest-prefix and fork hints.
-    if !c.config.requires_checkpoint || !c.index.contains(key) {
+    if c.config.requires_checkpoint && c.index.lookup(key) is .Some(first) {
+        if !c.alternatives.modify(first, { mut ids => ids.push(id) }) {
+            c.alternatives.insert(first, [id])
+        }
+    } else {
         c.index.insert(move key, id)
     }
 }
 
-/// Removes `key` from `c.index` ONLY if `c.index[key] == owner_id`, preventing deferred
-/// cleanup of an invalidated node from deleting a newly rebuilt node with the same key.
+/// Deferred cleanup may run after another page has taken ownership of this key.
 priv fn RadixStateCache.remove_index_if_owner(mut c: RadixStateCache, key: RadixBlockKey, owner_id: u64) {
-    if c.index.lookup(key) is .Some(existing) {
-        if existing == owner_id {
-            let _ = c.index.remove(key)
+    let .Some(first) = c.index.lookup(key) else { return }
+    if move c.alternatives.remove(first) is .Some(ids) {
+        let next = first
+        if first == owner_id {
+            let .Some(id) = ids.try_remove(0) else { assert false; return }
+            next = id
+            let _ = c.index.modify(key, { mut head => head = next })
+        } else {
+            ids.retain { id => id != owner_id }
         }
+        if !ids.is_empty() { c.alternatives.insert(next, move ids) }
+    } else if first == owner_id {
+        let _ = c.index.remove(key)
     }
 }
 
@@ -937,85 +950,99 @@ pub fn RadixStateCache.return_free_gpu_block(mut c: RadixStateCache, block_id: u
     c.free_gpu_blocks.push(block_id)
 }
 
-priv fn RadixStateCache.walk_prefix_nodes(
-    c: RadixStateCache,
-    units: [CacheUnit],
-    allow_exact_end: bool,
-    adapter_id: u32 = 0u32,
-) -> (Vec<u64>, u64) {
+// Follow the indexed path first, then only siblings with the same key.
+// Stop as soon as the caller has an exact match.
+priv fn RadixStateCache.visit_prefix_tips(
+    c: RadixStateCache, units: [CacheUnit], adapter_id: u32,
+    start_node: u64, start_len: u64, limit: u64, visit: |u64, u64| -> bool,
+) -> bool {
     let bs = c.config.block_size.to_u64()
-    if units.is_empty() || bs == 0u64 {
-        return ([], 0u64)
-    }
-    let max_match = if allow_exact_end { units.len() } else { units.len() - 1u64 }
-    let matched_nodes: Vec<u64> = []
-    let parent = 0u64
-    let offset = 0u64
-    while offset < max_match {
-        let rem = max_match - offset
-        let full_step = if rem >= bs { bs } else { rem }
-        let key = RadixBlockKey {
-            parent_node: parent,
-            adapter_id,
-            units: units[offset..(offset + full_step)].to_vec(),
-        }
-        if c.index.lookup(key) is .Some(nid) {
-            if c.nodes.get_view(nid) is .Some(n) {
-                if !n.invalidated && !n.tail_writer {
-                    matched_nodes.push(nid)
-                    parent = nid
-                    offset += full_step
-                    continue
-                }
+    let pending: Vec<u64> = []
+    let parent = start_node
+    let offset = start_len
+    loop {
+        while offset < limit {
+            let end = offset + std.num.min(bs, limit - offset)
+            let key = RadixBlockKey { parent_node: parent, adapter_id, units: units[offset..end].to_vec() }
+            let .Some(id) = c.index.lookup(key) else { break }
+            if !c.alternatives.is_empty() && c.alternatives.get_view(id) is .Some(ids) {
+                pending.append_copy(ids)
             }
+            let .Some(node) = c.nodes.get_view(id) else { break }
+            if node.invalidated || node.tail_writer { break }
+            parent = id
+            offset = end
         }
-        let children = if parent == 0u64 {
-            c.root_children
-        } else if c.nodes.get_view(parent) is .Some(p) {
-            p.children
-        } else {
-            []
+        if visit(parent, offset) { return true }
+        while true {
+            let .Ok(id) = try pending.pop() else { return false }
+            let .Some(node) = c.nodes.get_view(id) else { continue }
+            if node.invalidated || node.tail_writer { continue }
+            parent = id
+            offset = node.token_end
+            break
         }
-        let best_child = 0u64
-        let best_len = 0u64
-        for ch_id in children {
-            let .Some(ch) = c.nodes.get_view(ch_id) else { continue }
+    }
+}
+
+priv fn RadixStateCache.child_ids(c: RadixStateCache, parent: u64) -> [u64] {
+    if parent == 0 { return c.root_children.view_of() }
+    let .Some(node) = c.nodes.get_view(parent) else { return c.root_children.view_of()[0..0] }
+    node.children.view_of()
+}
+
+priv fn RadixStateCache.longest_prefix(
+    c: RadixStateCache, units: [CacheUnit], adapter_id: u32, limit: u64,
+) -> (u64, u64) {
+    let tip = 0u64
+    let best = 0u64
+    let _ = c.visit_prefix_tips(units, adapter_id, 0, 0, limit, { parent, offset =>
+        if offset > best {
+            tip = parent
+            best = offset
+        }
+        if offset == limit { return true }
+        // A shorter exact-end partial leaf may still match on an index miss.
+        let end = offset + std.num.min(c.config.block_size.to_u64(), limit - offset)
+        if end <= best { return false }
+        for id in c.child_ids(parent) {
+            let .Some(ch) = c.nodes.get_view(id) else { continue }
             if ch.invalidated || ch.tail_writer || ch.key.adapter_id != adapter_id { continue }
-            let clen = ch.key.units.len()
-            if clen == 0u64 || clen >= full_step || clen > rem || clen <= best_len {
-                continue
-            }
-            let eq = for k in 0u64..clen {
-                if ch.key.units[k] != units[offset + k] {
-                    break false
-                }
-            } else {
-                true
-            }
-            if eq {
-                best_child = ch_id
-                best_len = clen
+            if ch.token_end <= best || ch.token_end >= end { continue }
+            if ch.key.units.view_of() == units[offset..ch.token_end] {
+                tip = id
+                best = ch.token_end
             }
         }
-        if best_child != 0u64 {
-            matched_nodes.push(best_child)
-            parent = best_child
-            offset += best_len
-        }
-        break
-    }
-    (matched_nodes, offset)
+        false
+    })
+    (tip, best)
 }
 
 priv struct PrefixMatchPlan {
-    nodes: Vec<u64>
-    kv_lcp_tokens: u64
-    ckpt_node: u64
-    ckpt_id: Option<u64>
-    ckpt_len: u64
-    ckpt_on_host: bool
-    pending_ckpt_id: Option<u64>
+    kv_tip: u64 = 0
+    kv_lcp_tokens: u64 = 0
+    ckpt_node: u64 = 0
+    ckpt_id: Option<u64> = .None
+    ckpt_len: u64 = 0
+    ckpt_on_host: bool = false
+    pending_ckpt_id: Option<u64> = .None
     pending_ckpt_len: u64 = 0u64
+}
+
+priv fn PrefixMatchPlan.consider(mut p: PrefixMatchPlan, id: u64, ck: CheckpointMeta) {
+    let len = ck.exact_len.to_u64()
+    if ck.offload_pending {
+        if len > p.pending_ckpt_len {
+            p.pending_ckpt_id = .Some(ck.ckpt_id)
+            p.pending_ckpt_len = len
+        }
+    } else if len > p.ckpt_len {
+        p.ckpt_node = id
+        p.ckpt_id = .Some(ck.ckpt_id)
+        p.ckpt_len = len
+        p.ckpt_on_host = ck.residency == .Host
+    }
 }
 
 /// Match the checkpoint's own pages, including media identity. Only a
@@ -1055,112 +1082,33 @@ priv fn RadixStateCache.resolve_prefix_path(
     allow_exact_end: bool,
     adapter_id: u32 = 0u32,
 ) -> PrefixMatchPlan {
-    let bs = c.config.block_size.to_u64()
-    if units.is_empty() || bs == 0u64 {
-        return PrefixMatchPlan {
-            nodes: [],
-            kv_lcp_tokens: 0u64,
-            ckpt_node: 0u64,
-            ckpt_id: .None,
-            ckpt_len: 0u64,
-            ckpt_on_host: false,
-            pending_ckpt_id: .None,
-            pending_ckpt_len: 0u64,
-        }
-    }
-
-    let (kv_nodes, kv_lcp_tokens) = c.walk_prefix_nodes(units, allow_exact_end, adapter_id)
-    let ckpt_node = 0u64
-    let ckpt_id: Option<u64> = .None
-    let ckpt_len = 0u64
-    let ckpt_on_host = false
-    let pending_ckpt_id: Option<u64> = .None
-    let pending_ckpt_len = 0u64
-    let best_prefix_depth = 0u64
-
-    let i = kv_nodes.len()
-    while i > 0u64 {
-        i -= 1u64
-        let nid = kv_nodes[i]
-        if c.nodes.get_view(nid) is .Some(n) {
-            if n.checkpoint is .Some(ck) {
-                if ck.offload_pending {
-                    if pending_ckpt_id.is_none() {
-                        pending_ckpt_id = .Some(ck.ckpt_id)
-                        pending_ckpt_len = ck.exact_len.to_u64()
-                    }
-                    continue
-                }
-                ckpt_node = nid
-                ckpt_id = .Some(ck.ckpt_id)
-                ckpt_len = ck.exact_len.to_u64()
-                ckpt_on_host = ck.residency == .Host
-                best_prefix_depth = i + 1u64
-                break
-            }
-        }
-    }
-
-    if !need_checkpoint {
-        return PrefixMatchPlan {
-            nodes: kv_nodes,
-            kv_lcp_tokens,
-            ckpt_node,
-            ckpt_id,
-            ckpt_len,
-            ckpt_on_host,
-            pending_ckpt_id,
-            pending_ckpt_len,
-        }
-    }
-
+    if units.is_empty() || c.config.block_size == 0 { return PrefixMatchPlan {} }
     let max_match = if allow_exact_end { units.len() } else { units.len() - 1u64 }
-    // An indexed KV path can hide an older, independently computed path.
-    // Inspect only live checkpoints, never the tree of historical branches.
-    let indexed = ckpt_node
-    for id in c.checkpoint_nodes.items_view() {
-        if ckpt_len == max_match { break }
-        let .Some(n) = c.nodes.get_view(id) else { continue }
-        if n.key.adapter_id != adapter_id || n.token_end <= ckpt_len || n.token_end > max_match { continue }
-        let .Some(ck) = n.checkpoint else { continue }
-        if c.match_path(id, units, adapter_id).is_none() { continue }
-        if ck.offload_pending {
-            if n.token_end > pending_ckpt_len {
-                pending_ckpt_id = .Some(ck.ckpt_id)
-                pending_ckpt_len = n.token_end
-            }
-        } else {
-            ckpt_node = id
-            ckpt_id = .Some(ck.ckpt_id)
-            ckpt_len = n.token_end
-            ckpt_on_host = ck.residency == .Host
-        }
+    let (kv_tip, kv_lcp_tokens) = c.longest_prefix(units, adapter_id, max_match)
+    let plan = PrefixMatchPlan { kv_tip, kv_lcp_tokens }
+    if c.checkpoint_nodes.is_empty() || kv_tip == 0 { return plan }
+    let ancestor = kv_tip
+    while ancestor != 0 && plan.ckpt_id.is_none() {
+        let .Some(n) = c.nodes.get_view(ancestor) else { break }
+        if n.checkpoint is .Some(ck) { plan.consider(ancestor, ck) }
+        ancestor = n.parent
     }
 
-    let resolved: Vec<u64> = []
-    if indexed == ckpt_node {
-        resolved = kv_nodes[0u64..best_prefix_depth].to_vec()
-    } else {
-        let depth = (ckpt_len + bs - 1u64) / bs
-        resolved = Vec.filled(depth, 0u64)
-        let id = ckpt_node
-        while depth > 0u64 {
-            depth -= 1u64
-            resolved[depth] = id
-            if c.nodes.get_view(id) is .Some(n) { id = n.parent }
+    // The deepest restorable checkpoint may belong to a different physical path.
+    if need_checkpoint {
+        for id in c.checkpoint_nodes.items_view() {
+            if plan.ckpt_len == kv_lcp_tokens { break }
+            let .Some(n) = c.nodes.get_view(id) else { continue }
+            if n.key.adapter_id != adapter_id || n.token_end <= plan.ckpt_len || n.token_end > kv_lcp_tokens { continue }
+            let .Some(ck) = n.checkpoint else { continue }
+            if c.match_path(id, units, adapter_id).is_some() { plan.consider(id, ck) }
         }
     }
-    let deeper_pending = pending_ckpt_id.is_some() && pending_ckpt_len > ckpt_len
-    PrefixMatchPlan {
-        nodes: resolved,
-        kv_lcp_tokens: std.num.max(kv_lcp_tokens, ckpt_len),
-        ckpt_node,
-        ckpt_id,
-        ckpt_len,
-        ckpt_on_host,
-        pending_ckpt_id: if deeper_pending { pending_ckpt_id } else { .None },
-        pending_ckpt_len: if deeper_pending { pending_ckpt_len } else { 0u64 },
+    if plan.pending_ckpt_len <= plan.ckpt_len {
+        plan.pending_ckpt_id = .None
+        plan.pending_ckpt_len = 0
     }
+    plan
 }
 
 /// Strict prefix matching leaves at least one token to compute fresh logits.
@@ -1288,46 +1236,24 @@ pub fn RadixStateCache.has_diverging_partial_child(
     if plen >= bs {
         return false
     }
-    let parent = start_node
-    if parent != 0u64 {
-        let .Some(sn) = c.nodes.get_view(parent) else { return false }
+    if start_node != 0u64 {
+        let .Some(sn) = c.nodes.get_view(start_node) else { return false }
         if sn.invalidated || sn.tail_writer || sn.key.adapter_id != adapter_id { return false }
     }
-    let offset = start_len
-    while offset < aligned_len {
-        let key = RadixBlockKey {
-            parent_node: parent,
-            adapter_id,
-            units: units[offset..(offset + bs)].to_vec(),
+    c.visit_prefix_tips(units, adapter_id, start_node, start_len, aligned_len, { parent, offset =>
+        if offset != aligned_len { return false }
+        let remaining = units[aligned_len..units.len()]
+        for id in c.child_ids(parent) {
+            let .Some(ch) = c.nodes.get_view(id) else { continue }
+            if ch.invalidated || ch.tail_writer || ch.key.adapter_id != adapter_id { continue }
+            let block = ch.key.units.view_of()
+            let n = std.num.min(block.len(), remaining.len())
+            if n > plen && block[0..plen] == remaining[0..plen] && block[plen..n] != remaining[plen..n] {
+                return true
+            }
         }
-        let .Some(nid) = c.index.lookup(key) else { return false }
-        let .Some(n) = c.nodes.get_view(nid) else { return false }
-        if n.invalidated || n.tail_writer { return false }
-        parent = nid
-        offset += bs
-    }
-    let children = if parent == 0u64 {
-        c.root_children
-    } else if c.nodes.get_view(parent) is .Some(pn) {
-        if pn.invalidated || pn.tail_writer { return false }
-        pn.children
-    } else {
-        return false
-    }
-    for ch_id in children {
-        let .Some(ch) = c.nodes.get_view(ch_id) else { continue }
-        if ch.invalidated || ch.tail_writer || ch.key.adapter_id != adapter_id || ch.key.units.len() <= plen { continue }
-        let same_prefix = for j in 0u64..plen {
-            if ch.key.units[j] != units[aligned_len + j] { break false }
-        } else { true }
-        if !same_prefix { continue }
-        let cmp_len = std.num.min(ch.key.units.len(), units.len() - aligned_len)
-        let diverged = for j in plen..cmp_len {
-            if ch.key.units[j] != units[aligned_len + j] { break true }
-        } else { false }
-        if diverged { return true }
-    }
-    false
+        false
+    })
 }
 
 /// Returns true iff `units` (full-block or exact-end partial) already exist in the Radix Tree
@@ -1387,7 +1313,14 @@ pub fn RadixStateCache.match_prefix(
         return PrefixLease.empty(plan.kv_lcp_tokens, plan.pending_ckpt_id, adapter_id)
     }
 
-    let matched_nodes = plan.nodes
+    let (id, len) = if need_checkpoint { (plan.ckpt_node, plan.ckpt_len) } else { (plan.kv_tip, plan.kv_lcp_tokens) }
+    let depth = (len + bs - 1) / bs
+    let matched_nodes = Vec.filled(depth, 0u64)
+    while depth > 0 {
+        depth -= 1
+        matched_nodes[depth] = id
+        if c.nodes.get_view(id) is .Some(n) { id = n.parent }
+    }
     let kv_lcp_tokens = plan.kv_lcp_tokens
     let ckpt_node = plan.ckpt_node
     let ckpt_id = plan.ckpt_id
@@ -2650,10 +2583,6 @@ pub fn RadixStateCache.drop_node_checkpoint(mut c: RadixStateCache, node_id: u64
     .Some(ck.ckpt_id)
 }
 
-// ============================================================================
-// Deterministic VRAM Budget Ledger (J2)
-// ============================================================================
-
 /// Tracks both active GPU checkpoints AND pooled-but-not-yet-cudaFreed GPU checkpoint buffers
 /// (`pooled_free_gpu_checkpoints`) so non-checkpoint consumers (e.g. vision) always know when
 /// to call CUDA `trim_checkpoint_gpu_pool` to reclaim real physical VRAM.
@@ -2684,9 +2613,6 @@ pub fn VramBudgetLedger.new(
         kv_l1_bytes,
         checkpoint_slot_bytes,
         max_gpu_checkpoints,
-        gpu_checkpoints_used: 0u32,
-        pooled_free_gpu_checkpoints: 0u32,
-        vision_cache_bytes_used: 0u64,
         max_vision_cache_bytes,
     }
 }
@@ -2779,10 +2705,6 @@ pub struct BudgetEvictionPlan {
     pub satisfied: bool = false
 }
 
-// ============================================================================
-// Shared Image Feature Cache (J4)
-// ============================================================================
-
 pub linear struct ImageFeatureLease {
     pub key: ImageCacheKey
     pub image_id: u64
@@ -2806,7 +2728,6 @@ pub fn ImageFeatureCache.new() -> ImageFeatureCache {
     ImageFeatureCache {
         entries: Map.new(),
         idle_lru: std.OrderedMap.new(),
-        total_bytes: 0u64,
     }
 }
 
@@ -2880,12 +2801,9 @@ pub fn ImageFeatureCache.evict_one(mut c: ImageFeatureCache) -> Option<(u64, u64
 }
 
 pub fn ImageFeatureCache.drain_all_ids(mut c: ImageFeatureCache) -> Vec<u64> {
-    let ids: Vec<u64> = []
-    let keys = c.entries.keys_view()
-    for i in 0u64..keys.len() {
-        if c.entries.lookup(keys[i]) is .Some(entry) {
-            ids.push(entry.image_id)
-        }
+    let ids: Vec<u64> = Vec.with_capacity(c.entries.len())
+    for entry in c.entries.values_view() {
+        ids.push(entry.image_id)
     }
     c.entries = Map.new()
     c.idle_lru = std.OrderedMap.new()
@@ -2959,7 +2877,9 @@ pub fn plan_vram_for_checkpoint(
             break
         }
         if radix.select_checkpoint_victim(.Gpu, protected_ckpt_id) is .Some(v) {
-            if radix.mark_checkpoint_offload_pending(v.node_id) && claim_host_slot(
+            let marked = radix.mark_checkpoint_offload_pending(v.node_id)
+            assert marked
+            if claim_host_slot(
                 mut radix,
                 v,
                 mut host_rem,
@@ -3049,15 +2969,10 @@ pub fn plan_vram_for_vision(
         }
         if radix.select_checkpoint_victim(.Gpu) is .Some(v) {
             plan.need_trim_gpu_pool = true
-            if radix.mark_checkpoint_offload_pending(v.node_id) {
-                pending_freed_bytes += ledger.checkpoint_slot_bytes
-                displaced.push(v)
-                continue
-            }
-            let _ = radix.drop_node_checkpoint(v.node_id)
-            ledger.release_checkpoint()
-            reclaimable_pool_bytes = ledger.pooled_free_gpu_bytes()
-            plan.drop_checkpoints.push(v)
+            let marked = radix.mark_checkpoint_offload_pending(v.node_id)
+            assert marked
+            pending_freed_bytes += ledger.checkpoint_slot_bytes
+            displaced.push(v)
             continue
         }
         if images.evict_one() is .Some((img_id, img_bytes)) {
@@ -3102,23 +3017,14 @@ pub fn plan_vram_for_admission(
     }
 
     let ckpt_bytes = ledger.checkpoint_slot_bytes
-    let inflight_bytes = if ckpt_bytes > 0u64 {
-        std.u64.saturating_mul(inflight_ckpt_offloads, ckpt_bytes)
-    } else {
-        0u64
-    }
+    let inflight_bytes = std.u64.saturating_mul(inflight_ckpt_offloads, ckpt_bytes)
     if inflight_bytes >= shortfall_bytes {
         plan.satisfied = true
         return plan
     }
     let need = shortfall_bytes - inflight_bytes
 
-    let idle_ckpts = radix.idle_gpu_checkpoint_count()
-    let idle_ckpt_bytes = if ckpt_bytes > 0u64 {
-        std.u64.saturating_mul(idle_ckpts, ckpt_bytes)
-    } else {
-        0u64
-    }
+    let idle_ckpt_bytes = std.u64.saturating_mul(radix.idle_gpu_checkpoint_count(), ckpt_bytes)
     let idle_img_bytes = images.idle_bytes()
     if std.u64.saturating_add(idle_ckpt_bytes, idle_img_bytes) < need {
         return plan
@@ -3133,7 +3039,8 @@ pub fn plan_vram_for_admission(
             if !claim_host_slot(mut radix, v, mut host_rem, allow_host_evict, 0u64, mut plan) {
                 break
             }
-            let _ = radix.mark_checkpoint_offload_pending(v.node_id)
+            let marked = radix.mark_checkpoint_offload_pending(v.node_id)
+            assert marked
             planned = std.u64.saturating_add(planned, ckpt_bytes)
             plan.need_trim_gpu_pool = true
         }

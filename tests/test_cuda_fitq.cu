@@ -16,9 +16,7 @@ FWHT; FP64 unrotate & FP16 int8row for materialize/embedding). Regenerate via re
 #include "cuda_test_common.cuh"
 
 using perfuse_test::check_cuda;
-struct DeviceBuf : perfuse_test::DevBuf {
-    void ensure(size_t n) { if (n > bytes) alloc(n); }
-};
+using DeviceBuf = perfuse_test::DevBuf;
 
 #include "fitq_codec.cuh"
 #include "fitq.cuh"
@@ -33,11 +31,30 @@ struct DeviceBuf : perfuse_test::DevBuf {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+// Single-sequence MTP bypasses the batch graph counters. Observe both stages
+// directly so re-creating a graph at a recycled address cannot count as replay.
+static thread_local unsigned captures, launches;
+
+extern "C" cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* graph) {
+    static auto end = reinterpret_cast<decltype(&cudaStreamEndCapture)>(dlsym(RTLD_NEXT, __func__));
+    const auto rc = end(stream, graph);
+    if (rc == cudaSuccess) ++captures;
+    return rc;
+}
+
+extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream) {
+    static auto launch = reinterpret_cast<decltype(&cudaGraphLaunch)>(dlsym(RTLD_NEXT, __func__));
+    const auto rc = launch(exec, stream);
+    if (rc == cudaSuccess) ++launches;
+    return rc;
+}
 
 namespace {
 
@@ -70,15 +87,19 @@ std::vector<uint8_t> gen_u8(uint32_t seed, size_t n) {
     return out;
 }
 
+float gen_value(uint32_t& seed, float lo, float span) {
+    return lo + span * (static_cast<float>(splitmix32(seed) & 0xFFFFu) / 65535.0f);
+}
+
 std::vector<float> gen_scales(uint32_t seed, size_t n, float lo = 0.05f, float span = 0.20f) {
     std::vector<float> out(n);
-    for (auto& v : out) v = lo + span * (static_cast<float>(splitmix32(seed) & 0xFFFFu) / 65535.0f);
+    for (auto& v : out) v = gen_value(seed, lo, span);
     return out;
 }
 
 std::vector<__half> gen_half(uint32_t seed, size_t n, float lo = -1.5f, float span = 3.0f) {
     std::vector<__half> out(n);
-    for (auto& v : out) v = __float2half_rn(lo + span * (static_cast<float>(splitmix32(seed) & 0xFFFFu) / 65535.0f));
+    for (auto& v : out) v = __float2half_rn(gen_value(seed, lo, span));
     return out;
 }
 
@@ -173,6 +194,17 @@ void test_codec_all_codes() {
     std::printf("PASS codec (15 codes + plain8 32x48 FNV-64 + centre)\n");
 }
 
+template<class Project>
+void require_alignment_error(Project project, const char* tag) {
+    try {
+        project();
+    } catch (const std::runtime_error& e) {
+        if (!std::strstr(e.what(), "align")) throw;
+        return;
+    }
+    throw std::runtime_error(std::string("accepted misaligned ") + tag);
+}
+
 void test_project_and_routed() {
     DevBuf d_x, d_scratch, d_y, d_views, d_idx;
     d_x.upload(gen_half(0x2001u, 12 * 2048));
@@ -243,6 +275,28 @@ void test_project_and_routed() {
         {0, 0, -4.937012f}, {0, 2047, -0.384174f}, {1, 0, -2.999277f}, {1, 2047, 2.707477f},
         {2, 0,  2.614766f}, {2, 2047, -0.685633f}, {3, 0,  9.210368f}, {3, 2047, 3.170485f},
     }, 2e-3f, "routed");
+
+    // Two elements retain scalar and pair alignment, but not four-element alignment.
+    const auto* x = d_x.as<__half>();
+    auto dense_call = [&](fitq::View view, const __half* in, auto* out) {
+        fitq::project(nullptr, view, 1, view.outputs, in, out, d_scratch.ptr, d_scratch.bytes, false);
+    };
+    auto routed_call = [&](const __half* in, auto* out) {
+        fitq::project_routed(nullptr, d_views.as<fitq::View>(), d_idx.as<int32_t>(),
+                             1, 1, 512, 2048, in, out, d_scratch.ptr, d_scratch.bytes);
+    };
+    require_alignment_error([&] { dense_call(d1.view, x + 2, d_y.as<float>()); }, "dense input");
+    require_alignment_error([&] { routed_call(x + 2, d_y.as<float>()); }, "routed input");
+    auto check_output = [&](auto* y) {
+        require_alignment_error([&] { dense_call(d1.view, x, y + 2); }, "rotated output");
+        require_alignment_error([&] { routed_call(x, y + 2); }, "routed output");
+    };
+    check_output(d_y.as<__half>());
+    check_output(d_y.as<float>());
+    for (auto view : {d1.view, d3.view}) {
+        view.data = static_cast<const uint8_t*>(view.data) + (view.words == 64 ? 4 : 2);
+        require_alignment_error([&] { dense_call(view, x, d_y.as<float>()); }, "dense weights");
+    }
     std::printf("PASS project_and_routed (dense fq4/fq5/plain8 + routed mixed-bit repeat=2)\n");
 }
 
@@ -316,14 +370,17 @@ void test_dense_paths() {
         if (w < 20 || w == 64) continue;
 
         const auto initial = gen_half(9, 8 * S);
-        auto pair = [&](int rows, __half* second) {
-            return fitq::project_pair(nullptr, a.view, b.view, rows, S, x.as<__half>(),
-                                      y.as<__half>(), second, scratch.ptr, scratch.bytes, partial.ptr, partial.bytes);
+        auto pair = [&](int rows, __half* second, int x_offset = 0, int y_offset = 0) {
+            return fitq::project_pair(nullptr, a.view, b.view, rows, S, x.as<__half>() + x_offset,
+                                      y.as<__half>() + y_offset, second, scratch.ptr, scratch.bytes, partial.ptr, partial.bytes);
         };
         y.upload(initial);
         z.upload(initial);
         require(!pair(1, z.as<__half>()), "pair must reject independent input signs");
         b.view.in_signs = a.view.in_signs;
+        require(!pair(1, z.as<__half>(), 2), "pair accepted misaligned input");
+        require(!pair(1, z.as<__half>(), 0, 2), "pair accepted misaligned first output");
+        require(!pair(1, z.as<__half>() + 2), "pair accepted misaligned second output");
         ref.upload(initial);
         got.upload(initial);
         act.upload(initial);
@@ -332,9 +389,12 @@ void test_dense_paths() {
         pair_ref_silu_kernel<<<8 * N / 256, 256>>>(ref.as<__half>(), got.as<__half>(), act.as<__half>(), 8, N, S);
         check_cuda(cudaGetLastError(), "reference pair SiLU");
         for (int rows : {1, 2, 3, 8}) {
+            y.upload(initial);
+            z.upload(initial);
             require(pair(rows, z.as<__half>()), "K/V pair rejected");
             check_bits<__half>(y, ref, rows * S, "K mismatch");
             check_bits<__half>(z, got, rows * S, "V mismatch");
+            y.upload(initial);
             require(pair(rows, nullptr), "gate/up pair rejected");
             check_bits<__half>(y, act, rows * S, "gate/up mismatch");
         }
@@ -367,7 +427,7 @@ void test_dense_paths() {
                 got.upload(init);
                 fitq::project(nullptr, m.view, rows, stride, x.as<__half>(), got.as<__half>() + offset,
                               scratch.ptr, scratch.bytes, true);
-                check_bits<__half>(got, ref, rows * stride, "vocab head mismatch");
+                check_bits<__half>(got, ref, rows * stride + offset, "vocab head mismatch");
             }
         }
     }
@@ -565,6 +625,7 @@ void test_routed_fusion(bool uniform, bool plain8 = false) {
     }
 
     TestBuckets buckets;
+    check_cuda(cudaMemset(got.ptr, 0xff, got.bytes), "reset grouped output");
     const auto tiles = buckets.build(routes, 0, M, E, nullptr);
     fitq::grouped::launch_gate_up_silu_a8(
         nullptr, x.as<__half>(), idx.as<int32_t>(), tiles, gu_views.as<fitq::View>(), dn_views.as<fitq::View>(),
@@ -710,6 +771,13 @@ void test_fitq_mtp_subset_head_kernels() {
     std::printf("PASS fitq_mtp_subset_head_kernels (0-ULP fq5/fq4/fq6/fq2/plain8, rot1/128, ties & NaN)\n");
 }
 
+std::vector<__half> reference_int8row(const std::vector<uint8_t>& q, const std::vector<__half>& scales, size_t width) {
+    std::vector<__half> out(q.size());
+    for (size_t i = 0; i < q.size(); ++i)
+        out[i] = __float2half(__half2float(scales[i / width]) * (int(q[i]) - 128));
+    return out;
+}
+
 void test_materialize_and_embedding() {
     DevBuf d_out, d_q, d_sc;
     PackedMatrix m1, m2;
@@ -737,15 +805,28 @@ void test_materialize_and_embedding() {
     auto emb_out = d_out.download<__half>(8 * 256);
     check_samples(emb_out, 256,
                   {{0, 0, 1.000977f}, {3, 129, -0.033997f}, {7, 255, -2.470703f}}, 2e-3f, "emb");
-    for (int r = 0; r < 8; ++r) {
-        const float s = __half2float(h_sc[static_cast<size_t>(r)]);
-        for (int c = 0; c < 256; ++c) {
-            const size_t idx = static_cast<size_t>(r) * 256u + static_cast<size_t>(c);
-            const uint16_t want = half_to_bits(__float2half(s * static_cast<float>(static_cast<int>(h_q[idx]) - 128)));
-            require(half_to_bits(emb_out[idx]) == want, "dequant_int8row bit mismatch");
-        }
-    }
+    const auto ref = reference_int8row(h_q, h_sc, 256);
+    require(std::memcmp(ref.data(), emb_out.data(), ref.size() * sizeof(__half)) == 0, "dequant_int8row bit mismatch");
     std::printf("PASS materialize_and_embedding (FP16 rot128 + BF16 vision tail + int8row dequant)\n");
+}
+
+void test_wide_materialize() {
+    // The last 128 columns require a second grid. Distinguish them from column zero.
+    constexpr int K = 65536 * 128, N = 16;
+    DevBuf q, scales, out;
+    q.alloc(N * K);
+    out.alloc(N * K * sizeof(__half));
+    scales.upload(std::vector<float>(N, 1.0f));
+    check_cuda(cudaMemset(q.ptr, 128, q.bytes), "clear wide plain8");
+    check_cuda(cudaMemset(q.as<uint8_t>() + N * K - 128, 129, 128), "seed final plain8 tile");
+    check_cuda(cudaMemset(out.ptr, 0xff, out.bytes), "poison wide output");
+    const fitq::View view{q.ptr, scales.as<float>(), nullptr, nullptr, K, N, 64, 1, 1, 1.f};
+    fitq::materialize(nullptr, view, out.as<__half>());
+    __half tail[129];
+    check_cuda(cudaMemcpy(tail, out.as<__half>() + N * K - 129, sizeof(tail), cudaMemcpyDeviceToHost),
+               "read wide materialization boundary");
+    for (int i = 0; i < 129; ++i)
+        require(__half2float(tail[i]) == (i ? 1.f : 0.f), "wide materialization boundary mismatch");
 }
 
 void test_bf16_engram_table() {
@@ -763,7 +844,7 @@ void test_bf16_engram_table() {
     };
     uint16_t rows[16][4];
     for (int r = 0; r < 16; ++r)
-        for (int d = 0; d < 4; ++d) rows[r][d] = perfuse_test::bf16_to_bits(__float2bfloat16(row_f32(r, d)));
+        for (int d = 0; d < 4; ++d) rows[r][d] = bf16_to_bits(__float2bfloat16(row_f32(r, d)));
 
     const int64_t mults[3] = {1, 3, -5}, offs[4] = {0, 5, 9, 13}, vocab[4] = {5, 4, 4, 3};
     const uint8_t pad[8] = {};
@@ -799,7 +880,7 @@ void test_bf16_engram_table() {
     std::vector<int64_t> hist_full = {9, 9}, hist_chunk = {9, 9};
     std::vector<uint16_t> full(6 * 16), chunk(6 * 16);
     table.hash_and_gather_seq(toks, 6, hist_full, full.data());
-    table.hash_and_gather_seq(toks + 0, 2, hist_chunk, chunk.data() + 0 * 16);
+    table.hash_and_gather_seq(toks, 2, hist_chunk, chunk.data());
     table.hash_and_gather_seq(toks + 2, 1, hist_chunk, chunk.data() + 2 * 16);
     table.hash_and_gather_seq(toks + 3, 3, hist_chunk, chunk.data() + 3 * 16);
     require(chunk == full && hist_full == std::vector<int64_t>({6, 3}) && hist_chunk == hist_full,
@@ -828,8 +909,8 @@ struct ScopedModel {
 };
 
 // Builds a minimal 1-layer full-attention Qwen4 FITQ model with either resident
-// int8row embeddings or bit-equivalent exact FP16 embeddings (spec: 1=MTP, 2=DFlash2).
-uint64_t build_tiny_fitq_qwen4(bool int8row_embed, int spec_mode) {
+// int8row embeddings or bit-equivalent exact FP16 embeddings.
+uint64_t build_tiny_fitq_qwen4(bool int8row_embed, bool mtp) {
     constexpr int64_t V = 256, H = 512, HC = 4, HC_H = HC * H, RANK = 64;
     constexpr int64_t NH = 4, NKV = 2, D = 128, E = 4, MOE_I = 128, SH_I = 128;
 
@@ -874,9 +955,9 @@ uint64_t build_tiny_fitq_qwen4(bool int8row_embed, int spec_mode) {
     require_api(perfuse_cuda_create(&mcfg, &h), "fitq e2e create");
     require_api(perfuse_cuda_configure_qwen4(h, &qcfg, nullptr, 0), "fitq e2e qwen4");
     require_api(perfuse_cuda_configure_fitq(h), "fitq e2e fitq");
-    if (spec_mode == 1) {
+    if (mtp) {
         require_api(perfuse_cuda_configure_qwen4_mtp_policy(h, 0, 256, 0, 0), "fitq e2e mtp");
-    } else if (spec_mode == 2) {
+    } else {
         PerfuseCudaDFlash2Config df{};
         df.hidden_size = H;
         df.intermediate_size = H;
@@ -903,10 +984,9 @@ uint64_t build_tiny_fitq_qwen4(bool int8row_embed, int spec_mode) {
     uint32_t seed = 0x7001u;
     auto load_raw = [&](const std::string& name, uint32_t dtype,
                         std::initializer_list<int64_t> sh, const void* ptr, size_t bytes) {
-        std::vector<int64_t> shape(sh);
         require_api(perfuse_cuda_load_weight(
             h, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
-            dtype, shape.data(), shape.size(), reinterpret_cast<const uint8_t*>(ptr), bytes),
+            dtype, sh.begin(), sh.size(), reinterpret_cast<const uint8_t*>(ptr), bytes),
             "load " + name);
     };
     auto load_f16 = [&](const std::string& name, std::initializer_list<int64_t> sh,
@@ -968,14 +1048,7 @@ uint64_t build_tiny_fitq_qwen4(bool int8row_embed, int spec_mode) {
         load_raw("model.embed_tokens.weight.q", 5u, {V, H}, emb_q.data(), emb_q.size());
         load_raw("model.embed_tokens.weight.scales", 1u, {V}, emb_sc.data(), emb_sc.size() * sizeof(__half));
     } else {
-        std::vector<__half> emb_f16(static_cast<size_t>(V * H));
-        for (int64_t r = 0; r < V; ++r) {
-            const float s = __half2float(emb_sc[static_cast<size_t>(r)]);
-            for (int64_t c = 0; c < H; ++c) {
-                const size_t idx = static_cast<size_t>(r * H + c);
-                emb_f16[idx] = __float2half(s * static_cast<float>(static_cast<int>(emb_q[idx]) - 128));
-            }
-        }
+        const auto emb_f16 = reference_int8row(emb_q, emb_sc, H);
         load_raw("model.embed_tokens.weight", 1u, {V, H}, emb_f16.data(), emb_f16.size() * sizeof(__half));
     }
 
@@ -985,28 +1058,24 @@ uint64_t build_tiny_fitq_qwen4(bool int8row_embed, int spec_mode) {
     load_hc("model.hyper_connection_mixer", false);
     load_full_layer("model.layers.0.");
 
-    if (spec_mode == 1) {
+    if (mtp) {
         load_f16("mtp.pre_fc_norm_hidden.weight", {HC_H}, -0.05f, 0.10f);
         load_f16("mtp.pre_fc_norm_embedding.weight", {H}, -0.05f, 0.10f);
         load_f16("mtp.fc_hidden.weight", {H, H});
         load_fitq_mat("mtp.fc_embedding.weight", "S.H.signs", H, H, 48u, 128u, 0.03549775f);
         load_full_layer("mtp.layers.0.");
         load_hc("mtp.hyper_connection_mixer", false);
-    } else if (spec_mode == 2) {
+    } else {
         auto load_df = [&](const std::string& name, std::initializer_list<int64_t> sh,
                            float lo = -0.15f, float span = 0.30f) {
             size_t n = 1;
-            std::vector<int64_t> shape(sh);
-            for (int64_t d : shape) n *= static_cast<size_t>(d);
+            for (int64_t d : sh) n *= static_cast<size_t>(d);
             std::vector<uint16_t> buf(n);
             uint32_t s = splitmix32(seed);
-            for (size_t i = 0; i < n; ++i) {
-                float v = lo + span * (static_cast<float>(splitmix32(s) & 0xFFFFu) / 65535.0f);
-                buf[i] = bf16_to_bits(__float2bfloat16(v));
-            }
+            for (auto& bits : buf) bits = bf16_to_bits(__float2bfloat16(gen_value(s, lo, span)));
             require_api(perfuse_cuda_load_dflash2_weight(
                 h, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
-                0u, shape.data(), shape.size(),
+                0u, sh.begin(), sh.size(),
                 reinterpret_cast<const uint8_t*>(buf.data()), buf.size() * sizeof(uint16_t)),
                 "load df " + name);
         };
@@ -1045,7 +1114,7 @@ void test_qwen4_int8row_embedding_e2e() {
     const int32_t blocks[2] = {0, 1};
 
     auto read_hidden = [](uint64_t h, size_t expected_rows) {
-        std::vector<uint16_t> buf(expected_rows * kRowElems);
+        std::vector<uint16_t> buf(expected_rows * kRowElems, 0x7e00u);
         uint32_t rows = 0;
         require_api(perfuse_cuda_qwen4_test_copy_exported_hidden(h, 0u, buf.data(), buf.size(), &rows),
                     "copy_exported_hidden");
@@ -1055,101 +1124,60 @@ void test_qwen4_int8row_embedding_e2e() {
         return buf;
     };
 
-    // 1) Normal prefill + normal decode + 2 MTP rounds (eager + CUDA Graph capture/replay).
-    {
-        ScopedModel m_q{build_tiny_fitq_qwen4(true, 1)};
-        ScopedModel m_f{build_tiny_fitq_qwen4(false, 1)};
+    const uint32_t mtp_prompt[] = {1, 42, 128, 255}, df_prompt[] = {3, 77, 144, 250};
+    for (bool mtp : {true, false}) {
+        const std::string name = mtp ? "MTP " : "DFlash2 ";
+        ScopedModel q{build_tiny_fitq_qwen4(true, mtp)};
+        ScopedModel f{build_tiny_fitq_qwen4(false, mtp)};
+        const uint64_t id = 1;
+        const uint32_t positions[] = {0, 1, 2, 3, 4};
+        const int32_t slots[] = {0, 1, 2, 3, 4};
+        uint32_t pos = 0;
+        auto step = [&](const uint32_t* input, uint32_t rows, const std::string& tag) {
+            const uint32_t starts[] = {0, rows}, ctx = pos + rows, sample = rows - 1;
+            auto run = [&](uint64_t handle) {
+                uint32_t token = UINT32_MAX;
+                require_api(perfuse_cuda_execute_step(
+                    handle, input, rows, positions + pos, rows, slots + pos, rows, starts, 2, &ctx, 1,
+                    &id, 1, blocks, 2, 2, &sample, 1, &id, 1, &greedy, 1, &token, 1), tag);
+                return token;
+            };
+            const auto token = run(q.handle);
+            require(run(f.handle) == token && token < 256, tag + " token mismatch");
+            require(read_hidden(q.handle, rows) == read_hidden(f.handle, rows), tag + " hidden bit mismatch");
+            pos = ctx;
+            return token;
+        };
+        uint32_t anchor = step(mtp ? mtp_prompt : df_prompt, 4, name + "prefill");
+        if (mtp) anchor = step(&anchor, 1, name + "decode");
 
-        const uint32_t p_toks[4] = {1u, 42u, 128u, 255u};
-        const uint32_t p_pos[4] = {0u, 1u, 2u, 3u};
-        const int32_t p_slots[4] = {0, 1, 2, 3};
-        const uint32_t q_starts[2] = {0u, 4u};
-        const uint32_t p_ctx[1] = {4u};
-        const uint64_t seqs[1] = {1ULL};
-        const uint32_t p_sample[1] = {3u};
-        uint32_t tok_q = 0, tok_f = 0;
-
-        require_api(perfuse_cuda_execute_step(
-            m_q.handle, p_toks, 4, p_pos, 4, p_slots, 4, q_starts, 2, p_ctx, 1,
-            seqs, 1, blocks, 2, 2, p_sample, 1, seqs, 1, &greedy, 1, &tok_q, 1), "prefill int8row");
-        require_api(perfuse_cuda_execute_step(
-            m_f.handle, p_toks, 4, p_pos, 4, p_slots, 4, q_starts, 2, p_ctx, 1,
-            seqs, 1, blocks, 2, 2, p_sample, 1, seqs, 1, &greedy, 1, &tok_f, 1), "prefill f16");
-        require(tok_q == tok_f, "prefill token mismatch");
-        require(read_hidden(m_q.handle, 4) == read_hidden(m_f.handle, 4), "prefill hidden bit mismatch");
-
-        const uint32_t d_pos[1] = {4u};
-        const int32_t d_slot[1] = {4};
-        const uint32_t d_starts[2] = {0u, 1u};
-        const uint32_t d_ctx[1] = {5u};
-        const uint32_t d_sample[1] = {0u};
-        uint32_t anchor_q = 0, anchor_f = 0;
-        require_api(perfuse_cuda_execute_step(
-            m_q.handle, &tok_q, 1, d_pos, 1, d_slot, 1, d_starts, 2, d_ctx, 1,
-            seqs, 1, blocks, 2, 2, d_sample, 1, seqs, 1, &greedy, 1, &anchor_q, 1), "decode int8row");
-        require_api(perfuse_cuda_execute_step(
-            m_f.handle, &tok_f, 1, d_pos, 1, d_slot, 1, d_starts, 2, d_ctx, 1,
-            seqs, 1, blocks, 2, 2, d_sample, 1, seqs, 1, &greedy, 1, &anchor_f, 1), "decode f16");
-        require(anchor_q == anchor_f, "decode token mismatch");
-        require(read_hidden(m_q.handle, 1) == read_hidden(m_f.handle, 1), "decode hidden bit mismatch");
-
-        uint32_t pos = 5u, anchor = anchor_q;
         for (int round = 0; round < 2; ++round) {
-            uint32_t sq = 0, sf = 0, cq = 0, cf = 0;
-            uint32_t oq[4] = {}, of[4] = {};
-            const PerfuseCudaSpecSeq seq{1, anchor, pos, pos, 3, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, 2, 0, greedy};
-            require_api(perfuse_cuda_submit_speculative_round(m_q.handle, &seq, 1, blocks, 2, nullptr, 0, &sq), "mtp sub q");
-            require_api(perfuse_cuda_collect_speculative_round(m_q.handle, sq, oq, 4, &cq, 1, nullptr, 0), "mtp col q");
-            require_api(perfuse_cuda_submit_speculative_round(m_f.handle, &seq, 1, blocks, 2, nullptr, 0, &sf), "mtp sub f");
-            require_api(perfuse_cuda_collect_speculative_round(m_f.handle, sf, of, 4, &cf, 1, nullptr, 0), "mtp col f");
-            require(cq == cf && cq >= 1u && cq <= 4u, "mtp round count mismatch");
-            for (uint32_t i = 0; i < cq; ++i) require(oq[i] == of[i], "mtp round token mismatch");
-            require(read_hidden(m_q.handle, 4) == read_hidden(m_f.handle, 4), "mtp verify hidden bit mismatch");
-            pos += cq;
-            anchor = oq[cq - 1u];
+            const PerfuseCudaSpecSeq seq{id, anchor, pos, pos, 3, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0, 2, 0, greedy};
+            auto run = [&](uint64_t handle) {
+                uint32_t slot, count = 0, suffix = UINT32_MAX;
+                std::vector<uint32_t> tokens(4, UINT32_MAX);
+                captures = launches = 0;
+                require_api(perfuse_cuda_submit_speculative_round(handle, &seq, 1, blocks, 2, nullptr, 0, &slot),
+                            name + "submit");
+                require_api(perfuse_cuda_collect_speculative_round(handle, slot, tokens.data(), 4, &count, 1,
+                            mtp ? nullptr : &suffix, mtp ? 0 : 1), name + "collect");
+                require(launches >= 2 && (round == 0 ? captures >= 2 : captures == 0),
+                        name + "expected draft and verify graph " + (round ? "replay" : "capture"));
+                require(count >= 1 && count <= tokens.size(), name + "invalid round count");
+                tokens.resize(count);
+                for (auto token : tokens) require(token < 256, name + "invalid round token");
+                if (!mtp) require(suffix == 0, name + "unexpected suffix");
+                return tokens;
+            };
+            const auto tokens = run(q.handle);
+            require(tokens == run(f.handle), name + "round tokens or count mismatch");
+            require(read_hidden(q.handle, 4) == read_hidden(f.handle, 4), name + "verify hidden bit mismatch");
+            pos += tokens.size();
+            anchor = tokens.back();
         }
     }
 
-    // 2) DFlash2 speculative rounds (eager + CUDA Graph capture/replay) bit-exact equivalence.
-    {
-        ScopedModel m_q{build_tiny_fitq_qwen4(true, 2)};
-        ScopedModel m_f{build_tiny_fitq_qwen4(false, 2)};
-
-        const uint32_t p_toks[4] = {3u, 77u, 144u, 250u};
-        const uint32_t p_pos[4] = {0u, 1u, 2u, 3u};
-        const int32_t p_slots[4] = {0, 1, 2, 3};
-        const uint32_t q_starts[2] = {0u, 4u};
-        const uint32_t p_ctx[1] = {4u};
-        const uint64_t seqs[1] = {1ULL};
-        const uint32_t p_sample[1] = {3u};
-        uint32_t anchor_q = 0, anchor_f = 0;
-
-        require_api(perfuse_cuda_execute_step(
-            m_q.handle, p_toks, 4, p_pos, 4, p_slots, 4, q_starts, 2, p_ctx, 1,
-            seqs, 1, blocks, 2, 2, p_sample, 1, seqs, 1, &greedy, 1, &anchor_q, 1), "df prefill q");
-        require_api(perfuse_cuda_execute_step(
-            m_f.handle, p_toks, 4, p_pos, 4, p_slots, 4, q_starts, 2, p_ctx, 1,
-            seqs, 1, blocks, 2, 2, p_sample, 1, seqs, 1, &greedy, 1, &anchor_f, 1), "df prefill f");
-        require(anchor_q == anchor_f, "df prefill token mismatch");
-
-        uint32_t pos = 4u, anchor = anchor_q;
-        for (int round = 0; round < 2; ++round) {
-            PerfuseCudaSpecSeq spec{1ULL, anchor, pos, pos, 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, greedy};
-            uint32_t sq = 0, sf = 0, cq = 0, cf = 0, srq = 0, srf = 0;
-            uint32_t oq[4] = {}, of[4] = {};
-            require_api(perfuse_cuda_submit_speculative_round(m_q.handle, &spec, 1, blocks, 2, nullptr, 0, &sq), "df sub q");
-            require_api(perfuse_cuda_collect_speculative_round(m_q.handle, sq, oq, 4, &cq, 1, &srq, 1), "df col q");
-            require_api(perfuse_cuda_submit_speculative_round(m_f.handle, &spec, 1, blocks, 2, nullptr, 0, &sf), "df sub f");
-            require_api(perfuse_cuda_collect_speculative_round(m_f.handle, sf, of, 4, &cf, 1, &srf, 1), "df col f");
-            require(cq == cf && cq >= 1u && cq <= 4u, "df round count mismatch");
-            for (uint32_t i = 0; i < cq; ++i) require(oq[i] == of[i], "df round token mismatch");
-            require(read_hidden(m_q.handle, 4) == read_hidden(m_f.handle, 4), "df verify hidden bit mismatch");
-            pos += cq;
-            anchor = oq[cq - 1u];
-        }
-    }
-
-    // 3) Fast-fail validation: ambiguous exact + int8row, and missing scales.
+    // Fast-fail validation: ambiguous exact + int8row, and missing scales.
     for (bool ambiguous : {true, false}) {
         PerfuseCudaModelConfig mcfg{};
         mcfg.vocab_size = 16; mcfg.hidden_size = 128; mcfg.intermediate_size = 128;
@@ -1200,6 +1228,7 @@ int main() {
         test_routed_fusion(false, true);
         test_fitq_mtp_subset_head_kernels();
         test_materialize_and_embedding();
+        test_wide_materialize();
         test_bf16_engram_table();
         test_qwen4_int8row_embedding_e2e();
         std::printf("ALL FITQ TESTS PASSED\n");

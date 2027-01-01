@@ -57,7 +57,7 @@ struct Cache {
 template<bool Maximum = false>
 __device__ __forceinline__ float reduce(float v) {
     __shared__ float tmp[8];
-    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     for (int pass = 0; pass < 2; ++pass) {
         #pragma unroll
         for (int i = 16; i; i >>= 1) {
@@ -76,17 +76,18 @@ __device__ __forceinline__ float reduce(float v) {
 
 template<int D>
 __global__ void rms(__half* data, const __nv_bfloat16* weight) {
-    int d = threadIdx.x;
-    data += blockIdx.x * D;
+    static_assert(D % 256 == 0);
+    data += blockIdx.x * D + threadIdx.x;
+    weight += threadIdx.x;
     float sum = 0;
     #pragma unroll
-    for (int j = d; j < D; j += 256) {
+    for (int j = 0; j < D; j += 256) {
         float x = __half2float(data[j]);
         sum += x * x;
     }
     float inv = rsqrtf(reduce(sum) / D + 1.e-5f);
     #pragma unroll
-    for (int j = d; j < D; j += 256)
+    for (int j = 0; j < D; j += 256)
         data[j] = __float2half(__half2float(data[j]) * inv * __bfloat162float(weight[j]));
 }
 

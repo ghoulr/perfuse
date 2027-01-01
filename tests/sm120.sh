@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 host=${1:?Usage: tests/sm120.sh SSH_HOST}
-tests=(fitq speculative qwen4_kv dflash2 concurrent prefix state_cache logit_mask moe_cache moe_prefetch grouped_prefill)
+tests=(fitq speculative qwen4_kv dflash2 concurrent prefix state_cache logit_mask moe_cache moe_prefetch grouped_prefill pooling q5_k)
 out="$PWD/build/sm120"
 native=pkg/backend_cuda/csrc/build
 mkdir -p "$native" "$out"/{home,bin} "$out/src/$native"
