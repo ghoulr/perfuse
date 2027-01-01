@@ -93,6 +93,7 @@ priv fn make_test_tokenizer(
     extra_vocab: [(str, u64)],
     merges: [str],
     pre_tokenizer_regex: Option<str> = .None,
+    ignore_merges: bool = false,
 ) -> Tokenizer fails { core.EngineError } {
     let w = std.json.Writer.with_capacity(8192u64)
     w.begin_object()
@@ -126,6 +127,7 @@ priv fn make_test_tokenizer(
     }
     w.key("model")
     w.begin_object()
+    w.field_bool("ignore_merges", ignore_merges)
     w.key("vocab")
     w.begin_object()
     let extra_cp = 256u32
@@ -519,5 +521,28 @@ test "ChatML breakpoints never change BPE merges or split a token" {
         assert plain.token_ids == marked.token_ids && marked.breakpoints.len() == 2
         assert marked.token_ids[marked.breakpoints[0] - 1] == 266
         assert marked.breakpoints[1] == marked.breakpoints[0] + 1
+    }
+}
+
+test "GLM5 groups Unicode digits in threes and falls back to ranked merges after whole-piece lookup" {
+    let tok = make_test_tokenizer([], [("123", 256), ("45", 257), ("aa", 258), ("aaa", 259)],
+        ["aa a", "a a"], .Some(r#"\p{N}{1,3}"#), true)?
+    assert tok.encode("12345") == [256u32, 257]
+    assert tok.encode("aaaa") == [259u32, 97]
+    let spans = split_spans("1२３4", false, true)
+    assert spans.len() == 2 && spans[0].end == 7
+
+    // Reference IDs from the GLM-5.3-Flash Hugging Face tokenizer.
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PERFUSE_GLM5_DIR") is .Some(dir) {
+            let tok = Tokenizer.from_dir(dir)?
+            assert tok.vocab_size() == 154856
+            for id in [154820u32, 154827, 154829] { assert tok.is_special_token(id) }
+            assert !tok.is_special_token(154841)
+            let text = "I'm in 上海！1234567890  x\n😀 中文和English混合 /nothink"
+            let ids = tok.encode(text)
+            assert ids == [40u32, 2776, 304, 103488, 6313, 108714, 100461, 21, 100928, 24, 15, 220, 856, 198, 152336, 117604, 98327, 22515, 101969, 220, 154851]
+            assert tok.decode(ids.view_of(), true) == text
+        }
     }
 }

@@ -4,6 +4,9 @@ pub bundle Language = { tokenizer.Encoding, PromptFormatter, OutputCodec }
 
 /// Use tokenizer.Encoding.append for each data or control segment.
 pub shareable service PromptFormatter {
+    fn parse_request(body: [u8], defaults: GenerationDefaults) -> ChatRequest fails { Error } {
+        parse_chat_request(body, defaults)?
+    }
     fn supports_tools() -> bool { false }
     fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat fails { Error }
 }
@@ -68,6 +71,7 @@ pub struct OutputState {
     pub phase: u32 = 0u32
     priv xml: Option<Qwen4ToolStreamParser> = .None
     priv json_tools: Option<JsonToolStream> = .None
+    priv glm5: Option<Glm5Stream> = .None
 }
 
 pub fn OutputState.new() -> OutputState { OutputState {} }

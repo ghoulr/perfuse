@@ -143,6 +143,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 // Ordinary greedy steps retain the tree graph. Drain all tickets before switching.
 int32_t perfuse_cuda_configure_eagle_rounds(uint64_t handle, uint32_t* max_sequences);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
+int32_t perfuse_cuda_configure_glm5(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
 int32_t perfuse_cuda_configure_fitq(uint64_t handle);

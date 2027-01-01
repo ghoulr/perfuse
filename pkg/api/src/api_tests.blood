@@ -424,6 +424,9 @@ priv fn loopback_run_server(
             .Qwen4XmlTools => provide { PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
                 loopback_run_with_adapters(fix, opts, tok.vocab)
             }
+            .Glm5 => provide { PromptFormatter.Glm5, OutputCodec.Glm5 } {
+                loopback_run_with_adapters(fix, opts, tok.vocab)
+            }
         }
     }
 }

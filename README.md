@@ -26,15 +26,37 @@ blood build server.main -o build/perfuse --release
 export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
+在 AMD Radeon 8060S（`gfx1151`）上，安装 ROCm 的 `hipcc`、HIP 和 hipBLASLt 后，将上面的 CMake 配置命令换成 `cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build -DPERFUSE_ROCM=ON -DROCM_ARCH=gfx1151`。其余构建步骤相同。
+
 ### 启动服务
 
-将 `MODEL` 设为完整的本地模型快照目录。Qwen4 35B 支持 EXL3 和 [FITQ 2.0](#qwen4-fitq-20)。EXL3 快照需带独立的 `ngram_embedding.safetensors`，主力验收配置为 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 零卸载（`--offload-mib 0`）。
+将 `MODEL` 设为完整的本地模型快照目录。Qwen4 35B 支持 EXL3 和 [FITQ 2.0](#qwen4-fitq-20)。Qwen4 EXL3 快照需带独立的 `ngram_embedding.safetensors`，主力验收配置为 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 零卸载（`--offload-mib 0`）。
 
 最简启动：
 
 ```sh
 build/perfuse --model "$MODEL" --port 8000
 ```
+
+**Ryzen AI Max+ 395 / Radeon 8060S** 使用 [Mia Qwen4-35B-A3B EXL3 v3 4.0 bpw](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB)。快照名为 `24GB`，包含三个主分片和独立的 Engram 表。以下配置用于[单路聊天基准](benchmarks/README.md#35b-单路聊天)，日常使用可去掉 `--no-prefix-caching`。
+
+```sh
+build/perfuse --model "$MODEL" --port 8000 --concurrent 4 \
+  --kv-cache-tokens 32K --kv-cache-dtype fp16 --max-batched-tokens 2048 \
+  --mtp auto --offload-mib 0 --no-prefix-caching
+```
+
+**GLM-5.3-Flash（Radeon 8060S，128 GiB 统一内存）** 支持 [Mia EXL3 2.5 bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) 文本聊天和自动工具调用。使用完整快照，加载时跳过视觉权重。实测 BIOS 分配 96 GiB 显存，另外约 14.77 GiB 系统内存用于映射 7 层路由专家。全部专家常驻内存，GPU 直接读取，无需逐 token 从磁盘调入。
+
+```sh
+build/perfuse --model "$MODEL" --draft-model "$NEXTN_DIR"
+```
+
+GLM 默认最多 4 路，共享 256K（262,144）token 预算，单路可用全部预算，输入和输出合计计入预算。默认 FP8 MTP 已通过单路 262,030 token 输入的口令检索。MLA 按需分配 FP16 缓存，KDA 按请求保存递归状态，禁用跨请求前缀复用。请求中可用 `chat_template_kwargs.enable_thinking=false` 关闭思考。
+
+Mia 快照不含 MTP。要启用官方 MTP，`$NEXTN_DIR` 只需包含[智谱 BF16 NextN 层](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16/tree/f9fed3bbc82291073373d67452e9f25317ef7577)的 889 个张量，保留第 45 层原名，按不超过 512 MiB 的 safetensors 分片和 `model.safetensors.index.json` 组织。加载时默认将 NextN 专家转为 FP8，无需校准集。单路贪心时自动选择 1–3 个草稿。需要保留 BF16 专家时，在启动命令前加 `PERFUSE_GLM5_MTP_FP8=0`。启动日志中的 `fp8` 指主模型，和草稿专家精度独立。
+
+省略 `--draft-model` 可只加载 Mia 主模型。也可用 `--draft-model ngram` 从已出现的文本中预测后续 token。[性能和上下文测试](benchmarks/README.md#glm-53-flash-在-radeon-8060s-上的表现)中 512K 的口令检索使用 ngram。
 
 **24 GiB 单卡推荐配置（RTX 4090）**。35B 零卸载，自适应 MTP，4M 统一 KV 池，128K GPU 热槽，支持单序列 1M 上下文和原图视觉。服务默认不加载 ASR。需要语音时可按[语音转写](#语音转写)单独启用。
 

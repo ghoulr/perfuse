@@ -319,6 +319,7 @@ pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails {
 priv fn parse_tools_value_for_choice(
     tools_cur: Option<std.json.Cursor>,
     choice: ToolChoice,
+    glm5: bool,
 ) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
     let out: Vec<ToolSchema> = []
     let .Some(tc) = tools_cur else { return out }
@@ -417,7 +418,7 @@ priv fn parse_tools_value_for_choice(
             }
         }
 
-        let schema_json = json_from_cursor(item, true)?
+        let schema_json = if glm5 { glm5_tool_schema(fn_cur)? } else { json_from_cursor(item, true)? }
         out.push(ToolSchema {
             name,
             schema_json,
@@ -694,7 +695,9 @@ priv fn parse_chat_messages(
         let break_after: Vec<u64> = []
         let parts = parse_message_content_value(span_cursor(item_raw, content_sp), mut image_urls, mut break_after)?
         let reasoning_span = if reasoning_content_sp.is_some() { reasoning_content_sp } else { reasoning_sp }
-        let reasoning = parse_message_reasoning_value(span_cursor(item_raw, reasoning_span))?
+        let reasoning_cur = span_cursor(item_raw, reasoning_span)
+        let explicit_reasoning = reasoning_cur is .Some(rc) && rc.kind()? is .Str
+        let reasoning = parse_message_reasoning_value(reasoning_cur)?
         let tool_calls = parse_message_tool_calls_value(span_cursor(item_raw, tool_calls_sp), role)?
         let tool_call_id: Option<str> = if span_cursor(item_raw, tool_call_id_sp) is .Some(tcid) {
             let ik = tcid.kind()?
@@ -721,7 +724,7 @@ priv fn parse_chat_messages(
         if role == "tool" || !tool_calls.is_empty() {
             has_tool_history = true
         }
-        part_messages.push(tokenizer.PartMessage { role, parts, break_after, reasoning, tool_calls, tool_call_id })
+        part_messages.push(tokenizer.PartMessage { role, parts, break_after, reasoning, explicit_reasoning, tool_calls, tool_call_id })
     }
     if part_messages.is_empty() {
         fail Error.BadRequest { msg: "'messages' must be a non-empty array" }

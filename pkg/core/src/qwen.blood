@@ -62,6 +62,10 @@ pub fn load_qwen_model(
     if mtp && caps.speculative != .NativeMtp {
         fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
     }
+    let glm_mtp = meta.glm5 && !request.draft_model.is_empty() && request.draft_model != "ngram"
+    if glm_mtp && !file_exists(std.path.join(request.draft_model, "model.safetensors.index.json"))? {
+        fail EngineError.InvalidConfig { msg: "GLM-5.3 requires indexed NextN weights in --draft-model DIR" }
+    }
     if request.draft_model == "ngram" {
         if meta.qwen4.is_some() {
             fail EngineError.InvalidConfig { msg: "--draft-model ngram is not supported for Qwen4 models" }
@@ -109,9 +113,12 @@ pub fn load_qwen_model(
     let (speculation, draft_label) = if mtp {
         QwenLoader.configure_qwen4_mtp_rounds(handle, request.draft_config)?
         (qwen_speculation(true, 0u32, request.draft_config), "")
-    } else if request.draft_model == "ngram" {
-        QwenLoader.configure_draft(handle, 0u32)?
-        (Speculation {}, "spec=ngram")
+    } else if request.draft_model == "ngram" || glm_mtp {
+        QwenLoader.configure_draft(handle, if glm_mtp { meta.config.vocab_size } else { 0u32 })?
+        let spec = if meta.glm5 {
+            Speculation { max_drafts: 3u32, max_sequences: 1u32, greedy_only: true, adapt_by_rate: glm_mtp }
+        } else { Speculation {} }
+        (spec, if glm_mtp { "spec=glm-mtp" } else { "spec=ngram" })
     } else if !request.draft_model.is_empty() {
         load_draft_dir(handle, request.draft_model, meta, request.draft_config)?
     } else { (Speculation {}, "") }
@@ -129,7 +136,10 @@ pub fn load_qwen_model(
             },
             plan.shard_sha256,
         )?
-        .None => load_weights(handle, meta.model_dir, caps.has_aux_weights, mtp)?
+        .None => load_weights(handle, meta.model_dir, caps.has_aux_weights, mtp, !meta.glm5)?
+    }
+    if glm_mtp {
+        load_weights(handle, request.draft_model, true, true, false)?
     }
     QwenLoader.finalize_model(handle, request.num_kv_blocks, request.block_size)?
     LoadedModel {
@@ -216,6 +226,16 @@ priv fn resolve_qwen_arch_spec(m: ModelMeta) -> ArchSpec fails { EngineError } {
 }
 
 priv fn qwen_arch_spec(m: ModelMeta) -> ArchSpec {
+    if m.glm5 {
+        return ArchSpec {
+            default_model_id: "glm-5.3-flash",
+            max_concurrent: 4u32,
+            chat_protocol: .Some(.Glm5),
+            state_mode: .RecurrentAnchor,
+            prefix_stable: false,
+            has_aux_weights: true,
+        }
+    }
     let has_vision = m.vision.is_some()
     let has_hybrid = m.qwen4.is_some()
     let supports_int4_kv = m.config.head_dim == (if has_hybrid { 256u32 } else { 128u32 })

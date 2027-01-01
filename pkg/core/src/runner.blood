@@ -245,6 +245,10 @@ pub struct Speculation {
     pub supports_adapters: bool = false
     /// The ordinary step already verifies a tree for unmodified greedy samples.
     pub inline_greedy: bool = false
+    /// Explicit verification only accepts unconstrained greedy samples.
+    pub greedy_only: bool = false
+    /// Serial drafts are expensive. Adapt to the accepted fraction instead of the count.
+    pub adapt_by_rate: bool = false
     /// Exact, optional history-match width for one unconstrained sequence.
     pub suffix_drafts: u32 = 0u32
     pub full_width_single: bool = false
@@ -261,7 +265,12 @@ pub fn Speculation.can_verify(spec: Speculation, adapter_id: u32) -> bool {
 
 pub fn Speculation.can_inline(spec: Speculation, sampling: SamplingParams, masked: bool) -> bool
 ensures { inline => !inline || (!masked && sampling.temperature == 0.0f32) } {
-    spec.inline_greedy && !masked && sampling.temperature == 0.0f32 &&
+    spec.inline_greedy && sampling.is_plain_greedy(masked)
+}
+
+pub fn SamplingParams.is_plain_greedy(sampling: SamplingParams, masked: bool) -> bool
+ensures { greedy => !greedy || (!masked && sampling.temperature == 0.0f32) } {
+    !masked && sampling.temperature == 0.0f32 &&
         sampling.presence_penalty == 0.0f32 && sampling.frequency_penalty == 0.0f32 &&
         sampling.repetition_penalty == 1.0f32
 }
@@ -574,7 +583,7 @@ requires ticket.owner == m.handle && out_tokens.len() == ticket.num_samples.to_u
 }
 
 pub fn LoadedModel.last_step_drafts(m: LoadedModel) -> DraftReport needs { ModelRunner } {
-    if !m.speculation.inline_greedy { return DraftReport {} }
+    if !m.speculation.inline_greedy && !m.speculation.greedy_only { return DraftReport {} }
     ModelRunner.last_step_drafts(m.handle)
 }
 
@@ -613,6 +622,9 @@ pub fn LoadedModel.submit_speculative_round(
     for s in batch.seqs {
         if !m.speculation.can_verify(s.adapter_id) {
             fail EngineError.InvalidConfig { msg: "proposer cannot verify adapter ${s.adapter_id}" }
+        }
+        if m.speculation.greedy_only && !s.sampling.is_plain_greedy(!proposals.is_empty()) {
+            fail EngineError.InvalidConfig { msg: "proposer requires unconstrained greedy sampling" }
         }
         let suffix = batch.seqs.len() == 1u64 && s.drafts == m.speculation.suffix_drafts
         if s.drafts == 0u32 || s.drafts > MAX_SPEC_DRAFTS || (!suffix && s.drafts > m.speculation.max_drafts) {

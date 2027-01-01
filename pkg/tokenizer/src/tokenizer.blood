@@ -43,6 +43,8 @@ pub struct Tokenizer {
     priv max_rank_len: u64 = 0u64
     priv vocab_fingerprint: u64
     priv pretokenize_marks: bool = false
+    priv group_digits: bool = false
+    priv whole_pieces: Map<Vec<u8>, u32> = Map.new()
 }
 
 @overflow(wrap)
@@ -105,7 +107,7 @@ priv fn close_map(move m: std.ReadMap) {
     assert closed.is_ok()
 }
 
-priv fn split_regex_includes_marks(node: std.json.Cursor) -> bool fails { std.json.Bad } {
+priv fn split_regex_contains(node: std.json.Cursor, needle: str) -> bool fails { std.json.Bad } {
     if !(node.kind()? is .Object) {
         return false
     }
@@ -117,7 +119,7 @@ priv fn split_regex_includes_marks(node: std.json.Cursor) -> bool fails { std.js
     if kind == "Split" {
         if node.get_field("pattern")? is .Some(pat_cur) && pat_cur.kind()? is .Object {
             if pat_cur.get_field("Regex")? is .Some(rx_cur) && rx_cur.kind()? is .Str {
-                return rx_cur.as_str()?.contains(r#"\p{M}"#)
+                return rx_cur.as_str()?.contains(needle)
             }
         }
         return false
@@ -128,7 +130,7 @@ priv fn split_regex_includes_marks(node: std.json.Cursor) -> bool fails { std.js
             while true {
                 let opt = cur.next_elem()?
                 let .Some(item) = opt else { break }
-                if split_regex_includes_marks(item)? {
+                if split_regex_contains(item, needle)? {
                     return true
                 }
             }
@@ -280,19 +282,23 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         _ => ?
     }
 
-    let pretokenize_marks = try {
+    let (pretokenize_marks, group_digits) = try {
         if root.get_field("pre_tokenizer")? is .Some(pt_cur) {
-            split_regex_includes_marks(pt_cur)?
+            (split_regex_contains(pt_cur, r#"\p{M}"#)?, split_regex_contains(pt_cur, r#"\p{N}{1,3}"#)?)
         } else {
-            false
+            (false, false)
         }
     } catch {
         std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "malformed pre_tokenizer in tokenizer.json" }
     }
 
+    let ignore_merges = try { model_cur.bool_or("ignore_merges", false)? } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "invalid model.ignore_merges in tokenizer.json" }
+    }
+    let whole_pieces = if ignore_merges { move bytes_to_id } else { Map.new<Vec<u8>, u32>() }
     let vocab_fingerprint = fnv1a_bytes(raw)
     let vocab = Vocabulary { id_to_bytes, is_special, added_tokens }
-    Tokenizer { vocab, byte_to_id, merges, tiktoken_ranks: Map.new(), vocab_fingerprint, pretokenize_marks }
+    Tokenizer { vocab, byte_to_id, merges, tiktoken_ranks: Map.new(), vocab_fingerprint, pretokenize_marks, group_digits, whole_pieces }
 }
 
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
@@ -352,6 +358,11 @@ priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>)
     let n = piece.len()
     if n == 1u64 {
         out.push(t.byte_to_id[piece[0].to_u64()])
+        return
+    }
+    // HF ignore_merges prefers an exact vocabulary hit, then runs the normal pair rules.
+    if !t.whole_pieces.is_empty() && t.whole_pieces.index_of_slice_opt(piece) is .Some(i) {
+        out.push(t.whole_pieces.values_view()[i])
         return
     }
     if n == 2u64 {
@@ -421,8 +432,8 @@ priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>)
         prev[first_r] = BPE_DELETED
         merged_nodes.push(first_l.to_u32())
 
-        // Drain any remaining occurrences at the exact same best_rank in left-to-right order.
-        while heap.peek_view() is .Some(top) && (top.value >> 32u64).to_u32() == best_rank {
+        // HF ignore_merges updates neighbors after each merge. Otherwise drain remaining occurrences at the exact same best_rank in left-to-right order.
+        while t.whole_pieces.is_empty() && heap.peek_view() is .Some(top) && (top.value >> 32u64).to_u32() == best_rank {
             let .Some(candidate) = heap.pop() else { break }
             let l = candidate.value & 0xFFFFFFFFu64
             let r_u32 = next[l]
@@ -607,7 +618,7 @@ pub fn TokenCache.encode(c: TokenCache, t: Tokenizer, text: str) -> Vec<u32> {
 }
 
 priv fn encode_plain_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
-    let spans = pretokenize_spans(seg, t.pretokenize_marks)
+    let spans = split_spans(seg, t.pretokenize_marks, t.group_digits)
     let bytes: [u8] = seg
     for sp in spans {
         bpe_encode_piece(t, bytes[sp.start..sp.end], mut out)
@@ -791,11 +802,11 @@ pub layer Encoding.CachedBpe(tok: Tokenizer, cache: TokenCache): Encoding {
 
 // Never split a BPE merge to honor a cache hint. A boundary inside a token is not reusable.
 priv fn append_chatml_text(
-    move text: std.text.Builder, mut offsets: Vec<u64>, mut ids: Vec<u32>, mut points: Vec<u64>,
+    text: str, mut offsets: Vec<u64>, mut ids: Vec<u32>, mut points: Vec<u64>,
 ) needs { Encoding } {
     let start = ids.len()
     let len = text.len()
-    Encoding.append(text.finish(), false, mut ids)
+    Encoding.append(text, false, mut ids)
     if offsets.is_empty() { return }
     let pos = start
     let bytes = 0u64
@@ -829,14 +840,14 @@ priv fn encode_qwen3_content(
             }
             .Image => {
                 let before = std.mem.replace(mut text, std.text.Builder.new())
-                append_chatml_text(move before, mut offsets, mut out, mut breakpoints)
+                append_chatml_text(before.finish(), mut offsets, mut out, mut breakpoints)
                 Encoding.append(core.image_placeholder(), true, mut out)
                 if marked { push_prefix_hint(mut breakpoints, out.len()) }
             }
         }
     }
     text.push_str(suffix)
-    append_chatml_text(move text, mut offsets, mut out, mut breakpoints)
+    append_chatml_text(text.finish(), mut offsets, mut out, mut breakpoints)
 }
 
 priv fn encode_qwen3_vl_tools(

@@ -1,0 +1,187 @@
+namespace api
+
+priv fn glm5_thinking(body: [u8], fields: RequestFields) -> ThinkingControls fails { std.json.Bad, Error } {
+    let enabled = read_opt_bool_strict_val(span_cursor(body, fields.enable_thinking), "enable_thinking")?
+    let preserve = read_opt_bool_strict_val(span_cursor(body, fields.preserve_thinking), "preserve_thinking")?
+    let effort = opt_non_null_span(body, fields.reasoning_effort)?
+    if span_cursor(body, fields.chat_template_kwargs) is .Some(kw) && !(kw.kind()? is .Null) {
+        if !(kw.kind()? is .Object) { fail Error.BadRequest { msg: "'chat_template_kwargs' must be an object" } }
+        if enabled.is_none() { enabled = read_opt_bool_strict_val(kw.get_field("enable_thinking")?, "enable_thinking")? }
+        if effort.is_none() { effort = kw.get_field("reasoning_effort")? }
+        if preserve.is_none() { preserve = read_opt_bool_strict_val(kw.get_field("preserve_thinking")?, "preserve_thinking")? }
+        if preserve.is_none() && read_opt_bool_strict_val(kw.get_field("clear_thinking")?, "clear_thinking")? is .Some(clear) {
+            preserve = .Some(!clear)
+        }
+    }
+    let level = tokenizer.ThinkingEffort.XHigh
+    if effort is .Some(e) && !(e.kind()? is .Null) {
+        level = match e.as_str()? {
+            "low" => .Low
+            "high" => .High
+            "off" => .Off
+            _ => .XHigh
+        }
+    }
+    ThinkingControls {
+        effort: level, enable_thinking: (enabled ?? true) && !(level is .Off), preserve_thinking: preserve ?? true,
+    }
+}
+
+priv fn glm5_tool_schema(cur: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    if cur.bool_or("defer_loading", false)? { return "" }
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let obj = cur
+    while obj.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "strict" || key == "defer_loading" { continue }
+        if out.len() > 1 { out.push_str(", ") }
+        out.push_str(json_encode_string(key))
+        out.push_str(": ")
+        out.push_str(json_from_cursor(f.value, true)?)
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+pub layer PromptFormatter.Glm5: PromptFormatter needs { tokenizer.Encoding } {
+    fn supports_tools() -> bool { true }
+    fn parse_request(body: [u8], defaults: GenerationDefaults) -> ChatRequest fails { Error } {
+        parse_chat_for_template(body, defaults, true)?
+    }
+    fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat fails { Error } {
+        try {
+            tokenizer.format_glm5(request.part_messages.view_of(), tools_json, .{
+                effort: request.reasoning_effort,
+                enable_thinking: request.enable_thinking,
+                preserve_thinking: request.preserve_thinking,
+            })?
+        } catch {
+            e => fail Error.BadRequest { msg: "$e" }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Glm5Phase { Thinking, Content, Name, Key, BeforeValue, Value, AfterValue, Invalid }
+
+priv struct Glm5Stream {
+    phase: Glm5Phase
+    parse_tools: bool
+    index: u64 = 0
+    name: str = ""
+    key: str = ""
+    first: bool = true
+}
+
+// GLM emits each structural marker as one added token. Buffer just the
+// current name, key or value until its type and boundary are known.
+priv fn Glm5Stream.push(
+    mut p: Glm5Stream, mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32, tools: [ToolSchema],
+) -> AssistantStreamDelta {
+    let delta = AssistantStreamDelta {}
+    let piece = vocab.token_bytes(id)
+    if p.phase is .Thinking {
+        if piece == b"</think>" {
+            delta.reasoning = state.decoder.flush()
+            p.phase = .Content
+        } else {
+            delta.reasoning = state.decoder.push_piece(vocab, id)
+        }
+    } else if p.parse_tools && piece == b"<tool_call>" {
+        if !(p.phase is .Content) {
+            state.incomplete_tool_call = true
+            if !p.name.is_empty() { p.index += 1 }
+        }
+        delta.content = state.decoder.flush()
+        p.phase = .Name
+        p.name = ""
+        p.first = true
+        state.buffer = ""
+    } else if p.phase is .Content {
+        if p.index == 0 { delta.content = state.decoder.push_piece(vocab, id) }
+    } else if piece == b"</tool_call>" || piece == b"<arg_key>" {
+        if p.phase is .Name {
+            p.name = state.buffer.trim()
+            state.buffer = ""
+            if !p.name.is_empty() {
+                delta.tool_calls.push(ToolCallDelta {
+                    index: p.index, id: .Some("call_${state.req_seq}_${p.index}"), name: .Some(p.name.clone()),
+                })
+            }
+        }
+        if p.name.is_empty() || !(p.phase is .Name | .AfterValue) {
+            state.incomplete_tool_call = true
+            p.phase = .Invalid
+        } else if piece == b"<arg_key>" {
+            p.phase = .Key
+        } else {
+            push_arg_fragment(mut delta, p.index, if p.first { "{}" } else { "}" })
+            delta.completed_tool_calls = 1
+            p.index += 1
+            p.phase = .Content
+        }
+    } else if p.phase is .Key && piece == b"</arg_key>" {
+        p.key = std.mem.replace(mut state.buffer, "")
+        p.phase = .BeforeValue
+    } else if p.phase is .BeforeValue && piece == b"<arg_value>" {
+        p.phase = .Value
+    } else if p.phase is .Value && piece == b"</arg_value>" {
+        let (kind, nullable) = lookup_param_schema(tools, p.name, p.key)
+        let value = format_typed_param_json(state.buffer, kind, nullable)
+        let sep = if p.first { "{" } else { "," }
+        push_arg_fragment(mut delta, p.index, "$sep${json_encode_string(p.key)}:$value")
+        state.buffer = ""
+        p.first = false
+        p.phase = .AfterValue
+    } else if p.phase is .Name | .Key | .Value {
+        state.buffer.push(state.decoder.push_piece(vocab, id))
+    } else if !state.decoder.push_piece(vocab, id).trim().is_empty() {
+        p.phase = .Invalid
+    }
+    delta
+}
+
+pub layer OutputCodec.Glm5: OutputCodec {
+    fn supports_tools() -> bool { true }
+
+    fn start(vocab: tokenizer.Vocabulary, options: StreamOptions) -> OutputState {
+        if !options.enable_thinking && !options.parse_tools { return OutputState {} }
+        OutputState { glm5: .Some(Glm5Stream {
+            phase: if options.enable_thinking { .Thinking } else { .Content },
+            parse_tools: options.parse_tools,
+        }) }
+    }
+
+    fn push(mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let .Some(p) = state.glm5.take() else {
+            return AssistantStreamDelta { content: state.decoder.push_piece(vocab, id) }
+        }
+        let delta = p.push(mut state, vocab, id, tools)
+        state.glm5 = .Some(move p)
+        delta
+    }
+
+    fn finish(mut state: OutputState, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let tail = state.decoder.flush()
+        if state.glm5.take() is .Some(p) {
+            if p.phase is .Thinking { return AssistantStreamDelta { reasoning: tail } }
+            if !(p.phase is .Content) {
+                state.incomplete_tool_call = true
+                return AssistantStreamDelta {}
+            }
+        }
+        AssistantStreamDelta { content: tail }
+    }
+
+    fn compile(
+        spec: StructuredConstraintSpec, tools: [ToolSchema], move index: std.sync.Shared<grammar.VocabIndex>,
+        vocab: tokenizer.Vocabulary, enable_thinking: bool,
+    ) -> Option<grammar.Matcher> fails { Error } {
+        let .Some(close) = vocab.added_token_id("</think>") else {
+            std.sync.Shared.release(move index)
+            fail Error.Internal { msg: "tokenizer is missing the GLM5 thinking delimiter" }
+        }
+        compile_json_structured_matcher(spec, move index, enable_thinking, close)?
+    }
+}

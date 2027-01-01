@@ -63,6 +63,12 @@ pub fn parse_concurrent_value(val: str) -> Option<u32> fails { core.EngineError 
     .Some(v)
 }
 
+pub fn resolve_concurrent(requested: Option<u32>, fallback: u32, limit: u32) -> u32 fails { core.EngineError } {
+    let .Some(n) = requested else { return std.num.min(fallback, limit) }
+    if n > limit { fail core.EngineError.InvalidConfig { msg: "--concurrent exceeds model limit $limit" } }
+    n
+}
+
 /// Parses an optional token-count CLI flag (`auto`/`0` -> `0` when `allow_auto` is true).
 pub fn parse_optional_token_count(val: str, flag: str, allow_auto: bool) -> u64 fails { core.EngineError }
     ensures { n => allow_auto || n > 0 }

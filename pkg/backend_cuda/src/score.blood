@@ -9,6 +9,11 @@ pub fn logits_dtype(meta: core.ModelMeta) -> str {
     if meta.qwen4.is_some() || !meta.quantization_config.is_empty() { "fp16" } else { "bf16" }
 }
 
+// The GLM EXL3 output matrix pads the tokenizer vocabulary to 128 columns.
+pub fn logits_vocab(meta: core.ModelMeta) -> u32 {
+    if meta.glm5 { 154856u32 } else { meta.config.vocab_size }
+}
+
 // Only the offline scorer installs this layer, with one sample and one step in flight.
 priv layer CaptureLogits(position: u32, vocab: u32): core.ModelRunner
     needs { core.ModelRunner, ScoreFfi, CudaFfi, std.sys.Stdio } {
@@ -30,7 +35,7 @@ priv layer CaptureLogits(position: u32, vocab: u32): core.ModelRunner
 pub fn collect_logits(model: core.LoadedModel, move ticket: core.StepTicket, position: u32)
     needs { core.ModelRunner, ScoreFfi, CudaFfi, std.sys.Stdio } fails { core.EngineError } {
     let sampled = [0u32; 1]
-    provide { CaptureLogits(position, model.meta.config.vocab_size) } {
+    provide { CaptureLogits(position, logits_vocab(model.meta)) } {
         let _ = model.collect_step(move ticket, mut sampled)?
     }
 }

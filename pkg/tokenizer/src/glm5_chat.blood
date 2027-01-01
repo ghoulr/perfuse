@@ -1,0 +1,126 @@
+namespace tokenizer
+
+priv fn glm5_tools(tools: [str], mut out: Vec<u32>) needs { Encoding } {
+    Encoding.append("<|system|>\n$TOOLS_HEADER", true, mut out)
+    for schema in tools {
+        if !schema.is_empty() { Encoding.append("$schema\n", false, mut out) }
+    }
+    Encoding.append(
+        "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
+        true, mut out,
+    )
+}
+
+priv fn glm5_call(call: ToolCall, mut out: Vec<u32>) needs { Encoding } {
+    Encoding.append("<tool_call>", true, mut out)
+    Encoding.append(call.name, false, mut out)
+    for arg in call.arguments {
+        Encoding.append("<arg_key>", true, mut out)
+        Encoding.append(arg.name, false, mut out)
+        Encoding.append("</arg_key><arg_value>", true, mut out)
+        Encoding.append(arg.value_text, false, mut out)
+        Encoding.append("</arg_value>", true, mut out)
+    }
+    Encoding.append("</tool_call>", true, mut out)
+}
+
+// The template calls Python str.strip(), including ideographic spaces.
+priv fn glm5_body(content: str, from: u64) -> Span {
+    let start = from
+    let end = content.len()
+    while start < end {
+        let d = std.text.decode_char(content, start)
+        if !std.text.is_whitespace(d.c) { break }
+        start += d.len
+    }
+    while end > start {
+        let pos = content.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(content, pos).c) { break }
+        end = pos
+    }
+    Span { start, end }
+}
+
+priv fn glm5_assistant(
+    msg: PartMessage, keep: bool, mut out: Vec<u32>, mut points: Vec<u64>,
+) needs { Encoding } {
+    let joined = std.text.Builder.new()
+    let offsets: Vec<u64> = []
+    for i in 0..msg.parts.len() {
+        if msg.parts[i] is .Text { text } { joined.push_str(text) }
+        if part_marked(msg, i) { offsets.push(joined.len()) }
+    }
+    let content = joined.finish()
+    Encoding.append("<|assistant|><think>", true, mut out)
+    let start = 0u64
+    if !msg.explicit_reasoning && msg.reasoning.is_empty() && (try content.find("</think>")) is .Ok(close) {
+        let open = if (try std.text.rfind(content[0..close], "<think>")) is .Ok(pos) { pos + 7 } else { 0u64 }
+        if keep { Encoding.append(content[open..close].clone(), false, mut out) }
+        start = (std.text.rfind(content, "</think>") ?? close) + 8
+    } else if keep {
+        Encoding.append(msg.reasoning, false, mut out)
+    }
+    Encoding.append("</think>", true, mut out)
+    let body = glm5_body(content, start)
+    if body.start < body.end {
+        for offset in mut offsets {
+            offset = if offset <= body.start { 0u64 } else { std.num.min(offset, body.end) - body.start }
+        }
+        append_chatml_text(content[body.start..body.end], mut offsets, mut out, mut points)
+    }
+    for call in msg.tool_calls { glm5_call(call, mut out) }
+}
+
+@derive(Copy)
+pub struct Glm5EncodeOptions {
+    pub effort: ThinkingEffort = .XHigh
+    pub enable_thinking: bool = true
+    pub preserve_thinking: bool = true
+}
+
+/// GLM5 Next text template. Tools are unwrapped function schemas, in request order.
+pub fn format_glm5(
+    messages: [PartMessage], tools: [str], options: Glm5EncodeOptions,
+) -> EncodedChat needs { Encoding } fails { core.EngineError } {
+    let roles: Vec<str> = Vec.with_capacity(messages.len())
+    let last_user = 0u64
+    for i in 0..messages.len() {
+        if has_non_text_part(messages[i].parts.view_of()) {
+            fail core.EngineError.InvalidConfig { msg: "GLM5 only supports text messages" }
+        }
+        roles.push(normalize_role(messages[i].role)?)
+        if roles[i] == "user" { last_user = i }
+    }
+    let out: Vec<u32> = []
+    let prefix_hints: Vec<u64> = []
+    let breakpoints: Vec<u64> = []
+    let level = match options.effort { .Low => "Low", .High => "High", _ => "Max" }
+    Encoding.append("[gMASK]<sop><|system|>Reasoning Effort: $level", true, mut out)
+    if !tools.is_empty() { glm5_tools(tools, mut out) }
+    let previous = ""
+    for i in compute_message_order(messages, roles.view_of(), true) {
+        let msg = messages[i]
+        let role = roles[i]
+        if role == "assistant" {
+            glm5_assistant(msg, options.preserve_thinking || i >= last_user, mut out, mut breakpoints)
+            push_prefix_hint(mut prefix_hints, out.len())
+        } else if role == "tool" {
+            if previous != "tool" { Encoding.append("<|observation|>", true, mut out) }
+            Encoding.append("<tool_response>", true, mut out)
+            encode_qwen3_content("", msg, "", mut out, mut breakpoints)
+            Encoding.append("</tool_response>", true, mut out)
+        } else {
+            if role == "user" && (previous == "system" || (previous.is_empty() && !tools.is_empty())) {
+                push_prefix_hint(mut prefix_hints, out.len())
+            }
+            Encoding.append("<|${role}|>", true, mut out)
+            encode_qwen3_content("", msg, "", mut out, mut breakpoints)
+        }
+        previous = role.clone()
+    }
+    push_prefix_hint(mut prefix_hints, out.len())
+    Encoding.append("<|assistant|><think>", true, mut out)
+    // The snapshot always opens thinking. An empty completed block opts out.
+    if !options.enable_thinking { Encoding.append("</think>", true, mut out) }
+    EncodedChat { token_ids: move out, prefix_hints, breakpoints }
+}

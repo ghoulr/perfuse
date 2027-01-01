@@ -76,6 +76,7 @@ pub struct PartMessage {
     /// Zero-based indices in parts, independent of template control tokens.
     pub break_after: Vec<u64> = []
     pub reasoning: str = ""
+    pub explicit_reasoning: bool = false
     pub tool_calls: Vec<ToolCall> = []
     pub tool_call_id: Option<str> = .None
 }
@@ -138,7 +139,8 @@ priv fn has_non_text_part(parts: [ContentPart]) -> bool {
 /// Computes message emission order matching `encoding_qwen4.py`:
 /// reorders each consecutive run of text-only `tool` messages to match the preceding
 /// assistant's `tool_calls[].id` order when every message in the run resolves.
-priv fn compute_message_order(messages: [PartMessage], roles: [str]) -> Vec<u64> {
+/// GLM5 also requires unique nonempty IDs on both sides of an adjacent call/result block.
+priv fn compute_message_order(messages: [PartMessage], roles: [str], unique_ids: bool = false) -> Vec<u64> {
     let n = messages.len()
     let order: Vec<u64> = Vec.with_capacity(n)
     let id_pos: Map<str, u64> = Map.new()
@@ -166,14 +168,14 @@ priv fn compute_message_order(messages: [PartMessage], roles: [str]) -> Vec<u64>
         }
 
         let run: Vec<(u64, u64, u64)> = []
-        let unresolved = false
+        let unresolved = unique_ids && (i == 0 || roles[i - 1] != "assistant" || id_pos.len() != messages[i - 1].tool_calls.len())
         let off = 0u64
         while i < n && roles[i] == "tool" {
             if has_non_text_part(messages[i].parts.view_of()) {
                 unresolved = true
             }
             let matched: Option<u64> = if messages[i].tool_call_id is .Some(cid) {
-                id_pos.lookup(cid)
+                if unique_ids { id_pos.remove(cid) } else { id_pos.lookup(cid) }
             } else {
                 .None
             }

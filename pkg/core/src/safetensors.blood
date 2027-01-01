@@ -215,7 +215,8 @@ priv fn load_shard(
             }
         }
         match mode {
-            .Target { strip_lm_prefix, load_mtp, fitq, .. } => {
+            .Target { strip_lm_prefix, load_mtp, load_vision, fitq } => {
+                if !load_vision && entry.name.starts_with("model.visual.") { continue }
                 if !fitq && !load_mtp && entry.name.starts_with("mtp.") {
                     continue
                 }
@@ -451,8 +452,9 @@ priv fn load_weights(
     dir: str,
     vl: bool,
     load_mtp_weights: bool = true,
+    load_vision: bool = true,
 ) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
-    load_weights_dir(handle, dir, .Target { strip_lm_prefix: vl, load_mtp: load_mtp_weights, load_vision: true, fitq: false })?
+    load_weights_dir(handle, dir, .Target { strip_lm_prefix: vl, load_mtp: load_mtp_weights, load_vision, fitq: false })?
 }
 
 priv fn dimension(n: u64) -> u32 fails { EngineError } {
@@ -906,6 +908,27 @@ priv fn qwen4_config(cur: std.json.Cursor, hidden: u32, head_dim: u32, num_layer
     }
 }
 
+priv fn validate_glm5(cur: std.json.Cursor, cfg: ModelConfig) fails { std.json.Bad, EngineError } {
+    // The native GLM-5.3 entry point has a fixed layer schedule and dimensions.
+    if cfg.hidden_size != 4096u32 || cfg.num_hidden_layers != 45u32 || cfg.vocab_size != 154880u32 ||
+        cfg.num_attention_heads != 64u32 || cfg.num_key_value_heads != 64u32 || cfg.head_dim != 256u32 ||
+        cfg.intermediate_size != 12288u32 || cur.field("kv_lora_rank")?.as_u64()? != 512u64 ||
+        cur.field("n_routed_experts")?.as_u64()? != 288u64 || cur.field("num_experts_per_tok")?.as_u64()? != 8u64 ||
+        cur.field("moe_intermediate_size")?.as_u64()? != 2048u64 || cur.u64_or("num_nextn_predict_layers", 0)? != 0 {
+        fail EngineError.InvalidConfig { msg: "unsupported GLM-5.3 Flash configuration" }
+    }
+}
+
+priv fn read_eos_ids(cur: std.json.Cursor, vocab_size: u32) -> Vec<u32> fails { std.json.Bad, EngineError } {
+    let .Some(eos) = cur.opt_field("eos_token_id")? else { return [] }
+    if eos.kind()? != .Array { return [token_id(eos.as_u64()?, vocab_size, "eos_token_id")?] }
+    let ids: Vec<u32> = []
+    while eos.next_elem()? is .Some(item) {
+        ids.push(token_id(item.as_u64()?, vocab_size, "eos_token_id")?)
+    }
+    ids
+}
+
 priv fn load_config_json(
     path: str,
     max_seq_len: u32,
@@ -917,13 +940,14 @@ priv fn load_config_json(
         let kind = root.str_or("model_type", "qwen3")?
         let vl = kind == "qwen3_vl"
         let is_qwen4 = kind == "qwen4_moe"
-        if !vl && !is_qwen4 && kind != "qwen3" {
+        let glm5 = kind == "glm5_next"
+        if !vl && !is_qwen4 && !glm5 && kind != "qwen3" {
             fail EngineError.InvalidConfig { msg: "unsupported model_type: $kind" }
         }
         if options.enable_vision && !vl && !is_qwen4 {
             fail EngineError.InvalidConfig { msg: "--vision is not supported by model_type: $kind" }
         }
-        let cur = if vl || is_qwen4 { root.field("text_config")? } else { root }
+        let cur = if vl || is_qwen4 || glm5 { root.field("text_config")? } else { root }
         let vocab_size = dimension(cur.field("vocab_size")?.as_u64()?)?
         let hidden_size = dimension(cur.field("hidden_size")?.as_u64()?)?
         let intermediate_size = if is_qwen4 {
@@ -938,7 +962,8 @@ priv fn load_config_json(
             fail EngineError.InvalidConfig { msg: "invalid attention head counts in config.json" }
         }
         let default_head_dim = hidden_size.to_u64() / num_attention_heads.to_u64()
-        let head_dim = dimension(cur.u64_or("head_dim", default_head_dim)?)?
+        let raw_head_dim = cur.u64_or("head_dim", if glm5 { 0u64 } else { default_head_dim })?
+        let head_dim = dimension(if glm5 && raw_head_dim == 0u64 { cur.u64_or("qk_head_dim", 256u64)? } else { raw_head_dim })?
         if head_dim % 2u32 != 0u32 || head_dim > 512u32 ||
             (num_attention_heads.to_u64() + 2u64 * num_key_value_heads.to_u64()) * head_dim.to_u64() > 2147483647u64 ||
             intermediate_size > 1073741823u32 {
@@ -947,7 +972,11 @@ priv fn load_config_json(
         let quantization_config = if root.opt_field("quantization_config")? is .Some(q) {
             std.text.from_utf8_slice(q.raw()?)?
         } else { "" }
-        if parse_quantization_config(quantization_config)? is .Fitq(_) {
+        let quant = parse_quantization_config(quantization_config)?
+        if glm5 && (!(quant is .Exl3) || options.use_fp8) {
+            fail EngineError.InvalidConfig { msg: "GLM-5.3 requires EXL3 weights without --fp8" }
+        }
+        if quant is .Fitq(_) {
             if !is_qwen4 {
                 fail EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
             }
@@ -966,9 +995,13 @@ priv fn load_config_json(
         let raw_max_pos = cur.u64_or("max_position_embeddings", 0u64)?
         let max_cap = MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
         let max_position_embeddings = if raw_max_pos > max_cap { max_cap.to_u32() } else { raw_max_pos.to_u32() }
-        let eos_id = optional_token_id(cur, "eos_token_id", 151645u32, vocab_size)?
-        let eos_token_ids: Vec<u32> = [eos_id]
-        let bos_token_id = optional_token_id(cur, "bos_token_id", 151643u32, vocab_size)?
+        let eos_token_ids = read_eos_ids(cur, vocab_size)?
+        if eos_token_ids.is_empty() {
+            if glm5 { fail EngineError.InvalidConfig { msg: "missing GLM-5.3 eos_token_id" } }
+            eos_token_ids.push(151645u32)
+        }
+        let eos_id = eos_token_ids[0]
+        let bos_token_id = optional_token_id(cur, "bos_token_id", if glm5 { 154824u32 } else { 151643u32 }, vocab_size)?
         let qwen4 = if is_qwen4 {
             Option<Qwen4Config>.Some(qwen4_config(cur, hidden_size, head_dim, num_hidden_layers, eos_id)?)
         } else {
@@ -1013,10 +1046,12 @@ priv fn load_config_json(
             use_fp8: if options.use_fp8 { 1u8 } else { 0u8 },
             _pad: 0u8,
         }
+        if glm5 { validate_glm5(cur, cfg)? }
         ModelMeta {
             config: cfg,
             vision,
             qwen4,
+            glm5,
             max_position_embeddings,
             quantization_config,
             eos_token_ids,
@@ -1054,23 +1089,8 @@ pub fn merge_generation_config(path: str, mut meta: ModelMeta) needs { std.sys.F
         return
     }
     let text = read_json(path)?
-    let bytes: [u8] = text
-    let cur = std.json.Cursor.new(bytes)
-    let extra: Vec<u32> = []
-    try {
-        if cur.opt_field("eos_token_id")? is .Some(eos_cur) {
-            let kind = eos_cur.kind()?
-            if kind is .Array {
-                let arr = eos_cur
-                while arr.next_elem()? is .Some(item) {
-                    extra.push(token_id(item.as_u64()?, meta.config.vocab_size, "eos_token_id")?)
-                }
-            } else if kind is .Number {
-                extra.push(token_id(eos_cur.as_u64()?, meta.config.vocab_size, "eos_token_id")?)
-            } else {
-                fail EngineError.InvalidConfig { msg: "invalid eos_token_id in generation_config.json: $path" }
-            }
-        }
+    let extra = try {
+        read_eos_ids(std.json.Cursor.new(text), meta.config.vocab_size)?
     } catch {
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed generation_config.json: $path" }
         _ => ?
