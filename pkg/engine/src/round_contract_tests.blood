@@ -61,7 +61,7 @@ priv fn check_peer(s: PeerCase, mut broken: Vec<verify.FailureId>) fails { core.
             widths != (if both { [2u32, 1u32] } else { [2u32] }) {
             broken.push(verify.FailureId.invariant("members", .Custom("unsafe peer or lost base row")))
         }
-        let greedy = core.Speculation { max_drafts: 3, max_sequences: 1, greedy_only: true }
+        let greedy = core.Speculation { max_drafts: 3, max_sequences: 1, sampling: .Greedy }
         let eligible = !s.masked && !s.penalty && !s.cancelled && !s.last_token && !s.adapter
         if !spec_candidate(running[0], 128, greedy) || spec_candidate(running[1], 128, greedy) != eligible {
             broken.push(verify.FailureId.invariant("greedy", .Custom("invalid greedy verification selection")))
@@ -71,6 +71,11 @@ priv fn check_peer(s: PeerCase, mut broken: Vec<verify.FailureId>) fails { core.
             broken.push(verify.FailureId.invariant("relay", .Custom("peer disabled verification of the base row")))
         }
         running[0].sampling.temperature = 0.7f32
+        let plain = core.Speculation { max_drafts: 3, max_sequences: 1, sampling: .Unconstrained }
+        running[1].sampling.temperature = 1.0f32
+        if !spec_candidate(running[0], 128, plain) || spec_candidate(running[1], 128, plain) != eligible {
+            broken.push(verify.FailureId.invariant("sampled", .Custom("invalid sampled verification selection")))
+        }
         if spec_candidate(running[0], 128, greedy) {
             broken.push(verify.FailureId.invariant("temperature", .Custom("random sample admitted for greedy verification")))
         }

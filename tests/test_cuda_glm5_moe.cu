@@ -30,7 +30,7 @@ double relative_l2(const std::vector<float>& ref, const T* got) {
 struct TestState {
     struct { glm5::FfnScratch ffn_scratch; } glm;
     cudaStream_t stream = nullptr;
-    exl3::Workspace scratch;
+    exl3::Workspace exl_scratch;
     std::unordered_map<std::string, LoadedWeight> weights;
 
     TestState(const char* dir) {
@@ -53,7 +53,7 @@ struct TestState {
                 check_cuda(cudaMemcpy(w.buf.ptr, bytes.data(), bytes.size(), cudaMemcpyHostToDevice), "load test weight");
             }
         }
-        scratch.ensure(stream, exl3::chunk_rows * H, exl3::chunk_rows * H);
+        exl_scratch.ensure(stream, exl3::chunk_rows * H, exl3::chunk_rows * H);
     }
 
     DeviceBuf take_weight(const std::string& name, std::vector<int64_t> shape, uint32_t dtype) {
@@ -78,7 +78,7 @@ struct TestState {
     }
 
     void glm_linear(Linear& w, const __half* x, __half* y, int rows) {
-        exl3::project(stream, w.quantized.front(), rows, w.inputs, w.outputs, x, y, scratch, false);
+        exl3::project(stream, w.quantized.front(), rows, w.inputs, w.outputs, x, y, exl_scratch, false);
     }
 };
 
@@ -87,7 +87,7 @@ std::vector<float> reference(TestState& st, const glm5::Ffn& f, const __half* x)
     DeviceBuf tmp;
     tmp.ensure(DenseI * sizeof(float));
     auto project = [&](const exl3::Matrix& w, const __half* src, int inputs) {
-        exl3::project(st.stream, w, 1, inputs, w.outputs, src, tmp.as<float>(), st.scratch, false);
+        exl3::project(st.stream, w, 1, inputs, w.outputs, src, tmp.as<float>(), st.exl_scratch, false);
         return read_gpu(tmp.as<float>(), w.outputs);
     };
     auto mlp = [&](const exl3::Matrix& gate, const exl3::Matrix& up, const exl3::Matrix& down) {
@@ -136,7 +136,7 @@ void verify_router(const glm5::Ffn& f) {
     for (auto& v : data) v = __float2half(normal(rng));
     perfuse_test::DevBuf x, ref, got;
     x.upload(data);
-    for (int rows : {1, 8, 9, 10, 11, 12, 287, 288, 512, Chunk - 1, Chunk}) {
+    for (int rows : {1, 8, 9, 10, 11, 12, 287, 288, 512, 2047, 2048, Chunk - 1, Chunk}) {
         // Guard the final partial tile against extra stores.
         const int count = (rows + 3) * E;
         ref.alloc(count * sizeof(float));
@@ -201,7 +201,11 @@ void verify_decode(const glm5::Ffn& f, int rows) {
     std::vector<__half> src(rows * H);
     for (auto& a : src) a = __float2half(std::normal_distribution<float>()(rng));
     std::vector<int> routes(count);
-    for (int i = 0; i < count; ++i) routes[i] = (i % K == 0) ? 0 : 1 + (i * 73 + rows) % (E - 1);
+    // Mixed fan-out, permuted slots and a shared expert at slot 31 for four rows.
+    for (int i = 0; i < count; ++i) {
+        const int row = i / K, k = (i + 4 * row) % K;
+        routes[i] = row <= k % 4 ? E - 1 - k : i;
+    }
 
     DevBuf input, indices, tmp, actual, expected;
     input.upload(src);
@@ -222,9 +226,7 @@ void verify_decode(const glm5::Ffn& f, int rows) {
 
     rotate_decode<<<dim3(H / 128, count, 2), 32>>>(
         x, ids, gate.suh.as<const __half*>(), up.suh.as<const __half*>(), rotated);
-    decode<H, I><<<dim3(I / 128, count, 2), 128>>>(
-        rotated, ids, gate.trellis.as<const uint32_t*>(), gate.svh.as<const __half*>(), y,
-        up.trellis.as<const uint32_t*>(), up.svh.as<const __half*>());
+    launch_decode<H, I>(nullptr, count, rotated, ids, gate, y, &up);
     for (const auto* w : {&gate, &up}) {
         rotate<false><<<dim3(H / 128, count), 32>>>(x, nullptr, nullptr, ids, nullptr,
             w->suh.as<const __half*>(), rotated);
@@ -235,8 +237,7 @@ void verify_decode(const glm5::Ffn& f, int rows) {
 
     rotate<true><<<dim3(I / 128, count), 32>>>(x, y, y + count * I, ids, nullptr,
         down.suh.as<const __half*>(), rotated);
-    decode<I, H><<<dim3(H / 128, count), 128>>>(
-        rotated, ids, down.trellis.as<const uint32_t*>(), down.svh.as<const __half*>(), y);
+    launch_decode<I, H>(nullptr, count, rotated, ids, down, y);
     reference_decode<I, H><<<dim3(H / 128, count), 32>>>(
         rotated, ids, down.trellis.as<const uint32_t*>(), down.svh.as<const __half*>(), ref);
     compare("down decode mismatch");
@@ -313,7 +314,7 @@ void verify(TestState& st, int layer) {
     if (layer == 3) {
         verify_router(f);
         for (int rows = 1; rows <= DecodeRows; ++rows) verify_decode(f, rows);
-        for (int rows : {9, 32, 79, 128, 287, 288, 512, 1024, Chunk}) verify_prefill(st, f, rows);
+        for (int rows : {9, 32, 79, 128, 287, 288, 512, 1024, 2048, Chunk}) verify_prefill(st, f, rows);
     }
 #endif
     std::mt19937 rng(53);
@@ -327,14 +328,30 @@ void verify(TestState& st, int layer) {
     x.ensure(input.size() * sizeof(__half));
     y.ensure(x.bytes);
     check_cuda(cudaMemcpy(x.ptr, input.data(), x.bytes, cudaMemcpyHostToDevice), "upload input");
+#if defined(__HIP_PLATFORM_AMD__)
+    if (layer == 3) {
+        for (int rows = 1; rows <= DecodeRows; ++rows) {
+            auto* gate = y.as<__half>();
+            auto* up = gate + rows * I;
+            st.glm_linear(f.gate, x.as<__half>(), gate, rows);
+            st.glm_linear(f.up, x.as<__half>(), up, rows);
+            activate<<<rows * I / 256, 256>>>(gate, up);
+            auto ref = read_gpu(gate, rows * I);
+            require(project_shared(st.stream, f.gate, f.up, x.as<__half>(), gate, rows, st.exl_scratch),
+                    "shared expert fusion unavailable");
+            auto got = read_gpu(gate, rows * I);
+            require(!std::memcmp(ref.data(), got.data(), rows * I * sizeof(__half)), "shared expert mismatch");
+        }
+    }
+#endif
     auto first = reference(st, f, x.as<__half>());
     auto second = reference(st, f, x.as<__half>() + H);
-    for (int rows : {1, 2, 8, 9, 16, 32, 33, 64, 65, 128, 256, 287, 288, 289, 512, 1024, Chunk, Chunk + 9}) {
+    for (int rows : {1, 2, 8, 9, 16, 32, 33, 64, 65, 128, 256, 287, 288, 289, 512, 1024, 2048, 2057, Chunk, Chunk + 9}) {
         if (rows > max_rows) continue;
         check_cuda(cudaMemsetAsync(y.ptr, 0xff, rows * H * sizeof(__half), st.stream), "poison FFN output");
         f.forward(st, x.as<__half>(), y.as<__half>(), rows, 0, 0);
         auto output = read_gpu(y.as<__half>(), rows * H);
-        for (int t : {0, 1, 64, 286, 288, 510, 1022, Chunk - 2, Chunk, Chunk + 8}) {
+        for (int t : {0, 1, 64, 286, 288, 510, 1022, 2046, 2048, 2056, Chunk - 2, Chunk, Chunk + 8}) {
             if (t >= rows) continue;
             const double rel = relative_l2(t == 1 ? second : first, output.data() + t * H);
             std::printf("layer=%d rows=%d token=%d relative_l2=%.6g\n", layer, rows, t, rel);

@@ -1,0 +1,71 @@
+namespace engine
+
+// Times belong to one request. A different sampler, context or proposer starts cold.
+priv struct DraftCost {
+    widths: Vec<DraftPoint> = []
+    ordinary_us: u64 = 0
+    rounds: u32 = 0
+    retry_at: u32 = 0
+}
+
+@derive(Copy)
+priv struct DraftPoint {
+    us: f64 = 0.0
+    warm: bool = false
+    // Conditional on all preceding proposals having been accepted.
+    accept: f64 = 0.75
+}
+
+// Measure only complete, uncontended single-sequence rounds. A rejection
+// tells us nothing about proposals after the first rejected token.
+priv fn record_draft_cost(mut c: DraftCost, width: u32, committed: u32, us: u64) {
+    if us == 0 || width == 0 || committed == 0 || committed > width + 1 { return }
+    while c.widths.len() < width.to_u64() { c.widths.push(DraftPoint {}) }
+    let i = width.to_u64() - 1
+    let prev = c.widths[i].us
+    // A width's first launch may include graph capture. Replace that sample on its next use.
+    c.widths[i].us = if c.widths[i].warm { (prev * 3.0 + us.to_f64()) / 4.0 } else { us.to_f64() }
+    c.widths[i].warm = prev > 0.0
+    for j in 0..std.num.min(committed, width).to_u64() {
+        let hit = if j + 1 < committed.to_u64() { 1.0 } else { 0.0 }
+        c.widths[j].accept = (7.0 * c.widths[j].accept + hit) / 8.0
+    }
+    c.rounds += 1
+}
+
+// Compare expected committed tokens per microsecond. The target always
+// supplies one token. Revisit each width periodically, including cold or noisy measurements.
+priv fn choose_draft_width(c: DraftCost, limit: u32, ordinary_us: u64) -> u32
+ensures { width => width <= limit } {
+    let best = 0u32
+    let best_rate = if ordinary_us > 0 { 1.0 / ordinary_us.to_f64() } else { 0.0 }
+    let reach = 1.0
+    let tokens = 1.0
+    for i in 0..limit.to_u64() {
+        let width = i.to_u32() + 1
+        if i >= c.widths.len() || c.widths[i].us == 0.0 { return width }
+        reach *= c.widths[i].accept
+        tokens += reach
+        let rate = tokens / c.widths[i].us
+        if rate > best_rate {
+            best = width
+            best_rate = rate
+        }
+    }
+    if limit > 0 && c.rounds > 0 && c.rounds % 16 == 0 && ordinary_us == 0 { return limit - (c.rounds / 16 - 1) % limit }
+    best
+}
+
+// Calibrate with the request's own ordinary step. Never compare against another
+// batch or a different context. Recheck after a short run of ordinary tokens.
+priv fn observe_draft_cost(mut s: SeqState, prior: u32, width: u32, us: u64) {
+    if s.generated_count <= prior || s.resources_released || s.pending_finish ||
+        s.grammar.is_some() || s.sampling.seed != 0 || us == 0 { return }
+    record_draft_cost(mut s.draft_cost, width, s.generated_count - prior, us)
+    let c = s.draft_cost
+    if c.ordinary_us == 0 {
+        if c.rounds == 8 { s.draft_cost.retry_at = std.u32.saturating_add(s.generated_count, 1) }
+    } else if c.rounds % 4 == 0 && choose_draft_width(c, c.widths.len().to_u32(), c.ordinary_us) == 0 {
+        s.draft_cost.retry_at = std.u32.saturating_add(s.generated_count, 8)
+    }
+}

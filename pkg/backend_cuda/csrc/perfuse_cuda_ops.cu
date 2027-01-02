@@ -2629,7 +2629,9 @@ struct Qwen3CudaState {
         return adapters.max_rank || (!use_exl3 && !qwen4 && fixed_attention_layout(cfg, block_size));
     }
 
-    bool glm_paged() const { return use_glm5 && !glm_rounds && block_size == glm5::mla::page; }
+    bool glm_paged() const {
+        return use_glm5 && (!glm_rounds || glm_rounds->mtp) && block_size == glm5::mla::page;
+    }
 
     bool stable_bf16() const { return stable_rows() && !cfg.use_fp8; }
 
@@ -5642,6 +5644,11 @@ struct Qwen3CudaState {
                 if (layer.kda.slots.ptr) visit(layer.kda.slots, glm5::Kda::slot_bytes);
                 else visit(layer.mla.paged_recent, glm5::Mla::recent_bytes);
             }
+            if (glm_rounds) {
+                auto& mtp = *glm_rounds->mtp;
+                visit(mtp.attention.paged_recent, glm5::Mla::recent_bytes);
+                visit(mtp.previous, glm5::width * sizeof(__half));
+            }
         } else if (qwen4) {
             qwen4->checkpoint_segments(visit);
             if (qwen4_mtp) {
@@ -5656,6 +5663,7 @@ struct Qwen3CudaState {
         KvLayout layout{num_kv_blocks, block_size, {}, {}};
         if (glm_paged()) {
             glm.init_pages(layout, num_kv_blocks, block_size);
+            if (glm_rounds) glm_rounds->mtp->attention.init_pages(layout, num_kv_blocks);
         } else if (qwen4) {
             qwen4->append_planes(layout, k_cache, v_cache);
             if (qwen4_mtp) qwen4_mtp->append_planes(layout, *qwen4);
@@ -5765,6 +5773,17 @@ struct Qwen3CudaState {
         }
     }
 
+    void check_checkpoint_rounds() const {
+        if ((glm_rounds && glm_rounds->pending) ||
+            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending))
+            throw std::runtime_error("cannot transfer checkpoint while a speculative round is pending");
+        if ((glm_rounds && glm_rounds->poisoned) ||
+            (qwen4_mtp && qwen4_mtp->poisoned) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned))
+            throw std::runtime_error("speculative engine is poisoned after a CUDA stream failure");
+    }
+
     uint64_t checkpoint_save(
         uint64_t seq_id,
         uint32_t prefix_len,
@@ -5774,14 +5793,7 @@ struct Qwen3CudaState {
         if (!finalized || !ckpt_pool.layout.total_bytes) {
             throw std::runtime_error("checkpoint_save requires a finalized model with checkpoint support");
         }
-        if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
-            throw std::runtime_error("cannot save checkpoint while a speculative round is pending");
-        }
-        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
-            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
-        }
+        check_checkpoint_rounds();
         if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
             throw std::runtime_error("prefix_len out of range for checkpoint_save");
         }
@@ -5841,15 +5853,9 @@ struct Qwen3CudaState {
         if (!finalized || !ckpt_pool.layout.total_bytes) {
             throw std::runtime_error("checkpoint_restore requires a finalized model with checkpoint support");
         }
-        if (slots[0].pending || slots[1].pending ||
-            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
-            throw std::runtime_error("cannot restore checkpoint while a step or speculative round is pending");
-        }
-        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
-            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
-            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
-        }
+        check_checkpoint_rounds();
+        if (slots[0].pending || slots[1].pending)
+            throw std::runtime_error("cannot restore checkpoint while a step is pending");
         auto it = ckpt_pool.entries.find(ckpt_id);
         if (it == ckpt_pool.entries.end()) {
             throw std::runtime_error("checkpoint_restore unknown checkpoint id");
@@ -5941,6 +5947,7 @@ struct Qwen3CudaState {
         }
         // Scratch growth can fail after replacing some captured pointers.
         decode_graphs.clear();
+        if (!sync_ok && glm_rounds) glm_rounds->poisoned = true;
         if (!sync_ok && qwen4_mtp) {
             qwen4_mtp->poisoned = true;
         }
@@ -7252,6 +7259,7 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
     }
     if (!preserve_rng) {
         state->sample_steps.erase(seq_id);
+        if (state->glm_rounds) state->glm_rounds->draft_steps.erase(seq_id);
     }
     if (state->eagle_rounds) state->eagle_rounds->release(*state, seq_id);
     if (state->use_glm5) {

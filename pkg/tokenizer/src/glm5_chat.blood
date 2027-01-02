@@ -92,7 +92,6 @@ pub fn format_glm5(
         if roles[i] == "user" { last_user = i }
     }
     let out: Vec<u32> = []
-    let prefix_hints: Vec<u64> = []
     let breakpoints: Vec<u64> = []
     let level = match options.effort { .Low => "Low", .High => "High", _ => "Max" }
     Encoding.append("[gMASK]<sop><|system|>Reasoning Effort: $level", true, mut out)
@@ -103,24 +102,19 @@ pub fn format_glm5(
         let role = roles[i]
         if role == "assistant" {
             glm5_assistant(msg, options.preserve_thinking || i >= last_user, mut out, mut breakpoints)
-            push_prefix_hint(mut prefix_hints, out.len())
         } else if role == "tool" {
             if previous != "tool" { Encoding.append("<|observation|>", true, mut out) }
             Encoding.append("<tool_response>", true, mut out)
             encode_qwen3_content("", msg, "", mut out, mut breakpoints)
             Encoding.append("</tool_response>", true, mut out)
         } else {
-            if role == "user" && (previous == "system" || (previous.is_empty() && !tools.is_empty())) {
-                push_prefix_hint(mut prefix_hints, out.len())
-            }
             Encoding.append("<|${role}|>", true, mut out)
             encode_qwen3_content("", msg, "", mut out, mut breakpoints)
         }
         previous = role.clone()
     }
-    push_prefix_hint(mut prefix_hints, out.len())
     Encoding.append("<|assistant|><think>", true, mut out)
     // The snapshot always opens thinking. An empty completed block opts out.
     if !options.enable_thinking { Encoding.append("</think>", true, mut out) }
-    EncodedChat { token_ids: move out, prefix_hints, breakpoints }
+    EncodedChat { token_ids: move out, prefix_hints: [], breakpoints }
 }

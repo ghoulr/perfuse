@@ -809,7 +809,7 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     assert s_dense.supports_int4_kv && s_dense.supports_tiered_kv
     assert !s_dense.supports_int8_prefill && !s_dense.supports_weight_offload
     assert s_dense.speculative == .None && !s_dense.has_aux_weights && !s_dense.has_vision
-    let p_dense = PrefixCachePolicy.from_arch_spec(s_dense, 4194304u64)
+    let p_dense = PrefixCachePolicy.from_arch_spec(s_dense, 262144, 4194304)
     assert p_dense.mode == .PureKv && p_dense.max_gpu_anchors == 0u32 && p_dense.max_host_anchors == 0u32
 
     // 2. Hybrid Qwen4-35B-A3B style (10 full-attention layers, INT4 KV, EXL3, PLE ngram_size=3)
@@ -834,10 +834,9 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     assert s_q4.supports_int4_kv && s_q4.supports_tiered_kv
     assert s_q4.supports_int8_prefill && s_q4.supports_weight_offload
     assert s_q4.speculative == .NativeMtp && s_q4.has_aux_weights && !s_q4.has_vision
-    let p_q4 = PrefixCachePolicy.from_arch_spec(s_q4, 4194304u64)
-    let p_q4_meta = PrefixCachePolicy.for_model(q4_int4, 4194304u64)
-    assert p_q4.mode == p_q4_meta.mode && p_q4.tail_context_tokens == 2u64
-    assert p_q4.max_gpu_anchors == DEFAULT_MAX_GPU_ANCHORS && p_q4.max_host_anchors == MAX_HOST_ANCHORS
+    let p_q4 = PrefixCachePolicy.from_arch_spec(s_q4, 262144, 4194304)
+    assert p_q4.mode == .RecurrentAnchor && p_q4.tail_context_tokens == 2u64
+    assert p_q4.max_gpu_anchors == 8 && p_q4.max_host_anchors == MAX_ANCHORS_PER_TIER
 
     // 3. Hybrid without PLE has tail_context_tokens == 0, FP16 KV keeps kv_codec == .Fp16
     let q4_no_ple = q4_cfg.clone()
@@ -851,7 +850,7 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     }
     let s_q4_fp16 = q4_fp16.resolve_arch_spec()?
     assert s_q4_fp16.kv_codec == .Fp16 && s_q4_fp16.tail_context_tokens == 0u64
-    assert PrefixCachePolicy.for_model(q4_fp16, 65536u64).tail_context_tokens == 0u64
+    assert PrefixCachePolicy.from_arch_spec(s_q4_fp16, 65536, 65536).tail_context_tokens == 0u64
 
     // 4. Malformed quantization_config fast-fails in resolve_arch_spec
     let bad_q4 = ModelMeta {
@@ -1952,7 +1951,7 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
 }
 
 @tag("architecture")
-test "GLM-5.3 Flash reuses prefixes only without drafts and loads only EXL3 text weights" {
+test "GLM-5.3 Flash reuses prefixes with ordinary and NextN decoding and loads only EXL3 text weights" {
     let st = std.sync.Shared.new_mutex(DFlash2CoreState {})
     defer std.sync.Shared.release_mutex(move st)
     provide { std.sys.Host, DFlash2CoreRunnerWeights(st), FakeRunner } {
@@ -1979,9 +1978,8 @@ test "GLM-5.3 Flash reuses prefixes only without drafts and loads only EXL3 text
         assert plan.active_kv_blocks == 32768 && plan.gpu_kv_blocks_arg == 0
         let split = KvPoolRequest { kv_cache_tokens: 524288, gpu_kv_tokens: 262144 }
         assert meta.resolve_kv_pool_plan(split)?.host_l2_tokens == 262144
-        for draft in ["ngram", "nextn"] {
-            assert meta.resolve_kv_pool_plan(split, draft)?.host_l2_tokens == 0
-        }
+        assert meta.resolve_kv_pool_plan(split, "ngram")?.host_l2_tokens == 0
+        assert meta.resolve_kv_pool_plan(split, "nextn")?.host_l2_tokens == 262144
         split.prefix_caching = false
         assert meta.resolve_kv_pool_plan(split)?.host_l2_tokens == 0
         assert (try inspect_model_meta(dir.path(), .{ enable_vision: true })).is_err()
@@ -2005,7 +2003,7 @@ test "GLM-5.3 Flash reuses prefixes only without drafts and loads only EXL3 text
         LoadedModel.close(move custom)
         let ngram = LoadedModel.from_dir(dir.path(), 4096, 256, 16, .{}, "ngram")?
         assert !ngram.meta.arch_spec().reuse_prefix(true)
-        assert ngram.speculation == Speculation { max_drafts: 3, max_sequences: 1, greedy_only: true }
+        assert ngram.speculation == Speculation { max_drafts: 3, max_sequences: 1, sampling: .Greedy }
         LoadedModel.close(move ngram)
         assert_load_invalid_config(try LoadedModel.from_dir(dir.path(), 4096, 256, 16, .{}, "mtp"))
 
@@ -2019,8 +2017,8 @@ test "GLM-5.3 Flash reuses prefixes only without drafts and loads only EXL3 text
             "model.language_model.layers.45.eh_proj.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}
         }"#, Vec.filled(2, 0u8))?
         let nextn = LoadedModel.from_dir(dir.path(), 4096, 256, 16, .{}, draft_dir.path())?
-        assert !nextn.meta.arch_spec().reuse_prefix(true)
-        assert nextn.draft_label == "spec=glm-mtp" && nextn.speculation.greedy_only && nextn.speculation.adapt_by_rate
+        assert nextn.meta.arch_spec().reuse_prefix(true)
+        assert nextn.draft_label == "spec=glm-mtp" && nextn.speculation.sampling == .Unconstrained && nextn.speculation.adapt_by_rate
         LoadedModel.close(move nextn)
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights.contains("model.layers.45.eh_proj.weight")

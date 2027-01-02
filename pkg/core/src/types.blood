@@ -326,7 +326,7 @@ pub fn ModelMeta.resolve_arch_spec(m: ModelMeta) -> ArchSpec fails { EngineError
 /// Narrow the inspected guarantee for the same execution configuration at planning and load.
 priv fn execution_spec(m: ModelMeta, draft_model: str, block_size: u32) -> ArchSpec fails { EngineError } {
     let spec = m.resolve_arch_spec()?
-    if m.glm5 && (!draft_model.is_empty() || block_size != KV_BLOCK_SIZE) {
+    if m.glm5 && (draft_model == "ngram" || block_size != KV_BLOCK_SIZE) {
         spec.prefix_stable = false
     }
     spec

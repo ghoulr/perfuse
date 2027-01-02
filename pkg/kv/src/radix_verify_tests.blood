@@ -30,9 +30,8 @@ priv fn check_radix_invariants(
     exp_adapters: Map<u64, u32>,
 ) -> Option<str> {
     if c.free_gpu_blocks.len() > c.config.total_gpu_blocks.to_u64() ||
-        c.free_host_slots.len() > c.config.total_host_slots.to_u64() ||
-        c.gpu_prot_leaves.len() > c.protected_gpu_cap || c.host_prot_leaves.len() > c.protected_host_cap {
-        return .Some("pool or SLRU cap exceeded")
+        c.free_host_slots.len() > c.config.total_host_slots.to_u64() {
+        return .Some("pool capacity exceeded")
     }
     let seen_gpu: Set<u32> = Set.new()
     let seen_host: Set<u32> = Set.new()
@@ -108,14 +107,13 @@ priv fn check_radix_invariants(
         }
         if n.gpu_children != gpu_ch { return .Some("gpu_children mismatch") }
 
-        let gp = c.gpu_prob_leaves.contains(nid)
-        let gr = c.gpu_prot_leaves.contains(nid)
-        let hp = c.host_prob_leaves.contains(nid)
-        let hr = c.host_prot_leaves.contains(nid)
+        let key = (n.last_touch, nid)
         let idle = !n.invalidated && n.refs == 0u32 && !n.offload_pending
         let want_g = idle && n.kv_residency == .Gpu && n.gpu_children == 0u32
         let want_h = idle && n.kv_residency == .Host && n.children.is_empty()
-        if (gp && gr) || (hp && hr) || ((gp || gr) != want_g) || ((hp || hr) != want_h) { return .Some("SLRU mismatch") }
+        if c.gpu_leaves.contains(key) != (want_g && n.children.is_empty()) ||
+            c.gpu_parents.contains(key) != (want_g && !n.children.is_empty()) ||
+            c.host_leaves.contains(key) != want_h { return .Some("LRU mismatch") }
         if want_g { gpu_leaves += 1u64 }
         if want_h { host_leaves += 1u64 }
 
@@ -128,9 +126,9 @@ priv fn check_radix_invariants(
     if seen_gpu.len() != c.config.total_gpu_blocks.to_u64() || seen_host.len() != c.config.total_host_slots.to_u64() {
         return .Some("block or host slot leaked")
     }
-    if gpu_leaves != c.gpu_prob_leaves.len() + c.gpu_prot_leaves.len() ||
-        host_leaves != c.host_prob_leaves.len() + c.host_prot_leaves.len() {
-        return .Some("dangling SLRU entry")
+    if gpu_leaves != c.evictable_gpu_leaves() ||
+        host_leaves != c.host_leaves.len() {
+        return .Some("dangling LRU entry")
     }
     let ikeys = c.index.keys_view()
     let ivals = c.index.values_view()
@@ -258,7 +256,7 @@ priv fn replay_ops(requires_checkpoint: bool, ops: [KvOp]) -> KvHarness {
     let fx = EvictedResources {}
     let tip = text_units([1u32, 2u32, 3u32])
     if cache.alloc_gpu_blocks(2u64, mut fx) is .Some(b) {
-        let (l, _, ok) = cache.publish_full_blocks(PrefixLease.empty(), tip.view_of()[0u64..2u64], b.view_of()[0u64..1u64], .Some(1u64), true)
+        let (l, _, ok) = cache.publish_full_blocks(PrefixLease.empty(), tip.view_of()[0u64..2u64], b.view_of()[0u64..1u64], .Some(1u64))
         if ok { let _ = cache.commit_exact_end(move l, tip.view_of(), b.view_of()[1u64..2u64], .Some(2u64)) }
         else { cache.release_lease(move l) }
     }

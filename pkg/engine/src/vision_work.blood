@@ -55,7 +55,7 @@ priv fn waiter_can_lookahead(
         return false
     }
     let n = s.all_tokens.len()
-    if n == 0u64 || n > capacity || warm_prefix_ready(mut s, cache) { return false }
+    if n == 0u64 || n > capacity || warm_prefix_tip(mut s, cache).is_some() { return false }
     let work = waiter_work(mut s, cache)
     if first_image_covered(s, n - work) { return false }
     let info = model.working_pool_info()

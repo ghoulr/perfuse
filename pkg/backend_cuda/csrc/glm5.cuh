@@ -28,54 +28,6 @@ __global__ void mask_padding(__half* logits) {
         logits[size_t(blockIdx.x) * vocab + token_count + threadIdx.x] = __float2half(-INFINITY);
 }
 
-// KDA and MLA index projections. The K traversal and reduction tree are independent of Rows.
-template<int Rows, int K>
-__global__ void dense_gemv(const __half* __restrict__ w, const __half* __restrict__ x,
-                         __half* __restrict__ y, int outputs) {
-    constexpr int group = K == 4096 ? 256 : 32;
-    constexpr int width = K == 4096 ? 8 : 4;
-    using Pack = std::conditional_t<K == 4096, uint4, uint2>;
-    const int col = (blockIdx.x * blockDim.x + threadIdx.x) / group;
-    const int lane = threadIdx.x % group;
-    float sums[Rows] = {};
-    #pragma unroll
-    for (int i = lane; i < K / width; i += group) {
-        const auto wi = reinterpret_cast<const Pack*>(w)[col * (K / width) + i];
-        #pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            const auto xi = reinterpret_cast<const Pack*>(x)[r * (K / width) + i];
-            #pragma unroll
-            for (int j = 0; j < width; ++j) {
-                const float a = __half2float(reinterpret_cast<const __half*>(&wi)[j]);
-                const float b = __half2float(reinterpret_cast<const __half*>(&xi)[j]);
-                sums[r] = fmaf(a, b, sums[r]);
-            }
-        }
-    }
-    __shared__ float partial[Rows][8];
-    #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        const float s = warp_reduce_sum(sums[r]);
-        if constexpr (K == 128) {
-            if (!lane) y[r * outputs + col] = __float2half(s);
-        } else {
-            if (!(lane & 31)) partial[r][lane >> 5] = s;
-        }
-    }
-    if constexpr (K == 4096) {
-        __syncthreads();
-        if (lane < 32) {
-            #pragma unroll
-            for (int r = 0; r < Rows; ++r) {
-                float v = lane < 8 ? partial[r][lane] : 0.0f;
-                #pragma unroll
-                for (int d = 4; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
-                if (!lane) y[r * outputs + col] = __float2half(v);
-            }
-        }
-    }
-}
-
 inline bool try_dense_gemv(cudaStream_t stream, const __half* w, const __half* x,
                          __half* y, int rows, int inputs, int outputs) {
     if (!((inputs == 4096 && (outputs == 32 || outputs == 64 || outputs == 128)) ||

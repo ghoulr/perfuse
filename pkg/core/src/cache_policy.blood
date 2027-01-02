@@ -16,19 +16,12 @@ ensures { enabled => enabled == (spec.prefix_stable && requested) } {
     requested && spec.prefix_stable
 }
 
-/// Result of resolving a raw KV longest-common-prefix match against a model's cache policy.
-@derive(Copy, Eq, Show)
-pub struct PrefixHitDecision {
-    pub reusable_tokens: u64
-    pub fork_capture_target: Option<u64>
-}
-
 pub const DEFAULT_MIN_HINT_TOKENS: u64 = 256u64
 pub const DEFAULT_MIN_FORK_TOKENS: u64 = 64u64
-pub const DEFAULT_MAX_GPU_ANCHORS: u32 = 4u32
+pub const BASE_GPU_ANCHORS: u32 = 4u32
 pub const MIN_HOST_ANCHORS: u32 = 64u32
-pub const MAX_HOST_ANCHORS: u32 = 128u32
-pub const HOST_TOKENS_PER_ANCHOR: u64 = 32768u64
+pub const MAX_ANCHORS_PER_TIER: u32 = 128u32
+pub const TOKENS_PER_ANCHOR: u64 = 32768u64
 
 /// Aligns `tokens` down to the nearest full `block_size` boundary.
 pub fn align_down_block(tokens: u64, block_size: u64) -> u64 {
@@ -48,23 +41,26 @@ pub struct PrefixCachePolicy {
     pub max_host_anchors: u32 = 0u32
 }
 
-/// Derives the prefix cache policy from declarative `ArchSpec` traits and `host_cache_tokens`.
-pub fn PrefixCachePolicy.from_arch_spec(spec: ArchSpec, host_cache_tokens: u64) -> PrefixCachePolicy {
+/// Checkpoint limits are derived from KV capacity, independently of batch size.
+pub fn PrefixCachePolicy.from_arch_spec(
+    spec: ArchSpec, gpu_cache_tokens: u64, host_cache_tokens: u64,
+) -> PrefixCachePolicy
+ensures { p =>
     if spec.state_mode == .RecurrentAnchor {
-        let max_host = if host_cache_tokens == 0u64 {
-            0u32
-        } else {
-            let scaled = host_cache_tokens / HOST_TOKENS_PER_ANCHOR
-            let clamped = std.num.max(
-                MIN_HOST_ANCHORS.to_u64(),
-                std.num.min(MAX_HOST_ANCHORS.to_u64(), scaled),
-            )
-            clamped.to_u32()
+        p.max_gpu_anchors >= BASE_GPU_ANCHORS && p.max_gpu_anchors <= MAX_ANCHORS_PER_TIER &&
+        (p.max_host_anchors == 0) == (host_cache_tokens == 0) && p.max_host_anchors <= MAX_ANCHORS_PER_TIER
+    } else { p.max_gpu_anchors == 0 && p.max_host_anchors == 0 }
+} {
+    if spec.state_mode == .RecurrentAnchor {
+        let max_slots = MAX_ANCHORS_PER_TIER.to_u64()
+        let max_gpu = std.num.clamp(gpu_cache_tokens / TOKENS_PER_ANCHOR, BASE_GPU_ANCHORS.to_u64(), max_slots)
+        let max_host = if host_cache_tokens == 0 { 0u32 } else {
+            std.num.clamp(host_cache_tokens / TOKENS_PER_ANCHOR, MIN_HOST_ANCHORS.to_u64(), max_slots).to_u32()
         }
         return PrefixCachePolicy {
             mode: .RecurrentAnchor,
             tail_context_tokens: spec.tail_context_tokens,
-            max_gpu_anchors: DEFAULT_MAX_GPU_ANCHORS,
+            max_gpu_anchors: max_gpu.to_u32(),
             max_host_anchors: max_host,
         }
     }
@@ -73,40 +69,20 @@ pub fn PrefixCachePolicy.from_arch_spec(spec: ArchSpec, host_cache_tokens: u64) 
     }
 }
 
-/// Derives the prefix cache policy for `meta` and the configured `host_cache_tokens` budget.
-pub fn PrefixCachePolicy.for_model(meta: ModelMeta, host_cache_tokens: u64) -> PrefixCachePolicy {
-    PrefixCachePolicy.from_arch_spec(meta.arch_spec(), host_cache_tokens)
-}
-
 pub fn PrefixCachePolicy.needs_state_anchor(p: PrefixCachePolicy) -> bool {
     p.mode == .RecurrentAnchor
 }
 
-/// Resolves a raw KV LCP match and the deepest valid anchor length into a reuse length
-/// plus an optional full-block fork-point anchor capture target.
-pub fn PrefixCachePolicy.resolve_hit(
+/// Capture a page-aligned fork only when it extends the restored state.
+pub fn PrefixCachePolicy.fork_target(
     p: PrefixCachePolicy,
     kv_lcp_tokens: u64,
     anchor_len: u64,
     block_size: u64,
-) -> PrefixHitDecision {
-    if p.mode == .PureKv {
-        return PrefixHitDecision {
-            reusable_tokens: kv_lcp_tokens,
-            fork_capture_target: .None,
-        }
-    }
-    let reusable = std.num.min(kv_lcp_tokens, anchor_len)
-    let aligned_lcp = align_down_block(kv_lcp_tokens, block_size)
-    let fork_target = if aligned_lcp > reusable && aligned_lcp >= reusable + p.min_fork_tokens {
-        Option<u64>.Some(aligned_lcp)
-    } else {
-        Option<u64>.None
-    }
-    PrefixHitDecision {
-        reusable_tokens: reusable,
-        fork_capture_target: fork_target,
-    }
+) -> Option<u64> {
+    if !p.needs_state_anchor() { return .None }
+    let aligned = align_down_block(kv_lcp_tokens, block_size)
+    if aligned > anchor_len && aligned - anchor_len >= p.min_fork_tokens { .Some(aligned) } else { .None }
 }
 
 /// Selects a boundary for an uncovered image or a shared prefix needed by a waiting request.

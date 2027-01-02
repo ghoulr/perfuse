@@ -181,8 +181,9 @@ void check_cache_growth(cudaStream_t stream) {
     std::puts("256K staggered MLA cache growth passed");
 }
 
-void check_pages(State& s, DeviceBuf& input, DeviceBuf& out, const std::vector<__half>& first,
-                 const std::vector<__half>& crossing) {
+template<bool NextN>
+std::vector<__half> check_pages(State& s, DeviceBuf& input, DeviceBuf& out,
+                                const std::vector<__half>& first, const std::vector<__half>& crossing) {
     struct Layout {
         std::vector<std::pair<DeviceBuf*, size_t>> planes;
         void add(DeviceBuf& buf, size_t bytes) { planes.emplace_back(&buf, bytes); }
@@ -200,16 +201,20 @@ void check_pages(State& s, DeviceBuf& input, DeviceBuf& out, const std::vector<_
     DeviceBuf table;
     table.upload(ids, s.stream);
     auto forward = [&](int slot, int pos, int rows, int src) {
-        layer.forward(s, input.as<__half>() + src * 4096, out.as<__half>(), rows, slot, pos,
-                      false, table.as<int32_t>());
+        bool kv_only = NextN && rows > 1;
+        layer.forward<NextN>(s, input.as<__half>() + src * 4096, out.as<__half>(), rows, slot, pos,
+                             kv_only, table.as<int32_t>());
+        if (kv_only) return std::vector<__half>{};
         return out.download<__half>(rows * 4096, s.stream);
     };
-    require(forward(2, 0, split, 0) == first, "paged dense MLA mismatch");
+    auto prefix = forward(2, 0, split, 0);
+    if (!NextN) require(prefix == first, "paged dense MLA mismatch");
 
-    // Fork at 2047. Share the full pages and copy the partial page and unfinished index group.
-    const int tail = split / page;
-    for (auto [buf, bytes] : layout.planes) {
-        auto* base = buf->as<uint8_t>();
+    // Fork after 2047 rows. NextN's last pair already ends at the page boundary,
+    // so the new token must leave the entire previous page unchanged.
+    const int tail = (split + NextN) / page;
+    if (!NextN) for (auto [buf, bytes] : layout.planes) {
+        auto* base = buf->template as<uint8_t>();
         check_cuda(cudaMemcpyAsync(base + ids.back() * bytes, base + ids[tail] * bytes, bytes,
                                    cudaMemcpyDeviceToDevice, s.stream), "fork MLA page");
     }
@@ -219,7 +224,14 @@ void check_pages(State& s, DeviceBuf& input, DeviceBuf& out, const std::vector<_
     forward(2, split, 1, 0);
     std::swap(ids[tail], ids.back());
     table.upload(ids, s.stream);
-    require(forward(1, split, count - split, split) == crossing, "restored sparse MLA mismatch");
+    if (NextN) {
+        forward(1, split, 3, 0); // Rejected drafts must be overwritten.
+        auto dense = forward(1, split, 1, split);
+        layer.forward(s, input.as<__half>() + split * 4096, out.as<__half>(), 1, 3, split);
+        require(dense == out.download<__half>(4096, s.stream), "NextN page-boundary rewind mismatch");
+    }
+    auto suffix = forward(1, split, count - split, split);
+    if (!NextN) require(suffix == crossing, "restored sparse MLA mismatch");
     const auto& cache = layer.slots[3];
     auto history = layer.paged_recent.download<uint8_t>(2 * recent_bytes, s.stream);
     auto expected_history = cache.recent.download<uint8_t>(recent_bytes, s.stream);
@@ -229,16 +241,13 @@ void check_pages(State& s, DeviceBuf& input, DeviceBuf& out, const std::vector<_
         auto data = buf.download<uint16_t>(buf.bytes / 2, s.stream);
         auto expected = ref.download<uint16_t>(rows * width, s.stream);
         for (int i = 0; i < rows; ++i) {
-            int row = ids[i / per_page] * per_page + i % per_page;
+            int row = ids[(i + NextN) / per_page] * per_page + (i + NextN) % per_page;
             require(!std::memcmp(&data[row * width], &expected[i * width], width * 2), "MLA page content");
         }
     };
     compare(layer.paged_kv, cache.kv, count, 512, page);
     compare(layer.paged_pools, cache.pools, count / 4, 128, page / 4);
-    auto decode = forward(1, count, 1, 0);
-    layer.forward(s, input.as<__half>(), out.as<__half>(), 1, 3, count);
-    require(decode == out.download<__half>(4096, s.stream), "paged MLA decode mismatch");
-    std::puts("MLA shuffled pages, partial-page fork and sparse decode passed");
+    return forward(1, count, 1, 0);
 }
 
 void run() {
@@ -268,7 +277,11 @@ void run() {
     check_cuda(cudaMemcpy(projected.data(), s.glm.mla_scratch.q + (count - 2048) * width,
                           width * sizeof(__half), cudaMemcpyDeviceToHost), "read MLA head tiles");
     check_row(x.data(), count, projected.data(), {16, 31, 32, 47, 48, 63});
-    check_pages(s, input, out, first, crossing);
+    auto paged = check_pages<false>(s, input, out, first, crossing);
+    require(check_pages<true>(s, input, out, first, crossing) == paged, "NextN sparse MLA mismatch");
+    s.layer.forward(s, input.as<__half>(), out.as<__half>(), 1, 3, count);
+    require(paged == out.download<__half>(4096, s.stream), "paged MLA decode mismatch");
+    std::puts("MLA shuffled pages, partial-page fork, NextN and sparse decode passed");
     auto short_prefill = forward(0, 0, 9);
     check_row(x.data(), 9, short_prefill.data() + 8 * 4096);
     auto short_decode = forward(0, 9, 8);

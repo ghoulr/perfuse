@@ -42,8 +42,30 @@ static void check_qwen4() {
     require(!read_word(st.penalty_state.gen_counts.as<uint32_t>() + 7), "inherited Qwen4 generation counts");
 }
 
-int main() {
-    check_qwen4();
+static void check_round_pages(Qwen3CudaState& st, glm5::Mtp& mtp) {
+    const int32_t blocks[] = {-1, 2, 1};
+    PerfuseCudaSpecSeq seq{};
+    seq.kv_position = 15;
+    seq.drafts = 1;
+    seq.block_offset = 1;
+    seq.block_count = 2;
+    auto upload = [&] { return mtp.upload_tables(st, seq, blocks, std::size(blocks)); };
+    auto* table = upload();
+    check_cuda(cudaStreamSynchronize(st.stream), "finish table upload");
+    require(read_word(reinterpret_cast<const uint32_t*>(table + 1)) == 1, "missing cross-page draft");
+    auto rejected = [&] {
+        try { (void)upload(); }
+        catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    seq.block_count = 1;
+    require(rejected(), "incomplete draft table");
+    seq.block_count = 2;
+    seq.block_offset = 0;
+    require(rejected(), "invalid physical draft page");
+}
+
+static void check_glm(bool nextn) {
     Qwen3CudaState st{};
     const auto handle = reinterpret_cast<uint64_t>(&st);
     check_cuda(cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking), "create test stream");
@@ -57,13 +79,19 @@ int main() {
     st.glm.layers.resize(glm5::layer_count);
     for (int i = 0; i < glm5::layer_count; ++i)
         if (i % 4 != 3) st.glm.layers[i].kda.slots.ensure(glm5::max_sequences * glm5::Kda::slot_bytes);
+    if (nextn) {
+        st.glm_rounds = std::make_unique<glm5::Rounds>();
+        st.glm_rounds->mtp = std::make_unique<glm5::Mtp>();
+        st.glm_rounds->mtp->previous.ensure(glm5::max_sequences * glm5::width * sizeof(__half));
+        check_round_pages(st, *st.glm_rounds->mtp);
+    }
     st.init_state_pools();
     st.finalized = true;
     st.state_pool_configure(16, 1, 0);
 
     // A partial tail must survive both CoW and migration through the common KV pool.
     auto& kv = st.kv_pool;
-    require(kv.planes.size() == 22, "missing MLA KV or index pages");
+    require(kv.planes.size() == (nextn ? 24 : 22), "missing MLA KV or index pages");
     uint32_t src = 0, cow = 1, dst = 2;
     for (auto& plane : kv.planes)
         check_cuda(cudaMemsetAsync(plane.gpu_base, 0x5a, plane.page_bytes, st.stream), "fill KV");
@@ -80,10 +108,17 @@ int main() {
     const int slot = st.find_seq_slot(10);
     st.glm.length[slot] = len;
     st.sample_steps[10] = 7;
+    std::vector<DeviceBuf*> buffers;
+    for (auto& layer : st.glm.layers)
+        buffers.push_back(layer.kda.slots.ptr ? &layer.kda.slots : &layer.mla.paged_recent);
+    if (nextn) {
+        buffers.push_back(&st.glm_rounds->mtp->attention.paged_recent);
+        buffers.push_back(&st.glm_rounds->mtp->previous);
+        st.glm_rounds->draft_steps[10] = 9;
+    }
     auto private_state = [&](int index, bool verify) {
-        for (int i = 0; i < glm5::layer_count; ++i) {
-            auto& layer = st.glm.layers[i];
-            auto& buf = i % 4 == 3 ? layer.mla.paged_recent : layer.kda.slots;
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            auto& buf = *buffers[i];
             const size_t bytes = buf.bytes / glm5::max_sequences;
             auto* data = buf.as<uint32_t>() + index * bytes / 4;
             if (verify) {
@@ -97,6 +132,11 @@ int main() {
     };
     private_state(slot, false);
     uint64_t id;
+    if (nextn) {
+        st.glm_rounds->pending = true;
+        require(perfuse_cuda_checkpoint_save(handle, 10, len, nullptr, 0, &id) != 0, "saved pending round");
+        st.glm_rounds->pending = false;
+    }
     require(perfuse_cuda_checkpoint_save(handle, 10, len - 1, nullptr, 0, &id) != 0, "saved stale length");
     require_api(perfuse_cuda_checkpoint_save(handle, 10, len, nullptr, 0, &id), "save partial page");
     perfuse_cuda_preempt_seq(handle, 10);
@@ -105,11 +145,15 @@ int main() {
     // Overwrite the old slot immediately, before the asynchronous save has drained.
     st.seed_penalty_state(11, nullptr, 0, nullptr, 0, true);
     require(st.find_seq_slot(11) == slot, "old slot not reused");
-    for (auto& layer : st.glm.layers) {
-        auto& buf = layer.kda.slots.ptr ? layer.kda.slots : layer.mla.paged_recent;
-        check_cuda(cudaMemsetAsync(buf.ptr, 0, buf.bytes, st.stream), "overwrite live slots");
-    }
+    for (auto* buf : buffers)
+        check_cuda(cudaMemsetAsync(buf->ptr, 0, buf->bytes, st.stream), "overwrite live slots");
     auto restore = [&](uint64_t seq) { return perfuse_cuda_checkpoint_restore(handle, id, seq, len, nullptr, 0); };
+    if (nextn) {
+        require(st.glm_rounds->draft_steps.at(10) == 9, "lost draft RNG on preemption");
+        st.glm_rounds->poisoned = true;
+        require(restore(10) != 0 && st.find_seq_slot(10) < 0, "restored poisoned round");
+        st.glm_rounds->poisoned = false;
+    }
     require(restore(11) != 0, "overwrote seeded sequence");
     auto& last = st.glm.layers.back().kda.slots;
     const auto bytes = last.bytes;
@@ -134,6 +178,7 @@ int main() {
     require(read_word(count) == 2 && read_word(mask) != 0, "preemption seed lost or counted twice");
     for (int seq : {10, 11, 12, 14}) perfuse_cuda_release_seq(handle, seq);
     require(st.sample_steps.empty() && penalties.standalone_seq_map.empty(), "leaked sequence state");
+    if (nextn) require(st.glm_rounds->draft_steps.empty(), "leaked draft RNG");
 
     st.block_size = 8;
     st.init_state_pools();
@@ -141,6 +186,56 @@ int main() {
     st.block_size = 16;
     st.glm_rounds = std::make_unique<glm5::Rounds>();
     st.init_state_pools();
-    require(!st.state_pool_info().checkpoint_bytes && kv.planes.empty(), "draft state exposed to prefix cache");
+    require(!st.state_pool_info().checkpoint_bytes && kv.planes.empty(), "ngram state exposed to prefix cache");
+}
+
+// With disjoint support at row 1, only row 0 can enter KV before the correction.
+// Also exercise EOS and the bonus after a fully accepted sampled window.
+static void check_sampled_round() {
+    using namespace glm5;
+    constexpr int rows = round_rows;
+    perfuse_test::DevBuf p, q, history, params, result;
+    params.alloc(sizeof(RoundSampling));
+    result.alloc(sizeof(RoundResult));
+    history.alloc(rows * sizeof(uint32_t));
+    auto* h = history.as<uint32_t>();
+    auto* s = params.as<RoundSampling>();
+    auto* out = result.as<RoundResult>();
+    prepare_round<<<1, rows>>>(s, {42, 7, 1, 0.95f, 0, 0, 0, 1}, 10, rows);
+    std::vector<__half> logits(rows * vocab, __float2half(-INFINITY));
+    for (int i = 0; i < rows; ++i) {
+        logits[i * vocab + 20 + i] = __float2half(0);
+        logits[i * vocab + token_count] = __float2half(10);
+    }
+    q.upload(logits);
+    mask_padding<<<rows, 32>>>(q.as<__half>());
+    for (int i = 0; i < rows - 1; ++i)
+        sample_full_draft<<<1, 256>>>(q.as<__half>() + i * vocab, s, i, h + i + 1);
+    for (int mode = 0; mode < 3; ++mode) {
+        StopTokenSet stop{};
+        if (mode == 1) {
+            stop.count = 1;
+            stop.ids[0] = 20;
+        }
+        if (mode == 2) std::swap(logits[vocab + 21], logits[vocab + 42]);
+        p.upload(logits);
+        mask_padding<<<rows, 32>>>(p.as<__half>());
+        verify_full_drafts<<<rows, 256>>>(p.as<__half>(), q.as<__half>(), h + 1, s, rows, out);
+        plan_round<<<1, 256>>>(h, rows, 0, 0, rows, out, stop, true, true);
+        auto got = result.download<RoundResult>(1)[0];
+        int count = mode == 0 ? rows : mode;
+        require(got.count == count && got.drafted == rows - 1, "incorrect sampled prefix length");
+        for (int i = 0; i < rows; ++i) {
+            uint32_t expected = i >= count ? 0 : mode == 2 && i == 1 ? 42 : 20 + i;
+            require(got.tokens[i] == expected, "incorrect sampled correction, EOS or bonus");
+        }
+    }
+}
+
+int main() {
+    check_sampled_round();
+    check_qwen4();
+    check_glm(false);
+    check_glm(true);
     std::puts("GLM checkpoint and shared KV checks passed");
 }

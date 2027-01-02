@@ -1,9 +1,81 @@
 #pragma once
 
 namespace glm5 {
+
+// KDA and MLA index projections. The K traversal and reduction tree are independent of Rows.
+template<int Rows, int K>
+__device__ __forceinline__ void dense_col(const __half* __restrict__ w, const __half* __restrict__ x,
+                                          __half* __restrict__ y, int outputs, int col) {
+    constexpr int group = K == 4096 ? 256 : 32;
+    constexpr int width = K == 4096 ? 8 : 4;
+    using Pack = std::conditional_t<K == 4096, uint4, uint2>;
+    const int lane = threadIdx.x % group;
+    float sums[Rows] = {};
+    #pragma unroll
+    for (int i = lane; i < K / width; i += group) {
+        const auto wi = reinterpret_cast<const Pack*>(w)[col * (K / width) + i];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const auto xi = reinterpret_cast<const Pack*>(x)[r * (K / width) + i];
+            #pragma unroll
+            for (int j = 0; j < width; ++j) {
+                const float a = __half2float(reinterpret_cast<const __half*>(&wi)[j]);
+                const float b = __half2float(reinterpret_cast<const __half*>(&xi)[j]);
+                sums[r] = fmaf(a, b, sums[r]);
+            }
+        }
+    }
+    __shared__ float partial[Rows][8];
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const float s = warp_reduce_sum(sums[r]);
+        if constexpr (K == 128) {
+            if (!lane) y[r * outputs + col] = __float2half(s);
+        } else {
+            if (!(lane & 31)) partial[r][lane >> 5] = s;
+        }
+    }
+    if constexpr (K == 4096) {
+        __syncthreads();
+        if (lane < 32) {
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float v = lane < 8 ? partial[r][lane] : 0.0f;
+                #pragma unroll
+                for (int d = 4; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+                if (!lane) y[r * outputs + col] = __float2half(v);
+            }
+        }
+    }
+}
+
+template<int Rows, int K>
+__global__ void dense_gemv(const __half* w, const __half* x, __half* y, int outputs) {
+    const int col = (blockIdx.x * blockDim.x + threadIdx.x) / (K == 4096 ? 256 : 32);
+    dense_col<Rows, K>(w, x, y, outputs, col);
+}
+
 namespace kda {
 
 constexpr int H = 4096, N = 64, D = 128, W = N * D, C = 3 * W;
+
+// Decode and verification share one grid for the three input projections.
+// The two rank matrices and the two gates fit in unused rows of the chunk buffers.
+template<int Rows>
+__global__ void project_inputs(const __half* fa, const __half* ga, const __half* b,
+                               const __half* x, __half* rank, __half* beta) {
+    const int c = blockIdx.x;
+    const auto* w = c < D ? fa : c < 2 * D ? ga : b;
+    auto* y = c < D ? rank : c < 2 * D ? rank + Rows * D : beta;
+    dense_col<Rows, H>(w, x, y, c < 2 * D ? D : N, c % D);
+}
+
+template<int Rows>
+__global__ void project_gates(const __half* fb, const __half* gb, const __half* rank, __half* gates) {
+    const int offset = blockIdx.y * Rows;
+    dense_col<Rows, D>(blockIdx.y ? gb : fb, rank + offset * D, gates + offset * W, W,
+                       blockIdx.x * 4 + threadIdx.x / 32);
+}
 
 struct Slot {
     float state[W * D];
@@ -192,6 +264,18 @@ struct Kda {
         st.glm.kda_scratch.allocate();
     }
 
+    template<int Rows>
+    void gates(cudaStream_t stream, const __half* x, __half* rank, __half* beta, __half* gate) {
+        using namespace kda;
+        static_assert(2 * Rows <= KdaScratch::chunk);
+        project_inputs<Rows><<<2 * D + N, 256, 0, stream>>>(
+            f_a.as<__half>(), g_a.as<__half>(), b_proj.as<__half>(), x, rank, beta);
+        check_cuda(cudaGetLastError(), "glm5 kda input projections");
+        project_gates<Rows><<<dim3(W / 4, 2), 128, 0, stream>>>(
+            f_b.as<__half>(), g_b.as<__half>(), rank, gate);
+        check_cuda(cudaGetLastError(), "glm5 kda gate projections");
+    }
+
     template<class S>
     void forward(S& st, const __half* x, __half* y, int rows, int slot, int pos) {
         using namespace kda;
@@ -201,7 +285,6 @@ struct Kda {
         auto* qkv = ws.qkv.as<__half>();
         auto* qkg = ws.qkg.as<float>();
         auto* core = ws.core.as<float>();
-        auto* gate = ws.gate.as<__half>();
         auto* rank = ws.rank.as<__half>();
         auto* beta = ws.beta.as<__half>();
         for (int t = 0; t < rows; t += ws.chunk) {
@@ -211,15 +294,27 @@ struct Kda {
             st.glm_linear(qkv_proj, input, qkv, n);
             conv<<<C / 128, 128, 0, st.stream>>>(qkv, conv_w.as<__nv_bfloat16>(), cache->history, n, reset, save);
             check_cuda(cudaGetLastError(), "glm5 kda conv");
-            st.glm_dense(f_a.as<__half>(), input, rank, n, H, D);
-            st.glm_dense(f_b.as<__half>(), rank, gate, n, D, W);
+            auto* gate = ws.gate.as<__half>();
+            switch (n) {
+                case 1: gates<1>(st.stream, input, rank, beta, gate); break;
+                case 2: gates<2>(st.stream, input, rank, beta, gate); break;
+                case 3: gates<3>(st.stream, input, rank, beta, gate); break;
+                case 4: gates<4>(st.stream, input, rank, beta, gate); break;
+                default:
+                    st.glm_dense(f_a.as<__half>(), input, rank, n, H, D);
+                    st.glm_dense(f_b.as<__half>(), rank, gate, n, D, W);
+                    st.glm_dense(b_proj.as<__half>(), input, beta, n, H, N);
+            }
             prepare<<<n * N / 4, 128, 0, st.stream>>>(qkv, gate, a_log.as<float>(), dt_bias.as<float>(), qkg);
             check_cuda(cudaGetLastError(), "glm5 kda prepare");
-            st.glm_dense(b_proj.as<__half>(), input, beta, n, H, N);
             scan<<<dim3(4, N), 128, 0, st.stream>>>(qkg, qkv, beta, cache->state, core, n, reset, save);
             check_cuda(cudaGetLastError(), "glm5 kda scan");
-            st.glm_dense(g_a.as<__half>(), input, rank, n, H, D);
-            st.glm_dense(g_b.as<__half>(), rank, gate, n, D, W);
+            if (n <= 4) {
+                gate += n * W;
+            } else {
+                st.glm_dense(g_a.as<__half>(), input, rank, n, H, D);
+                st.glm_dense(g_b.as<__half>(), rank, gate, n, D, W);
+            }
             gated_norm<<<n * N / 4, 128, 0, st.stream>>>(core, norm.as<__nv_bfloat16>(), gate);
             check_cuda(cudaGetLastError(), "glm5 kda gated norm");
             st.glm_linear(o_proj, gate, y + size_t(t) * H, n);

@@ -40,7 +40,7 @@
 
 ## GLM-5.3-Flash 在 Radeon 8060S 上的表现
 
-[冷预填与解码实测](glm53-kernels.md)记录 MoE、EXL3 和稀疏注意力优化后的整模对照。[前缀复用实测](glm53-prefix.md)记录分页和检查点恢复的效果。此前的[第一轮审计](glm53-audit.md)和[第二轮审计](glm53-prefill-audit.md)分别覆盖默认采样与 NextN、逐层专家负载与 256K 分块耗时。
+[按实际成本选择草稿宽度](glm53-nextn.md#按实际成本选择草稿宽度)记录 GLM 与 Qwen4 的交错对照、分段耗时和缓存压力测试。[NextN 随机采样与多行验证](glm53-nextn.md)记录 Kyojin 源码审计、投机验收和前缀复用。[冷预填与解码实测](glm53-kernels.md)记录 MoE、EXL3 和稀疏注意力优化后的整模对照。[前缀复用实测](glm53-prefix.md)记录分页和检查点恢复的效果。此前的[第一轮审计](glm53-audit.md)和[第二轮审计](glm53-prefill-audit.md)分别覆盖默认采样与 NextN、逐层专家负载与 256K 分块耗时。
 
 ### 按模型默认配置测试
 

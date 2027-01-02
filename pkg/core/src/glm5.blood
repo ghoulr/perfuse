@@ -42,7 +42,10 @@ priv fn load_glm5(
     errdefer WeightLoader.destroy_model(handle)
     let (speculation, label) = if draft.is_empty() { (Speculation {}, "") } else {
         WeightLoader.configure_draft(handle, if nextn { meta.config.vocab_size } else { 0u32 })?
-        let spec = Speculation { max_drafts: limit, max_sequences: 1u32, greedy_only: true, adapt_by_rate: nextn }
+        let spec = Speculation {
+            max_drafts: limit, max_sequences: 1u32, adapt_by_rate: nextn,
+            sampling: if nextn { SpecSampling.Unconstrained } else { SpecSampling.Greedy },
+        }
         (spec, if nextn { "spec=glm-mtp" } else { "spec=ngram" })
     }
     // The full target snapshot includes unused vision tensors. NextN is indexed separately.

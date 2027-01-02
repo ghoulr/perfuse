@@ -4,7 +4,7 @@ namespace glm5 {
 namespace moe {
 
 constexpr int H = 4096, I = 2048, DenseI = 12288, E = 288, K = 8;
-constexpr int Chunk = 2048;
+constexpr int Chunk = 4096;
 
 __device__ __forceinline__ __half swiglu(float gate, float up) {
     gate = fminf(gate, 10.f);
@@ -143,6 +143,47 @@ __global__ void rotate(const __half* x, const float* gate, const float* up,
 #if defined(__HIP_PLATFORM_AMD__)
 constexpr int DecodeRows = 8;
 
+constexpr int SharedSplits = H / 128;
+
+__global__ void finish_shared(const float* partial, const __half* sg, const __half* su, __half* dst) {
+    const int lane = threadIdx.x;
+    const int col = blockIdx.x * 128 + lane * 4;
+    const int group = (blockIdx.x * gridDim.y + blockIdx.y) * SharedSplits * 128 + lane * 4;
+    using Pack = exl3::Pack<__half>;
+    auto project = [&](const float* p, const __half* scale) {
+        float v[4] = {};
+        exl3::reduce_ordered_f4<SharedSplits, false>(p + group, SharedSplits, v);
+        Pack result;
+        exl3::finish_column_group<true>(v, *reinterpret_cast<const Pack*>(scale + col), result.v, lane, false);
+        return result;
+    };
+    auto gate = project(partial, sg);
+    auto up = project(partial + gridDim.y * I * SharedSplits, su);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) gate.v[i] = swiglu(gate.v[i], up.v[i]);
+    *reinterpret_cast<Pack*>(dst + blockIdx.y * I + col) = gate;
+}
+
+inline bool project_shared(cudaStream_t stream, const Linear& gate, const Linear& up, const __half* x,
+                           __half* dst, int rows, const exl3::Workspace& scratch) {
+    auto supported = [](const Linear& w) {
+        if (w.outputs != I || w.quantized.size() != 1) return false;
+        const auto& m = w.quantized.front();
+        return !m.fitq.data && m.parts() == 1 && m.codebook == 2 && m.rate2 == 10;
+    };
+    if (rows > DecodeRows || !supported(gate) || !supported(up)) return false;
+    static_assert(exl3::extra_partials >= 2 * DecodeRows * I * SharedSplits);
+    const auto& g = gate.quantized.front();
+    const auto& u = up.quantized.front();
+    float* p = scratch.partial.as<float>();
+    exl3::SplitPair pair{{g, p}, {u, p + rows * I * SharedSplits}};
+    exl3::fused_splitk_product<10, false, 4, 1, 2, __half, 1, SharedSplits, true>
+        <<<dim3(I / 128, 2, SharedSplits), 128, 0, stream>>>(x, pair, nullptr, nullptr, rows, H, I, I, false, nullptr);
+    check_cuda(cudaGetLastError(), "GLM5 shared Gate/Up");
+    finish_shared<<<dim3(I / 128, rows), 32, 0, stream>>>(p, g.svh.as<__half>(), u.svh.as<__half>(), dst);
+    return true;
+}
+
 // Keep both input transforms independent, with gate and up in separate planes.
 __global__ void rotate_decode(const __half* x, const int* ids, const __half* const* gate,
                                const __half* const* up, __half* output) {
@@ -152,33 +193,33 @@ __global__ void rotate_decode(const __half* x, const int* ids, const __half* con
         output + (m + blockIdx.z * gridDim.y) * H + col, threadIdx.x);
 }
 
-// Two waves per K half, four adjacent trellis tiles per wave.
-template<int Inputs, int Outputs>
-__global__ void decode(const __half* x, const int* ids, const uint32_t* const* trellis,
-                       const __half* const* scales, float* output,
-                       const uint32_t* const* up_trellis = nullptr, const __half* const* up_scales = nullptr) {
-    if constexpr (Inputs == H) {
-        if (blockIdx.z) {
-            trellis = up_trellis;
-            scales = up_scales;
-        }
-    }
+// Two waves per K half, four adjacent trellis tiles per wave. For each extra
+// routed row, reuse every decoded pair with an independent dot chain.
+template<int Inputs, int Outputs, int R>
+__device__ __forceinline__ void decode_rows(const __half* x, int m, uint32_t rest,
+                                           const uint32_t* trellis, const __half* scales,
+                                           float* output, float sums[][2][128], const __half* input) {
     using Pair = _Float16 __attribute__((ext_vector_type(2)));
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int split = wave >> 1, col = blockIdx.x * 128;
-    const int m = blockIdx.y + blockIdx.z * gridDim.y, e = ids[blockIdx.y];
     const int tile = col / 16 + (wave & 1) * 4;
     constexpr int stride = Outputs / 16 * 20;
     constexpr int steps = Inputs / 32;
-    const uint32_t* w = trellis[e] + split * steps * stride + tile * 20 + exl3::mul1_sub4_word<5>(lane);
-    alignas(16) __shared__ __half input[Inputs];
-    __shared__ float sums[2][128];
-    for (int i = threadIdx.x * 8; i < Inputs; i += 128 * 8)
-        *reinterpret_cast<uint4*>(input + i) = *reinterpret_cast<const uint4*>(x + m * Inputs + i);
-    __syncthreads();
+    const uint32_t* w = trellis + split * steps * stride + tile * 20 + exl3::mul1_sub4_word<5>(lane);
+    const Pair* a[R];
+    int dst = m;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r) {
+            const int other = __ffs(rest) - 1;
+            rest &= rest - 1;
+            input = x + other * Inputs;
+            if (wave == r) dst = other;
+        }
+        a[r] = reinterpret_cast<const Pair*>(input + split * (Inputs / 2)) + (lane & 3);
+    }
 
-    const Pair* a = reinterpret_cast<const Pair*>(input + split * (Inputs / 2)) + (lane & 3);
-    float acc[4][2] = {};
+    float acc[R][4][2] = {};
     #pragma unroll 2
     for (int k = 0; k < steps; ++k) {
         #pragma unroll
@@ -189,32 +230,86 @@ __global__ void decode(const __half* x, const int* ids, const uint32_t* const* t
             for (int j = 0; j < 4; ++j) {
                 const auto bits = qwen4::moe_decode_pair_mul1_amd(windows[j], 3);
                 const Pair b = __builtin_bit_cast(Pair, bits);
-                acc[n][j / 2] = __builtin_amdgcn_fdot2(a[k * 8 + (j & 1) * 4], b, acc[n][j / 2], false);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    auto& sum = acc[r][n][j / 2];
+                    sum = __builtin_amdgcn_fdot2(a[r][k * 8 + (j & 1) * 4], b, sum, false);
+                }
             }
         }
     }
     #pragma unroll
-    for (int n = 0; n < 4; ++n) {
+    for (int r = 0; r < R; ++r) {
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            float v = acc[n][j];
-            v += __shfl_xor(v, 1);
-            v += __shfl_xor(v, 2);
-            if ((lane & 3) == 0) sums[split][(wave & 1) * 64 + n * 16 + j * 8 + lane / 4] = v;
+        for (int n = 0; n < 4; ++n) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float v = acc[r][n][j];
+                v += __shfl_xor(v, 1);
+                v += __shfl_xor(v, 2);
+                if ((lane & 3) == 0) sums[r][split][(wave & 1) * 64 + n * 16 + j * 8 + lane / 4] = v;
+            }
         }
     }
     __syncthreads();
-    if (wave == 0) {
+    if (wave < R) {
         float v[4];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = sums[0][lane * 4 + j] + sums[1][lane * 4 + j];
+        for (int j = 0; j < 4; ++j) v[j] = sums[wave][0][lane * 4 + j] + sums[wave][1][lane * 4 + j];
         exl3::had128(v, lane);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int c = col + lane * 4 + j;
-            output[m * Outputs + c] = v[j] * __half2float(scales[e][c]);
+            output[dst * Outputs + c] = v[j] * __half2float(scales[c]);
         }
     }
+}
+
+template<int Inputs, int Outputs, bool Grouped>
+__global__ void decode(const __half* x, const int* ids, const uint32_t* const* trellis,
+                       const __half* const* scales, float* output,
+                       const uint32_t* const* up_trellis, const __half* const* up_scales) {
+    const int m = blockIdx.y, count = gridDim.y, e = ids[m];
+    uint32_t rest = 0;
+    if constexpr (Grouped) {
+        // One wave sees all routes. Only the first slot for each expert runs.
+        const int lane = threadIdx.x & 31;
+        const uint32_t mask = __ballot_sync(0xffffffffu, lane < count && ids[lane] == e);
+        if (__ffs(mask) - 1 != m) return;
+        rest = mask & (mask - 1);
+    }
+    if constexpr (Inputs == H) {
+        if (blockIdx.z) {
+            trellis = up_trellis;
+            scales = up_scales;
+            x += count * Inputs;
+            output += count * Outputs;
+        }
+    }
+    alignas(16) __shared__ __half input[Inputs];
+    __shared__ float sums[Grouped ? 4 : 1][2][128];
+    for (int i = threadIdx.x * 8; i < Inputs; i += 128 * 8)
+        *reinterpret_cast<uint4*>(input + i) = *reinterpret_cast<const uint4*>(x + m * Inputs + i);
+    __syncthreads();
+    // Top-K selects an expert at most once per row.
+    switch (__popc(rest)) {
+    case 0: decode_rows<Inputs, Outputs, 1>(x, m, rest, trellis[e], scales[e], output, sums, input); break;
+    case 1: decode_rows<Inputs, Outputs, 2>(x, m, rest, trellis[e], scales[e], output, sums, input); break;
+    case 2: decode_rows<Inputs, Outputs, 3>(x, m, rest, trellis[e], scales[e], output, sums, input); break;
+    case 3: decode_rows<Inputs, Outputs, 4>(x, m, rest, trellis[e], scales[e], output, sums, input); break;
+    }
+}
+
+template<int Inputs, int Outputs>
+inline void launch_decode(cudaStream_t stream, int count, const __half* x, const int* ids,
+                          const qwen4::ExpertPtrTable& table, float* output,
+                          const qwen4::ExpertPtrTable* up = nullptr) {
+    static_assert(4 * K == 32);
+    auto kernel = count > K && count <= 4 * K ? decode<Inputs, Outputs, true> : decode<Inputs, Outputs, false>;
+    kernel<<<dim3(Outputs / 128, count, up ? 2 : 1), 128, 0, stream>>>(
+        x, ids, table.trellis.as<const uint32_t*>(), table.svh.as<const __half*>(), output,
+        up ? up->trellis.as<const uint32_t*>() : nullptr, up ? up->svh.as<const __half*>() : nullptr);
+    check_cuda(cudaGetLastError(), "GLM5 routed EXL3 decode");
 }
 
 __global__ void rotate_gate_up(const __half* x, const int* ids, const int* sorted,
@@ -434,9 +529,7 @@ struct Experts {
         check_cuda(cudaGetLastError(), "GLM5 expert input transform");
 #if defined(__HIP_PLATFORM_AMD__)
         if (!groups) {
-            decode<inputs, outputs><<<dim3(outputs / 128, count), 128, 0, stream>>>(
-                rotated, ids, table.trellis.as<const uint32_t*>(), table.svh.as<const __half*>(), dst);
-            check_cuda(cudaGetLastError(), "GLM5 routed EXL3 decode");
+            launch_decode<inputs, outputs>(stream, count, rotated, ids, table, dst);
             return;
         }
         short_prefill<<<dim3(outputs / 128, qwen4::moe_grouped_max_tiles(count, E)), 256, 0, stream>>>(
@@ -521,10 +614,7 @@ struct Ffn {
             rotate_decode<<<dim3(H / 128, count, 2), 32, 0, stream>>>(
                 x, ids, g.suh.as<const __half*>(), u.suh.as<const __half*>(), rotated);
             check_cuda(cudaGetLastError(), "GLM5 gate/up input transform");
-            decode<H, I><<<dim3(I / 128, count, 2), 128, 0, stream>>>(
-                rotated, ids, g.trellis.as<const uint32_t*>(), g.svh.as<const __half*>(), out,
-                u.trellis.as<const uint32_t*>(), u.svh.as<const __half*>());
-            check_cuda(cudaGetLastError(), "GLM5 gate/up EXL3 decode");
+            launch_decode<H, I>(stream, count, rotated, ids, g, out, &u);
             routed_down.project<true>(stream, x, ids, nullptr, count, rotated, out, out);
         } else if (rows >= E) {
             // Stage Up in the unused half of the projection buffer. Its epilogue
@@ -560,9 +650,14 @@ struct Ffn {
             auto* g = ws.input.as<__half>();
             auto* u = g + n * gate.outputs;
             static_assert(2 * moe::DenseI <= moe::K * moe::H);
-            st.glm_linear(gate, src, g, n);
-            st.glm_linear(up, src, u, n);
-            moe::activate<<<n * gate.outputs / 256, 256, 0, st.stream>>>(g, u);
+#if defined(__HIP_PLATFORM_AMD__)
+            if (!moe::project_shared(st.stream, gate, up, src, g, n, st.exl_scratch))
+#endif
+            {
+                st.glm_linear(gate, src, g, n);
+                st.glm_linear(up, src, u, n);
+                moe::activate<<<n * gate.outputs / 256, 256, 0, st.stream>>>(g, u);
+            }
             check_cuda(cudaGetLastError(), "GLM5 clamped SwiGLU");
             st.glm_linear(down, g, dst, n);
             if (router.ptr) experts(st.stream, ws, src, dst, n);
