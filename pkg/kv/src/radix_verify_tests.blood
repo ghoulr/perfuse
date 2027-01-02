@@ -3,11 +3,10 @@ namespace kv
 priv fn record_lease(
     opt: Option<PrefixLease>,
     mut refs: Map<u64, u32>,
-    mut tw: Map<u64, u32>,
     mut adapters: Map<u64, u32>,
 ) -> Option<str> {
     let .Some(l) = opt else { return .None }
-    if (l.owns_tail_writer && l.cow_tail) || l.page_gpu_blocks.len() != l.nodes.len() ||
+    if l.page_gpu_blocks.len() != l.nodes.len() ||
         l.host_kv_nodes.len() != l.host_kv_page_indices.len() ||
         l.gpu_blocks.len() + l.host_kv_nodes.len() != l.page_gpu_blocks.len() {
         return .Some("malformed live PrefixLease")
@@ -20,10 +19,6 @@ priv fn record_lease(
             adapters.insert(nid, l.adapter_id)
         }
     }
-    if l.owns_tail_writer {
-        if l.leaf_node == 0u64 { return .Some("owns_tail_writer without leaf_node") }
-        tw.insert(l.leaf_node, (tw.lookup(l.leaf_node) ?? 0u32) + 1u32)
-    }
     .None
 }
 
@@ -32,7 +27,6 @@ priv fn record_lease(
 priv fn check_radix_invariants(
     c: RadixStateCache,
     exp_refs: Map<u64, u32>,
-    exp_tw: Map<u64, u32>,
     exp_adapters: Map<u64, u32>,
 ) -> Option<str> {
     if c.free_gpu_blocks.len() > c.config.total_gpu_blocks.to_u64() ||
@@ -89,12 +83,10 @@ priv fn check_radix_invariants(
                 if n.gpu_block.is_some() || hs >= c.config.total_host_slots || !seen_host.insert(hs) { return .Some("bad node host") }
             }
         }
-        let tw = exp_tw.lookup(nid) ?? 0u32
         if exp_adapters.lookup(nid) is .Some(aid) && n.key.adapter_id != aid {
             return .Some("lease adapter_id mismatch")
         }
         if n.offload_pending != c.pending_kv_offloads.contains(nid) || n.refs != (exp_refs.lookup(nid) ?? 0u32) ||
-            tw > 1u32 || n.tail_writer != (tw == 1u32) ||
             (n.invalidated && n.refs == 0u32 && n.children.is_empty() && !n.offload_pending) {
             return .Some("node lease/offload/invalidation mismatch")
         }
@@ -120,7 +112,7 @@ priv fn check_radix_invariants(
         let gr = c.gpu_prot_leaves.contains(nid)
         let hp = c.host_prob_leaves.contains(nid)
         let hr = c.host_prot_leaves.contains(nid)
-        let idle = !n.invalidated && n.refs == 0u32 && !n.offload_pending && !n.tail_writer
+        let idle = !n.invalidated && n.refs == 0u32 && !n.offload_pending
         let want_g = idle && n.kv_residency == .Gpu && n.gpu_children == 0u32
         let want_h = idle && n.kv_residency == .Host && n.children.is_empty()
         if (gp && gr) || (hp && hr) || ((gp || gr) != want_g) || ((hp || hr) != want_h) { return .Some("SLRU mismatch") }
@@ -175,12 +167,12 @@ priv fn check_radix_invariants(
     .None
 }
 
-priv fn check_idle_invariants(c: RadixStateCache) -> Option<str> { check_radix_invariants(c, Map.new(), Map.new(), Map.new()) }
+priv fn check_idle_invariants(c: RadixStateCache) -> Option<str> { check_radix_invariants(c, Map.new(), Map.new()) }
 
 // Deep-chain iterative reclamation regression (4096-node chains + 512-node mixed GPU/Host).
 priv fn build_deep_chain(depth: u64, extra_gpu: u32, host_slots: u32) -> (RadixStateCache, Vec<CacheUnit>, u64, u64) {
     let cache = RadixStateCache.new(RadixCacheConfig {
-        total_gpu_blocks: depth.to_u32() + extra_gpu, total_host_slots: host_slots, block_size: 2u32, anchor_interval_tokens: 0u64,
+        total_gpu_blocks: depth.to_u32() + extra_gpu, total_host_slots: host_slots, block_size: 2u32,
     })
     let tokens: Vec<u32> = Vec.with_capacity(depth * 2u64)
     for i in 0u64..(depth * 2u64) { tokens.push((i + 1u64).to_u32()) }
@@ -212,7 +204,7 @@ test "deep chain reclamation via invalidate, deferred offload completion, and le
     }
 
     let (c3, u3, r3, _) = build_deep_chain(depth, 0u32, 4u32)
-    let lease3 = c3.match_prefix(u3.view_of(), true, .ExactAllowed)
+    let lease3 = c3.match_prefix(u3.view_of(), true)
     let fx3 = EvictedResources {}
     c3.invalidate_host_subtree(r3, mut fx3)
     c3.release_lease(move lease3)
@@ -253,16 +245,15 @@ priv fn KvHarness.close(move h: KvHarness) -> RadixStateCache {
 
 priv fn check_harness(h: KvHarness) -> Option<str> {
     let refs: Map<u64, u32> = Map.new()
-    let tw: Map<u64, u32> = Map.new()
     let adapters: Map<u64, u32> = Map.new()
-    if record_lease(h.l0, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
-    if record_lease(h.l1, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
-    check_radix_invariants(h.cache, refs, tw, adapters)
+    if record_lease(h.l0, mut refs, mut adapters) is .Some(err) { return .Some(err) }
+    if record_lease(h.l1, mut refs, mut adapters) is .Some(err) { return .Some(err) }
+    check_radix_invariants(h.cache, refs, adapters)
 }
 
 priv fn replay_ops(requires_checkpoint: bool, ops: [KvOp]) -> KvHarness {
     let cache = RadixStateCache.new(RadixCacheConfig {
-        total_gpu_blocks: 3u32, requires_checkpoint, total_host_slots: 2u32, block_size: 2u32, anchor_interval_tokens: 0u64,
+        total_gpu_blocks: 3u32, requires_checkpoint, total_host_slots: 2u32, block_size: 2u32,
     })
     let fx = EvictedResources {}
     let tip = text_units([1u32, 2u32, 3u32])
@@ -288,14 +279,14 @@ priv fn KvHarness.apply(mut h: KvHarness, op: KvOp) -> bool {
         .LeaseTip | .LeaseParent => {
             let is_tip = op == .LeaseTip
             if (is_tip && h.l0.is_some()) || (!is_tip && h.l1.is_some()) { return false }
-            let l = h.cache.match_prefix(if is_tip { tip } else { tip[0u64..2u64] }, req_ck, .ExactAllowed)
+            let l = h.cache.match_prefix(if is_tip { tip } else { tip[0u64..2u64] }, req_ck)
             if l.matched_tokens == 0u64 { h.cache.release_lease(move l); return false }
             if is_tip { set_lease(mut h.cache, mut h.l0, .Some(move l)) } else { set_lease(mut h.cache, mut h.l1, .Some(move l)) }
             true
         }
         .DetachCow0 => {
             let .Some(l) = move std.mem.replace(mut h.l0, .None) else { return false }
-            let ok = l.cow_tail && !l.owns_tail_writer && (l.matched_tokens % 2u64) != 0u64
+            let ok = l.cow_tail && (l.matched_tokens % 2u64) != 0u64
             if ok { h.cache.detach_cow_tail(mut l) }
             set_lease(mut h.cache, mut h.l0, .Some(move l))
             ok
@@ -303,7 +294,7 @@ priv fn KvHarness.apply(mut h: KvHarness, op: KvOp) -> bool {
         .CommitExtend0 => {
             let .Some(l) = move std.mem.replace(mut h.l0, .None) else { return false }
             let need = if l.matched_tokens >= 4u64 { 0u64 }
-                else if (l.matched_tokens % 2u64) != 0u64 { if l.owns_tail_writer { 0u64 } else { 1u64 } }
+                else if (l.matched_tokens % 2u64) != 0u64 { 1u64 }
                 else { (4u64 - l.matched_tokens) / 2u64 }
             h.next_id += 1u64
             let .Some(b) = h.cache.alloc_gpu_blocks(need, mut fx) else { set_lease(mut h.cache, mut h.l0, .Some(move l)); return false }
@@ -350,7 +341,7 @@ priv fn KvHarness.apply(mut h: KvHarness, op: KvOp) -> bool {
             true
         }
         .RebuildTip => {
-            let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed)
+            let l = h.cache.match_prefix(tip, req_ck)
             if l.matched_tokens == tip.len() { h.cache.release_lease(move l); return false }
             let .Some(b) = h.cache.alloc_gpu_blocks((tip.len() - l.matched_tokens + 1u64) / 2u64, mut fx) else {
                 h.cache.release_lease(move l); return false
@@ -472,11 +463,10 @@ priv fn adapter_has_nodes(c: RadixStateCache, adapter_id: u32) -> bool {
 
 priv fn check_iso_harness(h: IsoHarness) -> Option<str> {
     let refs: Map<u64, u32> = Map.new()
-    let tw: Map<u64, u32> = Map.new()
     let adapters: Map<u64, u32> = Map.new()
-    if record_lease(h.l0, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
-    if record_lease(h.l1, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
-    if check_radix_invariants(h.cache, refs, tw, adapters) is .Some(err) { return .Some(err) }
+    if record_lease(h.l0, mut refs, mut adapters) is .Some(err) { return .Some(err) }
+    if record_lease(h.l1, mut refs, mut adapters) is .Some(err) { return .Some(err) }
+    if check_radix_invariants(h.cache, refs, adapters) is .Some(err) { return .Some(err) }
 
     // Disjoint physical GPU blocks and adapter-tagged checkpoints (even=A0, odd=A1).
     let blks0: Set<u32> = Set.new()
@@ -499,7 +489,7 @@ priv fn check_iso_harness(h: IsoHarness) -> Option<str> {
     let req_ck = h.cache.config.requires_checkpoint
     for aid in [0u32, 1u32] {
         if !adapter_has_nodes(h.cache, aid) {
-            if h.cache.peek_matched_tokens(tip, req_ck, .ExactAllowed, aid) != 0u64 {
+            if h.cache.peek_matched_tokens(tip, req_ck, aid) != 0u64 {
                 return .Some("cross-adapter peek_matched_tokens leak")
             }
             let pr = h.cache.probe_checkpoint_prefix(units.view_of(), aid)
@@ -529,7 +519,7 @@ priv fn check_iso_harness(h: IsoHarness) -> Option<str> {
 
 priv fn replay_iso_ops(requires_checkpoint: bool, ops: [IsoOp]) -> IsoHarness {
     let cache = RadixStateCache.new(RadixCacheConfig {
-        total_gpu_blocks: 4u32, requires_checkpoint, total_host_slots: 2u32, block_size: 2u32, anchor_interval_tokens: 0u64,
+        total_gpu_blocks: 4u32, requires_checkpoint, total_host_slots: 2u32, block_size: 2u32,
     })
     let h = IsoHarness {
         cache,
@@ -557,7 +547,7 @@ priv fn IsoHarness.apply(mut h: IsoHarness, op: IsoOp) -> bool {
     match op {
         .CommitA0 | .CommitA1 => {
             let aid = if op == .CommitA0 { 0u32 } else { 1u32 }
-            let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed, aid)
+            let l = h.cache.match_prefix(tip, req_ck, aid)
             if l.matched_tokens == tip.len() { h.cache.release_lease(move l); return false }
             let need = if l.matched_tokens == 0u64 { 2u64 } else { 1u64 }
             let .Some(b) = h.cache.alloc_gpu_blocks(need, mut fx) else { h.cache.release_lease(move l); return false }
@@ -570,7 +560,7 @@ priv fn IsoHarness.apply(mut h: IsoHarness, op: IsoOp) -> bool {
             let is_a0 = op == .MatchA0
             if (is_a0 && h.l0.is_some()) || (!is_a0 && h.l1.is_some()) { return false }
             let aid = if is_a0 { 0u32 } else { 1u32 }
-            let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed, aid)
+            let l = h.cache.match_prefix(tip, req_ck, aid)
             if l.matched_tokens == 0u64 { h.cache.release_lease(move l); return false }
             if is_a0 {
                 set_lease(mut h.cache, mut h.l0, .Some(move l))
@@ -585,7 +575,7 @@ priv fn IsoHarness.apply(mut h: IsoHarness, op: IsoOp) -> bool {
             let opt = if is_a0 { std.mem.replace(mut h.l0, .None) } else { std.mem.replace(mut h.l1, .None) }
             let .Some(l) = move opt else { return false }
             let need = if l.matched_tokens >= 4u64 { 0u64 }
-                else if (l.matched_tokens % 2u64) != 0u64 { if l.owns_tail_writer { 0u64 } else { 1u64 } }
+                else if (l.matched_tokens % 2u64) != 0u64 { 1u64 }
                 else { (4u64 - l.matched_tokens) / 2u64 }
             let .Some(b) = h.cache.alloc_gpu_blocks(need, mut fx) else {
                 if is_a0 { set_lease(mut h.cache, mut h.l0, .Some(move l)) }
