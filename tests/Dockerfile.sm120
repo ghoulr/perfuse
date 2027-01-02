@@ -1,15 +1,6 @@
-FROM nvidia/cuda:13.2.0-devel-ubuntu24.04 AS assembler
-FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
+FROM ubuntu:22.04
 
-# Keep CUDA 12 runtime dependencies but assemble SM120 code with the newer ptxas.
-COPY --from=assembler /usr/local/cuda-13.2/bin/ptxas /usr/local/cuda-12.8/bin/ptxas
-ADD --checksum=sha256:8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d https://apt.llvm.org/llvm-snapshot.gpg.key /etc/apt/keyrings/llvm.asc
-RUN chmod 644 /etc/apt/keyrings/llvm.asc && \
-    echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' >/etc/apt/sources.list.d/llvm.list && \
-    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        clang-23 clang-tools-23 lld-23 cmake make g++ git libpng-dev libwebp-dev
-
-ADD --checksum=sha256:6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz /tmp/blood.tar.gz
-RUN mkdir /opt/blood && tar xzf /tmp/blood.tar.gz -C /opt/blood
+COPY scripts/release-deps.sh /tmp/release-deps.sh
+RUN bash /tmp/release-deps.sh sm120
 ENV PATH=/opt/blood:/usr/lib/llvm-23/bin:$PATH
-RUN blood --version && clang-linker-wrapper --version && ptxas --version
+RUN blood --version && clang-linker-wrapper --version

@@ -11,39 +11,48 @@ blood --frozen test
 
 ## 构建服务
 
-选择一种后端。切换工具链或 GPU 架构时使用干净的构建目录。开发版动态加载原生库，运行时保留下面的 `LD_LIBRARY_PATH`。
+安装 GNU Make、CMake 3.20+ 和 patchelf。以下命令从仓库根目录运行。第一次构建会执行 `blood pkg fetch`。
 
 ### NVIDIA
 
-安装 CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 和 cuBLASLt。将 `CUDA_ROOT` 指向工具包目录。JPEG 需要 nvJPEG，PNG 和 WebP 分别需要 libpng 和 libwebp。默认目标为 Ada，Blackwell 用 `sm_120`。正式包的工具链组合见[发布脚本](../scripts/build-release.sh)。
+需要支持 CUDA 13.2 的 Clang、clang-linker-wrapper、curl、GNU tar、xz 和 sha256sum。发布环境使用 Clang 23。避开 Blood 报告过错误编译的 Clang 23.1.5，建议 23.1.8 或更新补丁版。PNG 和 WebP 需要对应开发包。
 
 ```sh
-cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build \
-  -DCUDA_ARCH=sm_89 -DCUDA_ROOT="${CUDA_ROOT:?Set CUDA_ROOT}" \
-  -DNVJPEG_ROOT="${NVJPEG_ROOT:-$CUDA_ROOT}"
+make                    # RTX 40 系列，默认 sm89
+make ARCH=sm120         # RTX 50 系列
 ```
+
+构建、发布和 SM120 测试共用 [CUDA 13.2.1 组件清单](../scripts/cuda.lock)。版本和校验值取自 [NVIDIA Redist](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.2.1.json)。首次构建下载到 `${XDG_CACHE_HOME:-$HOME/.cache}/perfuse/cuda/13.2.1`，无需安装系统 Toolkit 或设置 `CUDA_ROOT`。不同 worktree 共享这一目录。升级时按新的 Toolkit 版本更新清单，保留旧版本直到没有构建引用它。
 
 ### AMD
 
-安装 ROCm、hipcc、HIP 和 hipBLASLt。图像输入需要 libjpeg 开发包，可选 libpng 和 libwebp。
+安装 ROCm 7.1、hipcc、HIP 和 hipBLASLt。图像输入需要 libjpeg 开发包，可选 libpng 和 libwebp。
 
 ```sh
-cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build \
-  -DPERFUSE_ROCM=ON -DROCM_ARCH=gfx1151 -DCMAKE_PREFIX_PATH=/opt/rocm
+make ARCH=gfx1151
 ```
 
-### 链接与运行
+### 运行和安装
 
 ```sh
-cmake --build pkg/backend_cuda/csrc/build
-mkdir -p build
-blood --frozen build server.main --release -o build/perfuse
-export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PATH="$PWD/build:$PATH"
-perfuse --help
+./build/perfuse --help
+make test
+make install ARCH=sm89
 ```
 
-回到[快速开始](../README.md#启动聊天服务)启动服务。出现 `libperfuse_cuda_ops.so` 加载错误时，在启动服务的终端重新设置上述库路径。
+安装时沿用构建时的 `ARCH`。默认前缀为 `~/.local`，可用 `PREFIX=/opt/perfuse` 覆盖，打包可指定 `DESTDIR`。安装时优先使用系统运行库，缺少的依赖放在安装目录内，详见[安装说明](../README.md#安装)。开发和安装后均无需设置 `LD_LIBRARY_PATH`。
+
+`make clean` 仅删除当前 worktree 的开发构建产物。实验和日志放在 `tmp/`，发布包放在 `dist/`。Blood 缓存使用 `blood cache prune --dry-run` 预览清理范围。
+
+### 发布包的 glibc 基线
+
+CUDA 发布构建在 Ubuntu 22.04 容器中使用 Debian 10 的 glibc 2.28 sysroot。发布脚本让 CUDA 宿主编译和 Blood 链接使用同一套头文件、启动对象和 GCC 8 运行库，检查最终 ELF 引用的符号版本，并用 sysroot 内的动态加载器和 CUDA 运行库执行启动检查。发布包不附带 glibc。
+
+AMD 发布包保留 glibc 2.35 基线。ROCm 7.1 的 HIP 和 HSA 运行库本身就引用了 GLIBC_2.34。日常 `make` 和 `make install` 使用本机工具链，跨系统部署请使用对应架构的发布包。
+
+### SM120 远程测试
+
+从仓库根目录运行 `docker build -f tests/Dockerfile.sm120 -t perfuse-sm120:verified .`，然后执行 `bash tests/sm120.sh SSH_HOST`。远端需有驱动、rsync 和 `~/perfuse-sm120/draft` 测试模型。脚本同步测试程序及匹配的 CUDA 动态库，不依赖远端系统 Toolkit。
 
 ## 设计边界
 
