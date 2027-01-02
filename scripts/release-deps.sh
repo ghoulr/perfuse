@@ -16,16 +16,42 @@ add_repo() {
     echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/$name.asc] $source" > "/etc/apt/sources.list.d/$name.list"
 }
 
+install_cuda_sysroot() {
+    local root=/opt/sysroot sha path link cc
+    # Debian 10 supplies glibc 2.28, startup objects and matching GCC libraries.
+    while read -r sha path; do
+        curl -fsSL --retry 3 "https://archive.debian.org/debian/pool/main/$path" -o package.deb
+        echo "$sha  package.deb" | sha256sum -c -
+        dpkg-deb -x package.deb "$root"
+    done <<'PACKAGES'
+a52d5216858c7185bc245e52ad95a6ad515d087bc25e8556df06c5626b41a837 g/gcc-8/libgcc-8-dev_8.3.0-6_amd64.deb
+b1bb7611f3372732889d502cb1d09fe572b5fbb5288a4a8b1ed0363fecc3555a g/gcc-8/libgcc1_8.3.0-6_amd64.deb
+79965b74e6c839e7b90d24ac5b61840f57872ecb1e4ac1007937036c85364f82 g/gcc-8/libstdc++-8-dev_8.3.0-6_amd64.deb
+0ee0f0bfcd7b59ffda1dbc76ef58fa79512913204f2a336206467bfbf45bc69f g/glibc/libc6_2.28-10+deb10u1_amd64.deb
+76b8413920d91a9a4289f99839933d0d30095e0ec12b05bb4f1a7f27e5ef4a55 g/glibc/libc6-dev_2.28-10+deb10u1_amd64.deb
+c512f30f5abe413464b79ed23b54958df8cc104446c3ae93d83d28e23728a571 l/linux/linux-libc-dev_4.19.249-2_amd64.deb
+1b00f7cef567645a7e695caf6c1ad395577e7d2e903820097ebd3496ddcfcc84 g/gcc-8/gcc-8-base_8.3.0-6_amd64.deb
+5cc70625329655ff9382580971d4616db8aa39af958b7c995ee84598f142a4ee g/gcc-8/libstdc++6_8.3.0-6_amd64.deb
+PACKAGES
+    # Debian's absolute libpthread, libdl and libgcc symlinks otherwise escape the sysroot.
+    while read -r link; do
+        ln -sfn "$root$(readlink "$link")" "$link"
+    done < <(find "$root" -type l -lname '/*')
+    # Keep -I/usr/include out of the CUDA compiler's search path.
+    cp -a /usr/include/{png*.h,libpng16,webp,zlib.h,zconf.h} "$root/usr/include/"
+    for cc in clang clang++; do
+        printf '#!/bin/sh\nexec /usr/bin/%s-23 --sysroot=/opt/sysroot "$@"\n' "$cc" > "$root/$cc"
+        chmod +x "$root/$cc"
+    done
+}
+
 apt-get update -o Acquire::Retries=3
 install_packages ca-certificates curl git
 mkdir -p /etc/apt/keyrings
 case "$arch" in
     sm89|sm120)
         llvm=23
-        cuda=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64
-        add_repo cuda "$cuda/3bf863cc.pub" \
-            7eb71103e32e813ea3e1c06bdb01b143f36feb8d83ecac2b0c11c9273f9e6822 "$cuda/ /"
-        packages=(libcurand-dev-12-8 cuda-nvcc-12-8 cuda-nvprune-12-8 libcublas-dev-12-8 libnvjpeg-dev-12-8)
+        packages=(clang-tools-23 xz-utils)
         ;;
     gfx1151)
         llvm=21
@@ -41,17 +67,13 @@ add_repo llvm https://apt.llvm.org/llvm-snapshot.gpg.key \
     8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d \
     "https://apt.llvm.org/jammy/ llvm-toolchain-jammy-$llvm main"
 apt-get update -o Acquire::Retries=3
-install_packages "clang-$llvm" "lld-$llvm" build-essential cmake zstd libpng-dev libwebp-dev zlib1g-dev "${packages[@]}"
+install_packages "clang-$llvm" "lld-$llvm" build-essential cmake patchelf zstd libpng-dev libwebp-dev zlib1g-dev "${packages[@]}"
 
-if [[ $arch == sm* ]]; then
-    # Keep the qualified CUDA 12.8 libraries and use the 13.2 assembler for Clang 23.
-    curl -fsSL --retry 3 "$cuda/cuda-nvcc-13-2_13.2.51-1_amd64.deb" -o nvcc.deb
-    echo '1ec2156734233034db996310e49168d9922f83ed469b4c560e62ba3f70153323  nvcc.deb' | sha256sum -c -
-    dpkg-deb -x nvcc.deb nvcc
-    install nvcc/usr/local/cuda-13.2/bin/ptxas /usr/local/cuda-12.8/bin/
-else
+if [[ $arch == gfx1151 ]]; then
     echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf
     ldconfig
+else
+    install_cuda_sysroot
 fi
 
 curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o blood.tar.gz

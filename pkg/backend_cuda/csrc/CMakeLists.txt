@@ -93,7 +93,7 @@ add_custom_command(
         ${GPU_LANG_FLAG} "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         -x none ${GPU_RUNTIME} "${GPU_BLASLT_LIB}" ${VISION_LIBS}
         -o "${OUT_SO}"
-    DEPENDS perfuse_cuda_ops.cu
+    DEPENDS perfuse_cuda_ops.cu "${CMAKE_BINARY_DIR}/CMakeCache.txt"
     DEPFILE "${OUT_SO}.d"
     VERBATIM
     COMMENT "Compiling libperfuse_cuda_ops.so (${GPU_ARCH_LABEL})"
@@ -117,7 +117,7 @@ function(add_gpu_test name)
         COMMAND "${GPU_COMPILER}" ${GPU_FLAGS} -Wall -Wextra -MMD -MF "${bin}.d"
             ${GPU_LANG_FLAG} "${src}" -x none ${GPU_RUNTIME} ${ARGN}
             "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}" -o "${bin}"
-        DEPENDS "${src}" ${ARGN}
+        DEPENDS "${src}" ${ARGN} "${CMAKE_BINARY_DIR}/CMakeCache.txt"
         DEPFILE "${bin}.d"
         VERBATIM
     )
