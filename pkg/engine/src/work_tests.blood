@@ -150,3 +150,49 @@ test "decode wait bound scales with prefill step cost and round observation isol
     observe_round(mut h, 100000u64, 50000u64, true)
     assert h.round_us == 14000u64 && h.switch_us == 26000u64 && h.spent_us == 190000u64
 }
+
+test "the fastest measured width wins at equal acceptance under a shrinking budget" {
+    verify.property(seed: 640, trials: 128) { mut t =>
+        let limit = t.uint_span(1, 7).to_u32()
+        let costs = DraftCost { rounds: 7 }
+        let best = 0u32
+        let min_us = 50000u64
+        for i in 1u32..8u32 {
+            let per_token = t.uint_span(1000, 80000)
+            let us = per_token * (i + 1).to_u64()
+            costs.widths.push(DraftPoint { accept: 1.0, us: us.to_f64() })
+            if i <= limit && per_token < min_us {
+                min_us = per_token
+                best = i
+            }
+        }
+        choose_draft_width(costs, limit, 50000) == best
+    }
+}
+
+test "rejection conditions only reachable draft positions and can make ordinary decode cheaper" {
+    let c = DraftCost {}
+    record_draft_cost(mut c, 3, 2, 104000)
+    assert c.widths[0].accept > 0.75 && c.widths[1].accept < 0.75 && c.widths[2].accept == 0.75
+    assert choose_draft_width(c, 3, 0) == 1
+    record_draft_cost(mut c, 1, 2, 71000)
+    record_draft_cost(mut c, 2, 3, 88000)
+    let later = c.widths[1].accept
+    for _ in 0..16 { record_draft_cost(mut c, 3, 1, 104000) }
+    assert c.widths[1].accept == later && c.widths[2].accept == 0.75
+    assert choose_draft_width(c, 3, 49000) == 0
+    for _ in 0..24 { record_draft_cost(mut c, 3, 4, 104000) }
+    assert choose_draft_width(c, 3, 49000) == 3
+}
+
+test "a cold graph capture cannot permanently exclude a profitable middle width" {
+    let c = DraftCost {}
+    record_draft_cost(mut c, 1, 2, 70000)
+    record_draft_cost(mut c, 2, 3, 900000)
+    record_draft_cost(mut c, 3, 4, 160000)
+    assert choose_draft_width(c, 3, 0) == 1
+    for _ in 0..29 { record_draft_cost(mut c, 1, 2, 70000) }
+    assert choose_draft_width(c, 3, 0) == 2
+    record_draft_cost(mut c, 2, 3, 81000)
+    assert choose_draft_width(c, 3, 50000) == 2
+}

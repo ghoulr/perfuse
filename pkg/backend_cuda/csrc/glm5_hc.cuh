@@ -71,22 +71,34 @@ __global__ void hc_project(
     }
 }
 
-__device__ __forceinline__ float hc_sum4(float v, int stride) {
-    v += __shfl_xor_sync(0xffffffff, v, stride);
-    return v + __shfl_xor_sync(0xffffffff, v, 2 * stride);
+template<int Mask>
+__device__ __forceinline__ float hc_xor(float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // The 4x4 Sinkhorn matrix fits in one DPP row. Keep its 40 reductions off LDS.
+    constexpr int op = Mask == 1 ? 0xb1 : Mask == 2 ? 0x4e : 0x160 + Mask;
+    return __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), op, 0xf, 0xf, true));
+#else
+    return __shfl_xor_sync(0xffffffff, v, Mask);
+#endif
+}
+
+template<int Stride>
+__device__ __forceinline__ float hc_sum4(float v) {
+    v += hc_xor<Stride>(v);
+    return v + hc_xor<2 * Stride>(v);
 }
 
 // The first 16 lanes hold a row-major 4x4 matrix. The initial row
 // normalization is softmax + epsilon, followed by 20 column passes.
 __device__ __forceinline__ float hc_sinkhorn(float logit) {
-    float peak = fmaxf(logit, __shfl_xor_sync(0xffffffff, logit, 1));
-    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+    float peak = fmaxf(logit, hc_xor<1>(logit));
+    peak = fmaxf(peak, hc_xor<2>(peak));
     float v = expf(logit - peak);
-    v = v / hc_sum4(v, 1) + HC_EPS;
-    v /= hc_sum4(v, 4) + HC_EPS;
+    v = v / hc_sum4<1>(v) + HC_EPS;
+    v /= hc_sum4<4>(v) + HC_EPS;
     for (int i = 1; i < 20; ++i) {
-        v /= hc_sum4(v, 1) + HC_EPS;
-        v /= hc_sum4(v, 4) + HC_EPS;
+        v /= hc_sum4<1>(v) + HC_EPS;
+        v /= hc_sum4<4>(v) + HC_EPS;
     }
     return v;
 }

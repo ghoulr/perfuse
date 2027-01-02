@@ -31,6 +31,7 @@ priv struct Config {
     depth: str = "0.5"
     calibrate: bool = false
     chars_per_token: f64 = 4.0
+    model_defaults: bool = false
     temperature: f64 = 0.0
     top_p: f64 = 1.0
     endpoint: str = "chat"
@@ -83,7 +84,7 @@ priv fn allowed(command: Work, flag: str) -> bool {
         .Batch => flag == "--expect-finish"
         .Solo | .Long => match flag {
             "--runs" | "--warmup" | "--temperature" | "--top-p" | "--seed" | "--tokens" | "--max-tokens" |
-            "--endpoint" | "--thinking-mode" | "--cache-prompt" | "--extra-body" => true
+            "--endpoint" | "--thinking-mode" | "--cache-prompt" | "--extra-body" | "--model-defaults" => true
             "--suite" | "--cases" | "--label" => command == .Solo
             "--prompt-tokens" | "--concurrency" | "--shared-prefix" | "--calibrate" | "--no-needle" |
             "--needle-depth" | "--chars-per-token" => command == .Long
@@ -95,6 +96,9 @@ priv fn allowed(command: Work, flag: str) -> bool {
 
 priv fn parse(command: Work, args: [str]) -> Config fails { Invalid, std.Malformed, std.Overflow } {
     let cfg = Config {}
+    for arg in args {
+        if arg == "--model-defaults" { cfg.model_defaults = true }
+    }
     if command == .Asr {
         cfg.model = "cohere-transcribe-2.0"
         cfg.runs = 10
@@ -115,6 +119,7 @@ priv fn parse(command: Work, args: [str]) -> Config fails { Invalid, std.Malform
             continue
         }
         if !allowed(command, flag) { fail Invalid { reason: "Unexpected benchmark option: $flag" } }
+        if flag == "--model-defaults" { continue }
         if flag == "--record-resources" || flag == "--record-vram" {
             cfg.resources = true
             continue
@@ -153,6 +158,10 @@ priv fn parse(command: Work, args: [str]) -> Config fails { Invalid, std.Malform
             continue
         }
         let value = args[i].clone()
+        if cfg.model_defaults && (flag == "--temperature" || flag == "--top-p" || flag == "--seed" ||
+            flag == "--extra-body" || (flag == "--thinking-mode" && value != "omit")) {
+            fail Invalid { reason: "Cannot combine --model-defaults with $flag" }
+        }
         match flag {
             "--gpu-index" => cfg.gpu = std.num.parse_u64(value)?
             "--sample-ms" => cfg.interval = std.num.parse_i64(value)?
@@ -214,7 +223,9 @@ perfuse bench long --output FILE [--concurrency N] [--prompt-tokens N] [--chars-
 perfuse bench asr WAV ... [--warmup 2] [--runs 10]
 HTTP options (batch reads model IDs from JSONL): --base-url URL, --model ID, --output FILE, BENCH_API_KEY (environment)
 Optional Linux GPU sampling: --record-resources --gpu-index 0 --sample-ms 500
-Solo and long: --runs N --warmup N --tokens N --temperature N --top-p N --seed N --endpoint chat|completions --thinking-mode off|on|omit --cache-prompt true|false|omit --extra-body JSON"#
+Solo and long: --runs N --warmup N --tokens N --endpoint chat|completions --cache-prompt true|false|omit
+  --model-defaults (omit sampling, seed and thinking fields) or
+  --temperature N --top-p N --seed N --thinking-mode off|on|omit --extra-body JSON"#
 
 priv fn execute(args: [str])
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process }

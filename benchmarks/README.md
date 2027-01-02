@@ -37,3 +37,21 @@
 - [单卡调度与显存实验](experiments.md)
 
 历史结果只适用于记录中的权重、硬件和负载。当前参数见 `perfuse bench --help`。
+
+## GLM-5.3-Flash 在 Radeon 8060S 上的表现
+
+[按实际成本选择草稿宽度](glm53-nextn.md#按实际成本选择草稿宽度)记录 GLM 与 Qwen4 的交错对照、分段耗时和缓存压力测试。[NextN 随机采样与多行验证](glm53-nextn.md)记录 Kyojin 源码审计、投机验收和前缀复用。[冷预填与解码实测](glm53-kernels.md)记录 MoE、EXL3 和稀疏注意力优化后的整模对照。[前缀复用实测](glm53-prefix.md)记录分页和检查点恢复的效果。此前的[第一轮审计](glm53-audit.md)和[第二轮审计](glm53-prefill-audit.md)分别覆盖默认采样与 NextN、逐层专家负载与 256K 分块耗时。
+
+### 按模型默认配置测试
+
+用 `solo` 和 `long` 的 `--model-defaults` 让服务决定采样、种子和思考模式。先核对启动日志中的配置。测冷预填时给服务加 `--no-prefix-caching`，测缓存复用时保留默认设置，检查各次请求的命中长度。以下命令在项目根目录运行。
+
+```sh
+perfuse bench solo --model glm-5.3-flash --model-defaults \
+  --cases short_chat,code_gen --warmup 1 --runs 3 --tokens 64 --output build/glm-default-solo.json
+perfuse bench long --model glm-5.3-flash --model-defaults \
+  --concurrency 1 --prompt-tokens 8192 --chars-per-token 6.02 --calibrate \
+  --tokens 1024 --output build/glm-default-long.json
+```
+
+此模式覆盖预热、校准和正式请求，不能同时传 `--temperature`、`--top-p`、`--seed`、`--thinking-mode on|off` 或 `--extra-body`。长文生成仍用固定的本地种子，实际输入长度看 `prompt_tokens`。长文预热和正式请求超时为 1800 秒。报告在 `solo` 的每个用例和 `long` 的根对象记录 `model_defaults`。首个非空思考片段计入首 token 计时，口令检索只检查最终正文。省略该选项保留原有基准行为。

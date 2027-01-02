@@ -237,6 +237,9 @@ pub linear struct KvTransferTicket {
     priv op_id: u64
 }
 
+@derive(Copy, Eq)
+pub enum SpecSampling { Full, Unconstrained, Greedy }
+
 /// Resolved limits of the active proposer. A zero maximum disables explicit rounds.
 @derive(Copy, Eq)
 pub struct Speculation {
@@ -245,8 +248,7 @@ pub struct Speculation {
     pub supports_adapters: bool = false
     /// The ordinary step already verifies a tree for unmodified greedy samples.
     pub inline_greedy: bool = false
-    /// Explicit verification only accepts unconstrained greedy samples.
-    pub greedy_only: bool = false
+    pub sampling: SpecSampling = .Full
     /// Serial drafts are expensive. Adapt to the accepted fraction instead of the count.
     pub adapt_by_rate: bool = false
     /// Exact, optional history-match width for one unconstrained sequence.
@@ -270,9 +272,21 @@ ensures { inline => !inline || (!masked && sampling.temperature == 0.0f32) } {
 
 pub fn SamplingParams.is_plain_greedy(sampling: SamplingParams, masked: bool) -> bool
 ensures { greedy => !greedy || (!masked && sampling.temperature == 0.0f32) } {
-    !masked && sampling.temperature == 0.0f32 &&
-        sampling.presence_penalty == 0.0f32 && sampling.frequency_penalty == 0.0f32 &&
+    sampling.temperature == 0.0f32 && sampling.is_unconstrained(masked)
+}
+
+priv fn SamplingParams.is_unconstrained(sampling: SamplingParams, masked: bool) -> bool
+ensures { plain => !plain || !masked } {
+    !masked && sampling.presence_penalty == 0.0f32 && sampling.frequency_penalty == 0.0f32 &&
         sampling.repetition_penalty == 1.0f32
+}
+
+pub fn Speculation.accepts(spec: Speculation, sampling: SamplingParams, masked: bool) -> bool {
+    match spec.sampling {
+        .Full => true
+        .Unconstrained => sampling.is_unconstrained(masked)
+        .Greedy => sampling.is_plain_greedy(masked)
+    }
 }
 
 pub struct LoadRequest {
@@ -583,7 +597,7 @@ requires ticket.owner == m.handle && out_tokens.len() == ticket.num_samples.to_u
 }
 
 pub fn LoadedModel.last_step_drafts(m: LoadedModel) -> DraftReport needs { ModelRunner } {
-    if !m.speculation.inline_greedy && !m.speculation.greedy_only { return DraftReport {} }
+    if !m.speculation.inline_greedy && m.speculation.sampling != .Greedy { return DraftReport {} }
     ModelRunner.last_step_drafts(m.handle)
 }
 
@@ -623,8 +637,8 @@ pub fn LoadedModel.submit_speculative_round(
         if !m.speculation.can_verify(s.adapter_id) {
             fail EngineError.InvalidConfig { msg: "proposer cannot verify adapter ${s.adapter_id}" }
         }
-        if m.speculation.greedy_only && !s.sampling.is_plain_greedy(!proposals.is_empty()) {
-            fail EngineError.InvalidConfig { msg: "proposer requires unconstrained greedy sampling" }
+        if !m.speculation.accepts(s.sampling, !proposals.is_empty()) {
+            fail EngineError.InvalidConfig { msg: "unsupported sampling for this proposer" }
         }
         let suffix = batch.seqs.len() == 1u64 && s.drafts == m.speculation.suffix_drafts
         if s.drafts == 0u32 || s.drafts > MAX_SPEC_DRAFTS || (!suffix && s.drafts > m.speculation.max_drafts) {

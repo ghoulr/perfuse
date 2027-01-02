@@ -201,6 +201,28 @@ struct Mtp {
     DeviceBuf enorm, hnorm, eh, pre, post, norm, router, bias, table;
     std::vector<DeviceBuf> weights;
     DeviceBuf previous, pairs, projected, hidden, skip, routed, intermediate, down;
+    PinnedBuf host_pages;
+    DeviceBuf pages;
+
+    template<class S>
+    const int32_t* upload_tables(S& st, const PerfuseCudaSpecSeq& s, const int32_t* tables, size_t len) {
+        const size_t blocks = (size_t(s.kv_position) + s.drafts) / mla::page + 1;
+        if (!tables || size_t(s.block_offset) + s.block_count > len ||
+            s.block_count < blocks || blocks > st.num_kv_blocks)
+            throw std::runtime_error("invalid GLM round block table");
+        tables += s.block_offset;
+        for (size_t i = 0; i < blocks; ++i)
+            if (uint32_t(tables[i]) >= st.num_kv_blocks)
+                throw std::runtime_error("invalid GLM round physical block id");
+        const size_t bytes = blocks * sizeof(int32_t);
+        // Only one round can be pending. Reserve the full table on the first round.
+        host_pages.ensure(st.num_kv_blocks * sizeof(int32_t));
+        pages.ensure(host_pages.bytes);
+        std::memcpy(host_pages.ptr, tables, bytes);
+        check_cuda(cudaMemcpyAsync(pages.ptr, host_pages.ptr, bytes, cudaMemcpyHostToDevice, st.stream),
+                   "upload GLM round block table");
+        return pages.as<int32_t>();
+    }
 
     template<class S>
     void load(S& st) {
@@ -243,7 +265,7 @@ struct Mtp {
 
     template<class S>
     void run(S& st, const uint32_t* ids, const __half* target, int rows, int slot, int pos,
-             __half* logits = nullptr, uint32_t* draft = nullptr) {
+             const int32_t* tables, __half* logits = nullptr) {
         using namespace nextn;
         auto stream = st.stream;
         auto* x = projected.as<__half>();
@@ -251,11 +273,11 @@ struct Mtp {
         pair_inputs<<<2 * rows, 256, 0, stream>>>(st.embed_tokens.template as<Bf>(), ids, target,
             enorm.as<Bf>(), hnorm.as<Bf>(), pairs.as<__half>());
         st.glm_dense(eh.as<__half>(), pairs.as<__half>(), x, rows, 2 * width, width);
-        if (draft) check_cuda(cudaMemcpyAsync(skip.ptr, x, skip.bytes, cudaMemcpyDeviceToDevice, stream),
-                              "save GLM MTP residual");
+        if (logits) check_cuda(cudaMemcpyAsync(skip.ptr, x, skip.bytes, cudaMemcpyDeviceToDevice, stream),
+                               "save GLM MTP residual");
         mla::rms<width><<<rows, 256, 0, stream>>>(x, pre.as<Bf>());
-        attention.forward(st, x, y, rows, slot, pos, !draft);
-        if (!draft) return;
+        attention.forward<true>(st, x, y, rows, slot, pos, !logits, tables);
+        if (!logits) return;
 
         residual<<<width / 256, 256, 0, stream>>>(y, skip.as<__half>());
         mla::rms<width><<<1, 256, 0, stream>>>(y, post.as<Bf>());
@@ -272,8 +294,7 @@ struct Mtp {
         merge<<<width / 256, 256, 0, stream>>>(down.as<float>(), routes, skip.as<__half>(), y);
         mla::rms<width><<<1, 256, 0, stream>>>(y, norm.as<Bf>());
         st.glm_linear(st.lm_head, y, logits, 1);
-        propose<<<1, 256, 0, stream>>>(logits, draft);
-        check_cuda(cudaGetLastError(), "propose GLM MTP token");
+        check_cuda(cudaGetLastError(), "compute GLM MTP logits");
     }
 
     // Pair target hidden state i with token i+1, carrying one row across prompt chunks.
@@ -291,7 +312,8 @@ struct Mtp {
             const auto* streams = st.glm.streams_buf.template as<float>() + size_t(s.start + i) * streams_per_token * width;
             st.glm.head.forward(st, streams, h + width, n);
             int start = (s.pos + i == 0);
-            if (n > start) run(st, ids + i + start, h + start * width, n - start, s.slot, s.pos + i + start - 1);
+            if (n > start)
+                run(st, ids + i + start, h + start * width, n - start, s.slot, s.pos + i + start - 1, s.tables);
             copy(h + n * width, i + n == s.rows ? last(s.slot) : h);
         }
     }

@@ -374,6 +374,7 @@ inline int multiply(cudaStream_t stream, const Matrix& m, int rows, int inputs, 
     return count;
 }
 
+template<bool RoundHad = false>
 __device__ __forceinline__ void transform_to_smem(const fp16* __restrict__ x_row,
                                                   const fp16* __restrict__ suh_k,
                                                   fp16* dst, int lane) {
@@ -383,6 +384,13 @@ __device__ __forceinline__ void transform_to_smem(const fp16* __restrict__ x_row
     #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(a.v[j], w.v[j]));
     had128(v, lane);
+#if defined(__HIP_PLATFORM_AMD__)
+    // Keep the FP32 Hadamard scale rounding before conversion to FP16, as in write_tile.
+    if constexpr (RoundHad) {
+        #pragma unroll
+        for (float& a : v) asm volatile("" : "+v"(a));
+    }
+#endif
     Pack<fp16> result;
     #pragma unroll
     for (int j = 0; j < 4; ++j) result.v[j] = fp16(v[j]);
@@ -726,6 +734,14 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
     #pragma unroll 1
     for (int k128 = 0; k128 < num_k128; ++k128) {
         const int slot = k128 & 1;
+        // Overlap the first weight fetch with the input Hadamard and its barrier.
+        RawWords3 pre[NT];
+        if constexpr (Rate == 10 || Rate == 12) {
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                pre[n] = load_raw3<Rate>(trellis + (size_t(k128 * 8) * cols + first_col + n) * step, lane);
+            }
+        }
         for (int r = warp_id; r < (Single ? 1 : rows); r += WN) {
             transform_to_smem(x + size_t(r) * inputs + k128 * 128,
                               suh + k128 * 128, smem.x[slot][r], lane);
@@ -733,11 +749,6 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
         __syncthreads();
         const fp16* sx = smem.x[slot][r_idx];
         if constexpr (Rate == 10 || Rate == 12) {
-            RawWords3 pre[NT];
-            #pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                pre[n] = load_raw3<Rate>(trellis + (size_t(k128 * 8) * cols + first_col + n) * step, lane);
-            }
             #pragma unroll 1
             for (int j = 0; j < 8; ++j) {
                 const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16_32b(sx + j * 16);
@@ -893,7 +904,7 @@ __device__ __forceinline__ void reduce_ordered_f4(const float* __restrict__ base
     }
 }
 
-template<class Output>
+template<bool RoundScale = false, class Output>
 __device__ __forceinline__ void finish_column_group(float (&v)[4], Pack<fp16> w, Output* dst,
                                                     int lane, bool residual) {
     had128(v, lane);
@@ -903,6 +914,10 @@ __device__ __forceinline__ void finish_column_group(float (&v)[4], Pack<fp16> w,
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float val = __fmul_rn(v[i], float(w.v[i]));
+#if defined(__HIP_PLATFORM_AMD__)
+        // Match the separate projection's FP32 multiply before conversion to FP16.
+        if constexpr (RoundScale) asm volatile("" : "+v"(val));
+#endif
         result.v[i] = Output(residual ? float(result.v[i]) + val : val);
     }
     *out = result;
@@ -1493,7 +1508,7 @@ __global__ void finish_pair(const float* partial, const fp16* svh0, const fp16* 
 
 #include "exl3_prefill.cuh"
 
-template<class Output>
+template<int PrefillRows = 33, class Output>
 void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride, const fp16* x,
              Output* y, const Workspace& scratch, bool residual, const Matrix* gate = nullptr) {
     if (m.fitq.data) {
@@ -1543,7 +1558,7 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         }
         return;
     }
-    if (mul1 && total > 32 && is_mul1_dense(m.rate2)) {
+    if (mul1 && total >= PrefillRows && is_mul1_dense(m.rate2)) {
         dispatch_mul1_dense(m.rate2, [&](auto rate_tag) {
             prefill::project_prefill_mul1<decltype(rate_tag)::value>(
                 stream, m, total, inputs, stride, x, y, transformed, partial, residual);

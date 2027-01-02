@@ -95,12 +95,15 @@ priv fn long_context(cfg: Config)
                 0.1 + 0.8 * lane.to_f64() / (n - 1).to_f64()
             } else { depth }
             let (turns, key) = long_prompt(cfg, blocks, size, phase, iteration + 1, lane, point)
-            jobs.push(sampled(cfg, turns, cfg.tokens, key)?)
+            let job = sampled(cfg, turns, cfg.tokens, key)?
+            // A cold 256K prefill can exceed ten minutes before the first token.
+            job.timeout_ms = 1_800_000
+            jobs.push(move job)
         }
         let b = timed(cfg, jobs)?
         if i >= cfg.warmup { runs.push(move b) }
     }
     let summary = summarize(runs)
     std.sys.Stdio.eprintln(std.json.encode(summary))
-    std.sys.write_text(cfg.output, std.json.encode_pretty(Series { summary, runs }))?
+    std.sys.write_text(cfg.output, std.json.encode_pretty(Series { model_defaults: cfg.model_defaults, summary, runs }))?
 }

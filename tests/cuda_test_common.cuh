@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <random>
 #include <stdexcept>
@@ -220,7 +221,7 @@ struct MappedPinnedBuf {
     void* dev = nullptr;
 
     MappedPinnedBuf() = default;
-    ~MappedPinnedBuf() { if (host) cudaFreeHost(host); }
+    ~MappedPinnedBuf() { if (host && cudaFreeHost(host) != cudaSuccess) std::terminate(); }
     MappedPinnedBuf(const MappedPinnedBuf&) = delete;
     MappedPinnedBuf& operator=(const MappedPinnedBuf&) = delete;
 

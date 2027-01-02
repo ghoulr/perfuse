@@ -1344,7 +1344,8 @@ __device__ __forceinline__ void sample_logits_row_impl(
     const uint16_t* __restrict__ subset_block_ids_pool,
     const int32_t* __restrict__ subset_seq_slots,
     int subset_active_blocks,
-    bool subset_single_slot
+    bool subset_single_slot,
+    FilteredDistState* saved = nullptr
 ) {
     int s = blockIdx.x;
     if (s >= num_samples) return;
@@ -1393,6 +1394,7 @@ __device__ __forceinline__ void sample_logits_row_impl(
 
     FilteredDistState dist = prepare_filtered_dist<T>(
         row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, USE_STAGE1);
+    if (saved && threadIdx.x == 0) saved[s] = dist;
     if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
         if (threadIdx.x == 0) {
             out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slots,
@@ -1481,7 +1483,8 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     int Gp,
     const BlockTopKHeader* __restrict__ q_headers,
     const TopKCand* __restrict__ q_cands,
-    int Gq
+    int Gq,
+    const FilteredDistState* saved = nullptr
 ) {
     const int r = blockIdx.x;
     if (r >= total_rows) return;
@@ -1634,7 +1637,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
 
     // Build q's distribution (fast candidate path if 1 <= sp_q.top_k <= 64, else general coalesced).
     const bool q_argmax_ready = USE_STAGE1 && q_headers && Gq > 0;
-    const int q_cnt = q_argmax_ready
+    const int q_cnt = saved ? 0 : q_argmax_ready
         ? row_candidates<true>(q_row, q_len, sp_q.top_k, false, desc.draft_logit_slot,
                                q_headers, q_cands, Gq, s_vals, s_idxs, s_hist, s_meta, s_cands_q)
         : extract_block_topk_cands(q_row, q_len, sp_q.top_k, s_hist, s_meta, s_cands_q);
@@ -1644,7 +1647,10 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     bool q_valid = false;
     FilteredDistState dist_q{};
 
-    if (q_cnt > 0) {
+    if (saved) {
+        dist_q = saved[desc.draft_logit_slot];
+        q_valid = dist_q.finite && (dist_q.total_mass > 0.0) && isfinite(dist_q.total_mass);
+    } else if (q_cnt > 0) {
         q_kept = finalize_candidate_dist<T>(s_cands_q, s_probs_q, q_cnt, sp_q, s_meta);
         if (q_kept > 0) {
             q_fast = true;

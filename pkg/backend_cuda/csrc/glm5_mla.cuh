@@ -5,15 +5,29 @@ namespace mla {
 
 constexpr int heads = 64, dim = 256, latent = 512, rank = 1536;
 constexpr int idx_heads = 32, idx_dim = 128, group = 4, budget = 512;
-constexpr int chunk = 128, history = 256;
+constexpr int chunk = 128, history = 256, page = 16;
+constexpr size_t recent_bytes = history * 2 * idx_dim * sizeof(__half);
 constexpr int stride = (group * budget + group - 1 + 15) & ~15;
 
-// Keep allocation and growth on the inference stream, including copies of live prefixes.
+template<int Rows>
+__device__ __forceinline__ int physical(const int32_t* tables, int i) {
+    return tables ? tables[i / Rows] * Rows + i % Rows : i;
+}
+
+// Keep copies and releases on the inference stream.
 inline void reserve(DeviceBuf& buf, size_t bytes, cudaStream_t stream, size_t keep = 0) {
     if (buf.bytes >= bytes) return;
     DeviceBuf next;
-    check_cuda(cudaMallocAsync(&next.ptr, bytes, stream), "allocate GLM MLA buffer");
-    next.bytes = bytes;
+    // On gfx1151 an async pool allocation can lose the copied prefix during growth.
+    // Use ordinary device storage only when moving live contiguous KV.
+#if defined(__HIP_PLATFORM_AMD__)
+    if (keep) next.ensure(bytes);
+    else
+#endif
+    {
+        check_cuda(cudaMallocAsync(&next.ptr, bytes, stream), "allocate GLM MLA buffer");
+        next.bytes = bytes;
+    }
     if (keep) check_cuda(cudaMemcpyAsync(next.ptr, buf.ptr, keep, cudaMemcpyDeviceToDevice, stream),
                          "grow GLM MLA cache");
     if (buf.ptr) check_cuda(cudaFreeAsync(buf.ptr, stream), "release GLM MLA buffer");
@@ -37,7 +51,6 @@ struct Cache {
     }
 
     void ensure(int pos, int rows, int limit, cudaStream_t stream, int layer = 0) {
-        if (pos + rows > limit) throw std::runtime_error("GLM MLA sequence exceeds cache limit");
         if (kv.bytes >= size_t(pos + rows) * latent * 2) return;
         int cap = 2048;
         while (cap < pos + rows && cap < 32768) cap *= 2;
@@ -48,7 +61,7 @@ struct Cache {
             while (cap < pos + rows) cap += 32768;
         }
         cap = std::min(cap, limit);
-        reserve(recent, history * 2 * idx_dim * sizeof(__half), stream);
+        reserve(recent, recent_bytes, stream);
         reserve(pools, size_t(cap / group) * idx_dim * 2, stream, size_t(pos / group) * idx_dim * 2);
         reserve(kv, size_t(cap) * latent * 2, stream, size_t(pos) * latent * 2);
     }
@@ -75,10 +88,12 @@ __device__ __forceinline__ float reduce(float v) {
 }
 
 template<int D>
-__global__ void rms(__half* data, const __nv_bfloat16* weight) {
+__global__ void rms(__half* data, const __nv_bfloat16* weight, __half* kv = nullptr,
+                    const int32_t* tables = nullptr, int pos = 0) {
     static_assert(D % 256 == 0);
     data += blockIdx.x * D + threadIdx.x;
     weight += threadIdx.x;
+    auto* dst = tables ? kv + size_t(physical<page>(tables, pos + blockIdx.x)) * D + threadIdx.x : data;
     float sum = 0;
     #pragma unroll
     for (int j = 0; j < D; j += 256) {
@@ -88,7 +103,7 @@ __global__ void rms(__half* data, const __nv_bfloat16* weight) {
     float inv = rsqrtf(reduce(sum) / D + 1.e-5f);
     #pragma unroll
     for (int j = 0; j < D; j += 256)
-        data[j] = __float2half(__half2float(data[j]) * inv * __bfloat162float(weight[j]));
+        dst[j] = __float2half(__half2float(data[j]) * inv * __bfloat162float(weight[j]));
 }
 
 // Retain uncompressed index keys and gates across chunk boundaries and speculative rewinds.
@@ -103,7 +118,8 @@ __global__ void append_index(const __half* k, const __half* gate, const __half* 
     recent[d + idx_dim] = gate[i];
 }
 
-__global__ void compress(const __half* recent, const float* ape, __half* pools, int first) {
+__global__ void compress(const __half* recent, const float* ape, __half* pools, int first,
+                         const int32_t* tables, int shift) {
     int g = first + blockIdx.x, d = threadIdx.x;
     recent += (g * group % history) * (2 * idx_dim) + d;
     float score[group], maximum = -INFINITY;
@@ -119,7 +135,7 @@ __global__ void compress(const __half* recent, const float* ape, __half* pools, 
         sum += a;
         value += a * __half2float(recent[2 * j * idx_dim]);
     }
-    pools[g * idx_dim + d] = __float2half(value / sum);
+    pools[size_t(physical<page / group>(tables, g + shift)) * idx_dim + d] = __float2half(value / sum);
 }
 
 // A wave computes 16 rows by 16 columns. Each half-wave owns alternating output rows.
@@ -145,48 +161,87 @@ __device__ inline F32x8 mma_fused(F16x16 a, F16x16 b, F32x8 c) {
 
 __device__ __forceinline__ int tile_row(int i) { return 2 * i + ((threadIdx.x >> 4) & 1); }
 
+// Interleave adjacent queries over the same K tile, and reuse each Q fragment across pools.
+template<int Tiles>
 __global__ void score_index(const __half* q, const __half* w, const __half* pools,
-                            uint32_t* scores, int pos, int pitch) {
-    int row = blockIdx.y, lane = threadIdx.x & 31, col = lane & 15;
-    int g = blockIdx.x * 64 + (threadIdx.x >> 5) * 16 + col;
+                            uint32_t* scores, int pos, int pitch, const int32_t* tables, int shift = 0) {
+    int row = Tiles == 1 ? blockIdx.y : blockIdx.x;
+    int block = Tiles == 1 ? blockIdx.x : blockIdx.y;
+    int lane = threadIdx.x & 31, col = lane & 15;
+    int g = (block * 64 + (threadIdx.x >> 5) * 16) * Tiles + col;
     int count = (pos + row + 1) / group;
     if (count <= budget || g - col >= count) return;
     q += row * idx_heads * idx_dim;
-    F32x8 lo{}, hi{};
+    const __half* keys[Tiles];
+    #pragma unroll
+    for (int t = 0; t < Tiles; ++t)
+        keys[t] = pools + size_t(physical<page / group>(tables, min(g + t * 16, count - 1) + shift)) * idx_dim;
+    F32x8 lo[Tiles]{}, hi[Tiles]{};
     #pragma unroll
     for (int d = 0; d < idx_dim; d += 16) {
-        auto k = load_f16_32b(pools + min(g, count - 1) * idx_dim + d);
-        lo = mma_fused(load_f16_32b(q + col * idx_dim + d), k, lo);
-        hi = mma_fused(load_f16_32b(q + (col + 16) * idx_dim + d), k, hi);
+        auto a = load_f16_32b(q + col * idx_dim + d);
+        auto b = load_f16_32b(q + (col + 16) * idx_dim + d);
+        #pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            auto k = load_f16_32b(keys[t] + d);
+            lo[t] = mma_fused(a, k, lo[t]);
+            hi[t] = mma_fused(b, k, hi[t]);
+        }
     }
     // Both positive score scales are constant across pools and cancel in top-k.
-    float s = 0;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int j = row * idx_heads + tile_row(i);
-        s += fmaxf(lo[i], 0.f) * __half2float(w[j]);
-        s += fmaxf(hi[i], 0.f) * __half2float(w[j + 16]);
+    for (int t = 0; t < Tiles; ++t) {
+        float s = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int j = row * idx_heads + tile_row(i);
+            s += fmaxf(lo[t][i], 0.f) * __half2float(w[j]);
+            s += fmaxf(hi[t][i], 0.f) * __half2float(w[j + 16]);
+        }
+        s += __shfl_xor_sync(0xffffffff, s, 16);
+        uint32_t bits = __float_as_uint(s);
+        if (lane < 16 && g + t * 16 < count)
+            scores[row * pitch + g + t * 16] = bits ^ (bits >> 31 ? 0xffffffffu : 0x80000000u);
     }
-    s += __shfl_xor_sync(0xffffffff, s, 16);
-    uint32_t bits = __float_as_uint(s);
-    if (lane < 16 && g < count)
-        scores[row * pitch + g] = bits ^ (bits >> 31 ? 0xffffffffu : 0x80000000u);
 }
 
-__global__ void select(const uint32_t* scores, int* ids, int pos, int pitch) {
+inline void score_pools(const __half* q, const __half* w, const __half* pools, uint32_t* scores,
+                        int pos, int pitch, int rows, const int32_t* tables, cudaStream_t stream, int shift = 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (rows >= 16) {
+        score_index<4><<<dim3(rows, (pitch + 255) / 256), 128, 0, stream>>>(
+            q, w, pools, scores, pos, pitch, tables, shift);
+        return;
+    }
+#endif
+    score_index<1><<<dim3((pitch + 63) / 64, rows), 128, 0, stream>>>(
+        q, w, pools, scores, pos, pitch, tables, shift);
+}
+
+__global__ void select(const uint32_t* scores, int* ids, int pos, int pitch, const int32_t* tables) {
     int row = blockIdx.x, count = (pos + row + 1) / group;
-    if (count > budget)
-        sparse_index::select_topk(scores + row * pitch, count, ids + row * budget, budget);
+    if (count <= budget) return;
+    ids += row * budget;
+    sparse_index::select_topk(scores + row * pitch, count, ids, budget);
+    // Preserve logical tie order, then resolve each selected group once for all heads.
+    if (tables) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < budget; i += blockDim.x)
+            ids[i] = physical<page / group>(tables, ids[i]);
+    }
 }
 
 __device__ __forceinline__ int length(int n) {
     return min(n / group, budget) * group + n % group;
 }
 
-__device__ __forceinline__ int token(const int* ids, int n, int i) {
-    if (n / group <= budget) return i;
+template<bool Paired>
+__device__ __forceinline__ int token(const int* ids, int n, int i, const int32_t* tables) {
+    if (n / group <= budget) return physical<page>(tables, i + Paired);
     int g = i / group;
-    return (g == budget ? n / group : ids[g]) * group + i % group;
+    if (g == budget) return physical<page>(tables, n / group * group + i % group + Paired);
+    if constexpr (Paired) return physical<page>(tables, ids[g] * group + i % group + 1);
+    return ids[g] * group + i % group;
 }
 
 // Prepack the K half as Wk^T so the two per-head projections have the same layout.
@@ -245,12 +300,14 @@ inline void per_head(const __half* x, const __half* w, __half* y, int rows, cuda
 
 // NoPE permits absorbing Wk into Q and applying Wv after the weighted latent sum.
 // The attention scale still uses the original 256-channel head.
-__global__ void logits(const __half* q, const __half* kv, const int* ids, float* scores, int pos) {
+template<bool Paired>
+__global__ void logits(const __half* q, const __half* kv, const int* ids, float* scores, int pos,
+                       const int32_t* tables) {
     int row = blockIdx.y, n = pos + row + 1, len = length(n);
     int h = (threadIdx.x >> 5) * 16, col = threadIdx.x & 15, i = blockIdx.x * 16 + col;
     if (i - col >= len) return;
     q += (row * heads + h + col) * latent;
-    kv += token(ids + row * budget, n, min(i, len - 1)) * latent;
+    kv += size_t(token<Paired>(ids + row * budget, n, min(i, len - 1), tables)) * latent;
     F32x8 acc{};
     #pragma unroll 4
     for (int j = 0; j < latent; j += 16)
@@ -260,14 +317,14 @@ __global__ void logits(const __half* q, const __half* kv, const int* ids, float*
         if (i < len) scores[(row * heads + h + tile_row(j)) * stride + i] = acc[j] * 0.0625f;
 }
 
+template<int Batches>
 __global__ void softmax(const float* scores, __half* probs, int pos) {
     int len = length(pos + blockIdx.x / heads + 1);
     scores += blockIdx.x * stride;
     probs += blockIdx.x * stride;
-    constexpr int batches = (stride + 255) / 256;
-    float values[batches], maximum = -INFINITY;
+    float values[Batches], maximum = -INFINITY;
     #pragma unroll
-    for (int j = 0; j < batches; ++j) {
+    for (int j = 0; j < Batches; ++j) {
         int i = threadIdx.x + j * 256;
         float s = i < len ? scores[i] : -INFINITY;
         values[j] = s;
@@ -276,43 +333,58 @@ __global__ void softmax(const float* scores, __half* probs, int pos) {
     maximum = reduce<true>(maximum);
     float sum = 0;
     #pragma unroll
-    for (int j = 0; j < batches; ++j) {
+    for (int j = 0; j < Batches; ++j) {
         float a = expf(values[j] - maximum);
         values[j] = a;
         sum += a;
     }
     float inv = 1.f / reduce(sum);
     #pragma unroll
-    for (int j = 0; j < batches; ++j) {
+    for (int j = 0; j < Batches; ++j) {
         int i = threadIdx.x + j * 256;
         if (i < ((len + 15) & ~15)) probs[i] = __float2half(values[j] * inv);
     }
 }
 
-template<int Waves>
-__global__ void weighted_sum(const __half* probs, const __half* kv, const int* ids, __half* out, int pos) {
+template<int Waves, int Cols, bool Paired>
+__global__ void weighted_sum(const __half* probs, const __half* kv, const int* ids, __half* out,
+                             int pos, const int32_t* tables) {
     int row = blockIdx.z, n = pos + row + 1, len = length(n);
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, col = lane & 15;
-    // Prefill reuses each gathered V tile across all heads. Decode splits K over waves.
+    // Prefill loads adjacent V channels together and reuses each probability tile for both.
+    // Decode splits K over waves, keeping the original single-channel reduction.
     constexpr int tiles = Waves == 1 ? heads / 16 : 1;
-    int d = blockIdx.x * 16 + col, h = blockIdx.y * 16;
+    struct alignas(Cols * sizeof(__half)) Vec { __half x[Cols]; };
+    int d = (blockIdx.x * 16 + col) * Cols, h = blockIdx.y * 16;
     probs += (row * heads + h + col) * stride;
     ids += row * budget;
-    F32x8 acc[tiles]{};
-    for (int i = warp * 16; i < len; i += Waves * 16) {
-        F16x16 v{};
+    F32x8 acc[tiles * Cols]{};
+    auto accumulate = [&](int i, bool tail) {
+        F16x16 v[Cols]{};
         #pragma unroll
         for (int g = 0; g < 16; g += group) {
-            if (i + g >= len) break;
-            int t = token(ids, n, i + g);
+            if (tail && i + g >= len) break;
+            size_t t = token<Paired>(ids, n, i + g, tables);
             #pragma unroll
-            for (int j = 0; j < group; ++j)
-                if (i + g + j < len) v[g + j] = __half2float(kv[(t + j) * latent + d]);
+            for (int j = 0; j < group; ++j) {
+                if (tail && i + g + j >= len) break;
+                // The last token of a shifted NextN group can be on a different page.
+                size_t row = Paired && j == group - 1 ? token<true>(ids, n, i + g + j, tables) : t + j;
+                auto val = *reinterpret_cast<const Vec*>(kv + row * latent + d);
+                #pragma unroll
+                for (int c = 0; c < Cols; ++c) v[c][g + j] = __half2float(val.x[c]);
+            }
         }
         #pragma unroll
-        for (int t = 0; t < tiles; ++t)
-            acc[t] = mma_fused(load_f16_32b(probs + t * 16 * stride + i), v, acc[t]);
-    }
+        for (int t = 0; t < tiles; ++t) {
+            auto p = load_f16_32b(probs + t * 16 * stride + i);
+            #pragma unroll
+            for (int c = 0; c < Cols; ++c) acc[t * Cols + c] = mma_fused(p, v[c], acc[t * Cols + c]);
+        }
+    };
+    int i = warp * 16;
+    for (; i + 16 <= len; i += Waves * 16) accumulate(i, false);
+    if (i < len) accumulate(i, true);
     if constexpr (Waves > 1) {
         __shared__ F32x8 partial[Waves * 32];
         partial[threadIdx.x] = acc[0];
@@ -327,8 +399,11 @@ __global__ void weighted_sum(const __half* probs, const __half* kv, const int* i
     #pragma unroll
     for (int t = 0; t < tiles; ++t) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            out[(row * heads + h + t * 16 + tile_row(i)) * latent + d] = __float2half(acc[t][i]);
+        for (int j = 0; j < 8; ++j) {
+            int base = (row * heads + h + t * 16 + tile_row(j)) * latent + d;
+            #pragma unroll
+            for (int c = 0; c < Cols; ++c) out[base + c] = __float2half(acc[t * Cols + c][j]);
+        }
     }
 }
 
@@ -361,8 +436,21 @@ struct MlaScratch {
 struct Mla {
     Linear q_a, q_b, kv_a, o, idx_q;
     DeviceBuf q_norm, kv_norm, kv_b, idx_k, idx_weight, gate, ape, k_norm, k_bias;
+    DeviceBuf paged_kv, paged_pools, paged_recent;
+    static constexpr size_t recent_bytes = mla::recent_bytes;
     mla::Cache slots[4];
     int ordinal = 0;
+
+    template<class Layout>
+    void init_pages(Layout& layout, int blocks) {
+        constexpr size_t kv_bytes = mla::page * mla::latent * sizeof(__half);
+        constexpr size_t pool_bytes = mla::page / mla::group * mla::idx_dim * sizeof(__half);
+        paged_kv.ensure(blocks * kv_bytes);
+        paged_pools.ensure(blocks * pool_bytes);
+        paged_recent.ensure(std::size(slots) * recent_bytes);
+        layout.add(paged_kv, kv_bytes);
+        layout.add(paged_pools, pool_bytes);
+    }
 
     template<class S>
     void load(S& st, const std::string& p, int layer = 0) {
@@ -389,61 +477,79 @@ struct Mla {
     }
 
     template<class S>
-    void index(S& st, const __half* x, MlaScratch& ws, mla::Cache& cache, int rows, int pos, bool kv_only = false) {
+    void index(S& st, const __half* x, MlaScratch& ws, int slot, int rows, int pos,
+               bool kv_only, const int32_t* tables, int shift) {
         using namespace mla;
         int first = pos / group, pitch = (pos + rows) / group;
+        auto* recent = tables ? paged_recent.as<__half>() + slot * recent_bytes / sizeof(__half)
+                              : slots[slot].recent.as<__half>();
+        auto* pools = (tables ? paged_pools : slots[slot].pools).as<__half>();
         st.glm_dense(idx_k.as<__half>(), x, ws.k, rows, 4096, idx_dim);
         st.glm_dense(gate.as<__half>(), x, ws.gate, rows, 4096, idx_dim);
         append_index<<<rows, idx_dim, 0, st.stream>>>(ws.k, ws.gate, k_norm.as<__half>(),
-            k_bias.as<__half>(), cache.recent.as<__half>(), pos);
+            k_bias.as<__half>(), recent, pos);
         if (pitch > first)
-            compress<<<pitch - first, idx_dim, 0, st.stream>>>(cache.recent.as<__half>(),
-                ape.as<float>(), cache.pools.as<__half>(), first);
+            compress<<<pitch - first, idx_dim, 0, st.stream>>>(recent, ape.as<float>(), pools, first, tables, shift);
         check_cuda(cudaGetLastError(), "compress GLM index keys");
         if (kv_only || pitch <= budget) return;
         st.glm_linear(idx_q, ws.qa, ws.idx_q, rows);
         st.glm_dense(idx_weight.as<__half>(), x, ws.weights, rows, 4096, idx_heads);
-        score_index<<<dim3((pitch + 63) / 64, rows), 128, 0, st.stream>>>(ws.idx_q,
-            ws.weights, cache.pools.as<__half>(), ws.scores.as<uint32_t>(), pos, pitch);
-        select<<<rows, 256, 0, st.stream>>>(ws.scores.as<uint32_t>(), ws.ids, pos, pitch);
+        score_pools(ws.idx_q, ws.weights, pools, ws.scores.as<uint32_t>(),
+                    pos, pitch, rows, tables, st.stream, shift);
+        // Keep split groups logical until each selected latent's address is known.
+        select<<<rows, 256, 0, st.stream>>>(ws.scores.as<uint32_t>(), ws.ids, pos, pitch, shift ? nullptr : tables);
         check_cuda(cudaGetLastError(), "select GLM index pools");
     }
 
-    template<bool Decode>
-    static void attend(MlaScratch& ws, const __half* kv, int count, int start, cudaStream_t stream) {
+    template<bool Decode, bool Paired = false>
+    static void attend(MlaScratch& ws, const __half* kv, int count, int start, cudaStream_t stream,
+                       const int32_t* tables) {
         using namespace mla;
         constexpr int waves = Decode ? 8 : 1, groups = Decode ? heads / 16 : 1;
         int blocks = (std::min(start + count, stride) + 15) / 16;
-        logits<<<dim3(blocks, count), (heads / 16) * 32, 0, stream>>>(
-            ws.absorbed, kv, ws.ids, ws.scores.as<float>(), start);
-        softmax<<<count * heads, 256, 0, stream>>>(ws.scores.as<float>(), ws.probs, start);
-        weighted_sum<waves><<<dim3(latent / 16, groups, count), waves * 32, 0, stream>>>(
-            ws.probs, kv, ws.ids, ws.values, start);
+        logits<Paired><<<dim3(blocks, count), (heads / 16) * 32, 0, stream>>>(
+            ws.absorbed, kv, ws.ids, ws.scores.as<float>(), start, tables);
+        if (start + count <= 256)
+            softmax<1><<<count * heads, 256, 0, stream>>>(ws.scores.as<float>(), ws.probs, start);
+        else
+            softmax<(stride + 255) / 256><<<count * heads, 256, 0, stream>>>(ws.scores.as<float>(), ws.probs, start);
+        constexpr int cols = Decode ? 1 : 2;
+        weighted_sum<waves, cols, Paired><<<dim3(latent / (16 * cols), groups, count), waves * 32, 0, stream>>>(
+            ws.probs, kv, ws.ids, ws.values, start, tables);
         check_cuda(cudaGetLastError(), "GLM latent attention");
     }
 
-    template<class S>
-    void forward(S& st, const __half* x, __half* y, int rows, int slot, int pos, bool kv_only = false) {
+    template<bool NextN = false, class S>
+    void forward(S& st, const __half* x, __half* y, int rows, int slot, int pos,
+                 bool kv_only = false, const int32_t* tables = nullptr) {
         using namespace mla;
         MlaScratch& ws = st.glm.mla_scratch;
         auto& cache = slots[slot];
-        cache.ensure(pos, rows, st.cfg.max_seq_len, st.stream, ordinal);
+        const int limit = static_cast<int>(st.cfg.max_seq_len);
+        // Pair i uses token i+1. Store it and each completed pool on the page of
+        // its last token so a fork never modifies a shared full page.
+        const int shift = NextN && tables;
+        if (pos + rows + shift > limit) throw std::runtime_error("GLM MLA sequence exceeds cache limit");
+        if (!tables) cache.ensure(pos, rows, limit, st.stream, ordinal);
         ws.ensure(std::min(rows, chunk), (pos + rows) / group, st.stream);
-        auto* kv = cache.kv.as<__half>();
+        auto* kv = (tables ? paged_kv : cache.kv).as<__half>();
         for (int off = 0; off < rows; off += chunk) {
             int count = std::min(rows - off, chunk), start = pos + off;
             auto* src = x + size_t(off) * 4096;
             if (!kv_only) st.glm_linear(q_a, src, ws.qa, count);
-            st.glm_linear(kv_a, src, kv + start * latent, count);
+            // Q is unused until after normalization, so the projection can stay contiguous.
+            auto* raw = tables ? ws.q : kv + start * latent;
+            st.glm_linear(kv_a, src, raw, count);
             if (!kv_only) rms<rank><<<count, 256, 0, st.stream>>>(ws.qa, q_norm.as<__nv_bfloat16>());
-            rms<latent><<<count, 256, 0, st.stream>>>(kv + start * latent, kv_norm.as<__nv_bfloat16>());
+            rms<latent><<<count, 256, 0, st.stream>>>(raw, kv_norm.as<__nv_bfloat16>(), kv, tables, start + shift);
             check_cuda(cudaGetLastError(), "normalize GLM MLA latents");
-            index(st, src, ws, cache, count, start, kv_only);
+            index(st, src, ws, slot, count, start, kv_only, tables, shift);
             if (kv_only) continue;
             st.glm_linear(q_b, ws.qa, ws.q, count);
             per_head<dim, latent>(ws.q, kv_b.as<__half>(), ws.absorbed, count, st.stream);
-            if (count <= 8) attend<true>(ws, kv, count, start, st.stream);
-            else attend<false>(ws, kv, count, start, st.stream);
+            if (shift) attend<true, true>(ws, kv, count, start, st.stream, tables);
+            else if (count <= 8) attend<true>(ws, kv, count, start, st.stream, tables);
+            else attend<false>(ws, kv, count, start, st.stream, tables);
             per_head<latent, dim>(ws.values, kv_b.as<__half>() + dim * latent, ws.q, count, st.stream);
             st.glm_linear(o, ws.q, y + size_t(off) * 4096, count);
         }

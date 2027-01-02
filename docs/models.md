@@ -18,4 +18,10 @@
 
 ## GLM-5.3-Flash
 
-[Mia EXL3 2.5 bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) 支持文本聊天和工具调用。已在 Radeon 8060S、128 GiB 统一内存上验证。模型使用按需分配的缓存，不支持跨请求前缀复用。主快照不含 NextN，启用 NextN 需另备[官方草稿层](../benchmarks/results.md#智谱-nextn-草稿层的-bf16-基准)。
+[Mia EXL3 2.5 bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) 支持文本聊天和自动工具调用。传入 `tools` 时省略 `tool_choice` 或使用 `auto`。GLM 暂不支持 `required` 和强制指定函数。已在 Radeon 8060S、128 GiB 统一内存上验证。默认最多 4 路共享 256K token 的 FP16 缓存，每页 16 个 token。普通解码和 NextN 默认跨请求复用前缀，可用 `--no-prefix-caching` 关闭。ngram 只支持无惩罚、无文法约束的贪心投机，并关闭跨请求复用。主快照不含 NextN，启用 NextN 需另备[官方草稿层](../benchmarks/results.md#智谱-nextn-草稿层的-bf16-基准)。
+
+```sh
+perfuse serve --model "glm-5.3-flash=$MODEL" --draft "$NEXTN_DIR" --mtp auto
+```
+
+`NEXTN_DIR` 指向带 `model.safetensors.index.json` 的草稿权重目录。单路 NextN 支持模型默认随机采样和贪心，保留请求的温度、top-p 和 top-k。启用文法、重复惩罚、频率惩罚或存在惩罚时自动使用普通解码。可对比请求前后 `/health` 的 `mtp_stats`，再检查响应的 `usage.prompt_tokens_details.cached_tokens`。投机和普通采样使用随机数的方式不同，相同种子不保证两种模式的文本相同。见[性能与验收](../benchmarks/glm53-nextn.md)。

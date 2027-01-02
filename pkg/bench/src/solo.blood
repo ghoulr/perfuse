@@ -41,9 +41,11 @@ priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Jo
     let fields = Map.new<str, std.json.Value>()
     fields.insert("model", .Str { value: cfg.model.clone() })
     fields.insert("max_tokens", std.json.Value.from_u64(limit))
-    fields.insert("seed", std.json.Value.from_u64(cfg.seed))
-    fields.insert("temperature", std.json.Value.from_f64(cfg.temperature))
-    fields.insert("top_p", std.json.Value.from_f64(cfg.top_p))
+    if !cfg.model_defaults {
+        fields.insert("seed", std.json.Value.from_u64(cfg.seed))
+        fields.insert("temperature", std.json.Value.from_f64(cfg.temperature))
+        fields.insert("top_p", std.json.Value.from_f64(cfg.top_p))
+    }
     let completions = cfg.endpoint == "completions"
     if completions {
         let lines: Vec<str> = []
@@ -52,7 +54,7 @@ priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Jo
     } else {
         fields.insert("messages", std.json.Value.parse(std.json.encode(messages))?)
     }
-    if cfg.thinking != "omit" {
+    if !cfg.model_defaults && cfg.thinking != "omit" {
         let enabled = cfg.thinking == "on"
         fields.insert("enable_thinking", .Bool { value: enabled })
         fields.insert("chat_template_kwargs", std.json.Value.parse("{\"enable_thinking\":$enabled}")?)
@@ -64,7 +66,7 @@ priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Jo
 }
 
 @derive(std.Json)
-priv struct Series { summary: Summary, runs: Vec<Batch> }
+priv struct Series { model_defaults: bool, summary: Summary, runs: Vec<Batch> }
 
 @derive(std.Json)
 priv struct SoloReport { label: str, endpoint: str, warmup: u64, cases: Map<str, Series> }
@@ -108,7 +110,7 @@ priv fn solo(cfg: Config)
         }
         let summary = summarize(runs)
         std.sys.Stdio.eprintln("$id ${std.json.encode(summary)}")
-        report.insert(move id, Series { summary, runs })
+        report.insert(move id, Series { model_defaults: cfg.model_defaults, summary, runs })
     }
     let body = if cfg.label.is_empty() { std.json.encode_pretty(report) } else {
         std.json.encode_pretty(SoloReport {

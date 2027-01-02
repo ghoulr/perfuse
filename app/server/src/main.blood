@@ -95,7 +95,7 @@ priv fn run_inference(
         probe.lora_modules = g.adapters.clone()
         let defaults = api.GenerationDefaults.from_config(probe.generation_config)?
         probe.kv_cache_dtype = g.dtype
-        let plan = probe.resolve_kv_pool_plan(runner.kv)?
+        let plan = probe.resolve_kv_pool_plan(runner.kv, draft_model)?
         let engine_cfg = engine.Config {
             max_concurrent: cli.resolve_concurrent(cfg.server.concurrent, engine.DEFAULT_CONCURRENT, arch.max_concurrent)?,
             host_cache_tokens: plan.host_l2_tokens,

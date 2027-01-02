@@ -11,7 +11,7 @@ Ryzen AI Max+ 395，128 GiB 统一内存，BIOS 显存 96 GiB。使用 [Mia EXL3
 | 短对话 | 20.13 | 20.39 |
 | 代码生成 | 20.18 | 20.73 |
 
-普通解码使用默认 256K 共享预算。复测投机时增加 `--draft ngram --kv-cache-tokens 512K`，另存结果文件。模型按需分配缓存。ngram 从已有文本中寻找重复片段，实际收益取决于匹配率。
+这组历史数据使用贪心采样和按需分配的缓存。当前版本的默认采样和分页缓存见[单路普通解码](glm53-kernels.md#单路普通解码)。普通解码使用默认 256K 共享预算。复测投机时增加 `--draft ngram --kv-cache-tokens 512K`，另存结果文件。ngram 从已有文本中寻找重复片段，实际收益取决于匹配率。
 
 ```sh
 perfuse bench solo --model glm-5.3-flash --cases short_chat,code_gen \

@@ -11,7 +11,41 @@ struct RoundResult {
     uint32_t tokens[round_rows];
     uint32_t drafted;
     int count, next_rows;
+    uint8_t accepted[round_rows];
 };
+
+struct RoundSampling {
+    GpuSamplingParams target[round_rows], draft[round_rows - 1];
+    SpecVerifyRowDesc desc[round_rows];
+    FilteredDistState filtered[round_rows - 1];
+};
+
+// Full-vocabulary drafts already computed the exact top-p cutoff, tie index and mass.
+// Keep the logits for O(1) q(d) and residual draws. Other top-k modes use the general path.
+__global__ void sample_full_draft(const __half* q, RoundSampling* params, int i, uint32_t* draft) {
+    sample_logits_row_impl<__half, false>(q, params->draft + i, nullptr, nullptr, draft, 1,
+        vocab, 0, nullptr, nullptr, 0, true, params->filtered + i);
+}
+
+__global__ void verify_full_drafts(const __half* p, const __half* q, const uint32_t* drafts,
+                                   const RoundSampling* params, int rows, RoundResult* d) {
+    speculative_verify_row_impl<__half, false>(p, params->target, params->desc, drafts, q,
+        params->draft, nullptr, d->tokens, d->accepted, rows, vocab, nullptr, nullptr, 0, true,
+        nullptr, nullptr, 0, nullptr, nullptr, 0, params->filtered);
+}
+
+__global__ void prepare_round(RoundSampling* params, GpuSamplingParams base, uint64_t draft_step, int rows) {
+    int i = threadIdx.x;
+    int draft = i + 1 < rows ? i : -1;
+    params->desc[i] = {0, draft, draft, 0};
+    params->target[i] = base;
+    params->target[i].step += i;
+    if (draft >= 0) {
+        base.seed ^= qwen4_spec::DRAFT_SEED_SALT;
+        base.step = draft_step + i;
+        params->draft[i] = base;
+    }
+}
 
 __global__ void record_history(uint32_t* history, const uint32_t* tokens, int rows, const uint32_t* prev) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -31,7 +65,7 @@ __global__ void greedy_rows(const __half* logits, int vocab, RoundResult* result
 // the next anchor. Prepare its drafts now so a miss costs one target row
 // on the next submit, without a host wait between proposal and verification.
 __global__ void plan_round(uint32_t* history, int capacity, int pos, uint32_t anchor,
-                           int rows, RoundResult* result, StopTokenSet stop, bool mtp = false) {
+                           int rows, RoundResult* result, StopTokenSet stop, bool mtp = false, bool sampled = false) {
     __shared__ int accepted;
     __shared__ uint32_t best;
     if (!threadIdx.x) {
@@ -42,7 +76,7 @@ __global__ void plan_round(uint32_t* history, int capacity, int pos, uint32_t an
             result->drafted = min(rows, result->next_rows) - 1;
             n = 1;
             while (n < rows && n < result->next_rows && !stop.contains(result->tokens[n-1]) &&
-                   result->tokens[n-1] == history[pos+n]) ++n;
+                   (sampled ? result->accepted[n-1] : result->tokens[n-1] == history[pos+n])) ++n;
             for (int i = n; i < round_rows; ++i) result->tokens[i] = 0;
         }
         result->count = accepted = n;
@@ -78,6 +112,11 @@ __global__ void plan_round(uint32_t* history, int capacity, int pos, uint32_t an
     }
 }
 
+__global__ void commit_round(const RoundResult* result, int slot, uint32_t anchor,
+                             uint32_t* counts, uint32_t* seen, int words) {
+    penalty_commit_seq_round(slot, result->tokens, result->count, true, anchor, counts, seen, vocab, words);
+}
+
 struct RoundStates {
     void* dst[round_kda_layers];
 };
@@ -102,8 +141,11 @@ struct Rounds {
     bool pending = false, poisoned = false;
     uint32_t ticket = 0;
     int slot = -1, pos = 0, requested = 0;
-    uint64_t owner = 0;
     DeviceBuf history, logits, result, snapshots;
+    DeviceBuf sampling, draft_logits;
+    std::unordered_map<uint64_t, uint64_t> draft_steps;
+    uint64_t unseeded_draft_step = 0;
+    qwen4_spec::ProposalSeqInfo seq;
     PinnedBuf host;
     std::unique_ptr<Mtp> mtp;
 
@@ -118,7 +160,7 @@ struct Rounds {
     }
 
     template<class S>
-    RoundStates verify(S& st, const uint32_t* input, int rows) {
+    RoundStates verify(S& st, const uint32_t* input, int rows, const int32_t* tables) {
         RoundStates states{};
         struct Bindings {
             Kda* layers[round_kda_layers]{};
@@ -137,14 +179,61 @@ struct Rounds {
                 ++k;
             }
         }
-        const Segment single{slot, pos, 0, rows};
+        const Segment single{slot, pos, 0, rows, tables};
         st.glm.forward(st, input, rows, &single, 1, nullptr, rows, logits.as<__half>());
         return states;
     }
 
     template<class S>
+    void propose(S& st, uint32_t* input, int rows, const int32_t* tables) {
+        auto* params = sampling.as<RoundSampling>();
+        if (seq.stochastic)
+            prepare_round<<<1, rows, 0, st.stream>>>(params, qwen4_spec::verify_sampling(seq),
+                                                     seq.draft_rng_step_base, rows);
+        nextn::set_anchor<<<1, 1, 0, st.stream>>>(input, seq.anchor);
+        for (int i = 0; i < rows - 1; ++i) {
+            auto* hidden = i ? mtp->hidden.as<__half>() : mtp->last(slot);
+            auto* q = seq.stochastic ? draft_logits.as<__half>() + i * vocab : logits.as<__half>();
+            auto* draft = input + i + 1;
+            mtp->run(st, input + i, hidden, 1, slot, pos + i - 1, tables, q);
+            if (seq.stochastic) {
+                mask_padding<<<1, 32, 0, st.stream>>>(q);
+                if (!seq.raw_sampling.top_k) {
+                    sample_full_draft<<<1, 256, 0, st.stream>>>(q, params, i, draft);
+                    check_cuda(cudaGetLastError(), "sample GLM NextN proposal");
+                    continue;
+                }
+                const auto ws = st.ensure_draft_sampling_workspace(rows - 1);
+                check_cuda(launch_sample_logits(st.stream, q, params->draft + i, draft, 1, vocab, &ws),
+                           "sample GLM NextN proposal");
+            } else nextn::propose<<<1, 256, 0, st.stream>>>(q, draft);
+        }
+    }
+
+    template<class S>
+    void accept(S& st, uint32_t* h, int rows, RoundResult* d, bool paged) {
+        if (seq.stochastic && !seq.raw_sampling.top_k) {
+            verify_full_drafts<<<rows, 256, 0, st.stream>>>(logits.as<__half>(), draft_logits.as<__half>(),
+                h + pos + 1, sampling.as<RoundSampling>(), rows, d);
+            check_cuda(cudaGetLastError(), "verify GLM NextN proposals");
+        } else if (seq.stochastic) {
+            auto* params = sampling.as<RoundSampling>();
+            const auto p_ws = st.ensure_sampling_workspace(rows);
+            const auto q_ws = st.ensure_draft_sampling_workspace(rows - 1);
+            check_cuda(launch_speculative_verify(st.stream, logits.as<__half>(), params->target, params->desc,
+                h + pos + 1, draft_logits.as<__half>(), params->draft, nullptr, d->tokens, d->accepted,
+                rows, vocab, rows - 1, &p_ws, &q_ws), "verify GLM NextN proposals");
+        } else greedy_rows<<<rows, 256, 0, st.stream>>>(logits.as<__half>(), vocab, d);
+        plan_round<<<1, 256, 0, st.stream>>>(h, st.cfg.max_seq_len, pos, 0, rows, d, st.stop_eos,
+                                             bool(mtp), seq.stochastic);
+        if (paged) commit_round<<<1, 1, 0, st.stream>>>(d, slot, seq.anchor,
+            st.penalty_state.gen_counts.template as<uint32_t>(), st.penalty_state.prompt_seen.template as<uint32_t>(),
+            st.penalty_state.mask_words);
+    }
+
+    template<class S>
     uint32_t submit(S& st, bool busy, const PerfuseCudaSpecSeq* seqs, size_t batch,
-                    const int32_t*, size_t, const uint32_t*, size_t external_len,
+                    const int32_t* blocks, size_t block_count, const uint32_t*, size_t external_len,
                     uint32_t*, size_t proposal_len, bool& mutated) {
         if (pending || poisoned || busy) throw std::runtime_error("GLM engine is not idle");
         if (!seqs || batch != 1 || external_len || proposal_len)
@@ -152,9 +241,9 @@ struct Rounds {
         const auto& s = seqs[0];
         st.validate_sampling_params(s.sampling);
         if (s.proposer_kind != PERFUSE_CUDA_SPEC_PROPOSER_AUTO || s.adapter_id ||
-            s.sampling.temperature != 0 || s.sampling.presence_penalty != 0 ||
+            (!mtp && s.sampling.temperature != 0) || s.sampling.presence_penalty != 0 ||
             s.sampling.frequency_penalty != 0 || s.sampling.repetition_penalty != 1)
-            throw std::runtime_error("GLM rounds require unmodified greedy sampling");
+            throw std::runtime_error("unsupported GLM speculative sampling");
         int sl = st.penalty_state.standalone_seq_map.at(s.seq_id);
         if (!s.drafts || s.drafts >= round_rows || !s.kv_position || s.kv_position != s.rope_position ||
             uint64_t(s.kv_position) + s.drafts >= st.cfg.max_seq_len || s.anchor >= st.cfg.vocab_size ||
@@ -165,33 +254,38 @@ struct Rounds {
         result.ensure(sizeof(RoundResult));
         logits.ensure(size_t(round_rows) * st.cfg.vocab_size * sizeof(__half));
         auto* last = host.as<RoundResult>();
-        bool warm = slot == sl && owner == s.seq_id && pos + last->count == int(s.kv_position) &&
+        bool warm = !mtp && slot == sl && seq.seq_id == s.seq_id && pos + last->count == int(s.kv_position) &&
                     last->next_rows && last->tokens[last->count-1] == s.anchor;
         requested = s.drafts + 1;
         int rows = warm ? std::min(requested, last->next_rows) : requested;
         if (rows > 1) snapshots.ensure(round_kda_layers * round_layer_bytes);
+        const int32_t* tables = mtp && st.glm_paged() ? mtp->upload_tables(st, s, blocks, block_count) : nullptr;
+        seq = {};
+        seq.seq_id = s.seq_id;
+        seq.anchor = s.anchor;
+        seq.drafts = rows - 1;
+        seq.raw_sampling = s.sampling;
+        seq.stochastic = s.sampling.temperature > 0;
+        if (seq.stochastic) {
+            sampling.ensure(sizeof(RoundSampling));
+            draft_logits.ensure(size_t(round_rows - 1) * vocab * sizeof(__half));
+            qwen4_spec::reserve_round_rng(st, seq, draft_steps, unseeded_draft_step, seq.drafts);
+        }
         slot = sl;
-        owner = s.seq_id;
         pos = s.kv_position;
         st.last_count = 0;
         mutated = poisoned = true;
         auto* h = history.as<uint32_t>() + size_t(slot) * st.cfg.max_seq_len;
         auto* d = result.as<RoundResult>();
-        if (mtp) {
-            nextn::set_anchor<<<1, 1, 0, st.stream>>>(h + pos, s.anchor);
-            for (int i = 0; i < rows - 1; ++i) {
-                auto* hidden = i ? mtp->hidden.as<__half>() : mtp->last(slot);
-                mtp->run(st, h + pos + i, hidden, 1, slot, pos + i - 1, logits.as<__half>(), h + pos + i + 1);
-            }
-        } else if (!warm)
+        if (mtp) propose(st, h + pos, rows, tables);
+        else if (!warm)
             plan_round<<<1, 256, 0, st.stream>>>(h, st.cfg.max_seq_len, pos, s.anchor, 0, d, st.stop_eos);
-        auto states = verify(st, h+pos, rows);
-        greedy_rows<<<rows, 256, 0, st.stream>>>(logits.as<__half>(), st.cfg.vocab_size, d);
-        plan_round<<<1, 256, 0, st.stream>>>(h, st.cfg.max_seq_len, pos, 0, rows, d, st.stop_eos, bool(mtp));
+        auto states = verify(st, h+pos, rows, tables);
+        accept(st, h, rows, d, tables != nullptr);
         if (mtp) {
             // Replace speculative KV with target-conditioned pairs. Rejected rows are overwritten next round.
             auto* target = st.glm.input.template as<__half>();
-            mtp->run(st, h + pos + 1, target, rows - 1, slot, pos);
+            mtp->run(st, h + pos + 1, target, rows - 1, slot, pos, tables);
             nextn::save_hidden<<<width / 256, 256, 0, st.stream>>>(target, &d->count, mtp->last(slot));
         }
         if (rows > 1) {
@@ -219,11 +313,12 @@ struct Rounds {
         poisoned = rc != cudaSuccess;
         check_cuda(rc, "collect GLM round");
         const auto& out = *host.as<RoundResult>();
+        if (seq.seeded_stochastic()) speculative::advance_seeded_step(st, seq.seq_id, seq.rng_step_base + out.count);
         st.last_step_drafts = {out.drafted > 0, out.drafted, uint32_t(out.count - 1), out.drafted};
         std::copy_n(out.tokens, requested, tokens);
         counts[0] = out.count;
         if (suffix_len) suffix[0] = out.next_rows > 1;
-        if (st.penalty_state.standalone_seq_map.count(owner)) st.glm.length[slot] = pos + out.count;
+        if (st.penalty_state.standalone_seq_map.count(seq.seq_id)) st.glm.length[slot] = pos + out.count;
     }
 };
 
